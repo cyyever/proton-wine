@@ -35,8 +35,11 @@
 #include "user.h"
 
 #include "fsync.h"
+#include "msync.h"
 
+#ifdef __linux__
 #include "ntsync_tmp.h"
+#endif
 
 #ifdef NTSYNC_IOC_EVENT_READ
 
@@ -297,7 +300,203 @@ static int get_obj_inproc_sync( struct object *obj, int *type )
     return fd;
 }
 
-#else /* NTSYNC_IOC_EVENT_READ */
+#elif defined(__APPLE__)
+
+int get_inproc_device_fd(void)
+{
+    return msync_is_ready() ? FSYNC_USED_BY_SERVER : -1;
+}
+
+struct inproc_sync
+{
+    struct object          obj;  /* object header */
+    int                    type; /* enum fsync_type / msync_type */
+    int                    fd;   /* msync shm_idx */
+    struct list            entry;
+};
+
+static struct list inproc_mutexes = LIST_INIT( inproc_mutexes );
+
+static void inproc_sync_dump( struct object *obj, int verbose );
+static int inproc_sync_signal( struct object *obj, unsigned int access, int signal );
+static void inproc_sync_destroy( struct object *obj );
+
+static const struct object_ops inproc_sync_ops =
+{
+    sizeof(struct inproc_sync), /* size */
+    &no_type,                   /* type */
+    inproc_sync_dump,           /* dump */
+    no_add_queue,               /* add_queue */
+    NULL,                       /* remove_queue */
+    NULL,                       /* signaled */
+    NULL,                       /* satisfied */
+    inproc_sync_signal,         /* signal */
+    no_get_fd,                  /* get_fd */
+    default_get_sync,           /* get_sync */
+    default_map_access,         /* map_access */
+    default_get_sd,             /* get_sd */
+    default_set_sd,             /* set_sd */
+    default_get_full_name,      /* get_full_name */
+    no_lookup_name,             /* lookup_name */
+    directory_link_name,        /* link_name */
+    default_unlink_name,        /* unlink_name */
+    no_open_file,               /* open_file */
+    no_kernel_obj_list,         /* get_kernel_obj_list */
+    no_close_handle,            /* close_handle */
+    inproc_sync_destroy,        /* destroy */
+};
+
+int get_inproc_sync_fd( struct inproc_sync *sync )
+{
+    if (!sync) return -1;
+    return sync->fd;
+}
+
+struct inproc_sync *create_inproc_internal_sync( int manual, int signaled )
+{
+    struct inproc_sync *event;
+
+    if (!(event = alloc_object( &inproc_sync_ops ))) return NULL;
+    event->type = manual ? FSYNC_MANUAL_SERVER : FSYNC_AUTO_SERVER;
+    event->fd = (int)msync_alloc_shm( signaled, 0xdeadbeef );
+    list_init( &event->entry );
+
+    if (event->fd <= 0)
+    {
+        set_error( STATUS_NO_MEMORY );
+        release_object( event );
+        return NULL;
+    }
+    return event;
+}
+
+struct inproc_sync *create_inproc_event_sync( int manual, int signaled )
+{
+    struct inproc_sync *event;
+
+    if (!(event = alloc_object( &inproc_sync_ops ))) return NULL;
+    event->type = manual ? FSYNC_MANUAL_EVENT : FSYNC_AUTO_EVENT;
+    event->fd = (int)msync_alloc_shm( signaled, 0xdeadbeef );
+    list_init( &event->entry );
+
+    if (event->fd <= 0)
+    {
+        set_error( STATUS_NO_MEMORY );
+        release_object( event );
+        return NULL;
+    }
+    return event;
+}
+
+struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned int count )
+{
+    struct inproc_sync *mutex;
+
+    if (!(mutex = alloc_object( &inproc_sync_ops ))) return NULL;
+    mutex->type = FSYNC_MUTEX;
+    mutex->fd = (int)msync_alloc_shm( (int)owner, (int)count );
+    list_add_tail( &inproc_mutexes, &mutex->entry );
+
+    if (mutex->fd <= 0)
+    {
+        set_error( STATUS_NO_MEMORY );
+        release_object( mutex );
+        return NULL;
+    }
+    return mutex;
+}
+
+struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned int max )
+{
+    struct inproc_sync *sem;
+
+    if (!(sem = alloc_object( &inproc_sync_ops ))) return NULL;
+    sem->type = FSYNC_SEMAPHORE;
+    sem->fd = (int)msync_alloc_shm( (int)initial, (int)max );
+    list_init( &sem->entry );
+
+    if (sem->fd <= 0)
+    {
+        set_error( STATUS_NO_MEMORY );
+        release_object( sem );
+        return NULL;
+    }
+    return sem;
+}
+
+static void inproc_sync_dump( struct object *obj, int verbose )
+{
+    struct inproc_sync *sync = (struct inproc_sync *)obj;
+    assert( obj->ops == &inproc_sync_ops );
+    fprintf( stderr, "Inproc msync type=%d, shm_idx=%d\n", sync->type, sync->fd );
+}
+
+void signal_inproc_sync( struct inproc_sync *sync )
+{
+    if (debug_level) fprintf( stderr, "msync_signal_inproc %d\n", sync->fd );
+    msync_signal_all( (unsigned int)sync->fd );
+}
+
+void reset_inproc_sync( struct inproc_sync *sync )
+{
+    if (debug_level) fprintf( stderr, "msync_reset_inproc %d\n", sync->fd );
+    msync_clear_shm( (unsigned int)sync->fd );
+}
+
+static int inproc_sync_signal( struct object *obj, unsigned int access, int signal )
+{
+    struct inproc_sync *sync = (struct inproc_sync *)obj;
+    assert( obj->ops == &inproc_sync_ops );
+    assert( signal == 0 || signal == 1 ); /* never called from signal_object */
+
+    if (signal) signal_inproc_sync( sync );
+    else reset_inproc_sync( sync );
+    return 1;
+}
+
+static void inproc_sync_destroy( struct object *obj )
+{
+    struct inproc_sync *sync = (struct inproc_sync *)obj;
+    assert( obj->ops == &inproc_sync_ops );
+    list_remove( &sync->entry );
+    if (sync->fd > 0)
+    {
+        if (sync->type == FSYNC_MUTEX)
+            msync_destroy_mutex( (unsigned int)sync->fd );
+        else
+            msync_destroy_semaphore( (unsigned int)sync->fd );
+    }
+}
+
+void abandon_inproc_mutexes( thread_id_t tid )
+{
+    struct inproc_sync *mutex;
+
+    msync_cleanup_thread( tid );
+    msync_abandon_retained_mutexes( tid );
+
+    LIST_FOR_EACH_ENTRY( mutex, &inproc_mutexes, struct inproc_sync, entry )
+        msync_abandon_mutex( (unsigned int)mutex->fd, tid );
+}
+
+static int get_obj_inproc_sync( struct object *obj, int *type )
+{
+    struct object *sync;
+    int fd = -1;
+
+    if (!(sync = get_obj_sync( obj ))) return -1;
+    if (sync->ops == &inproc_sync_ops)
+    {
+        struct inproc_sync *inproc = (struct inproc_sync *)sync;
+        *type = inproc->type;
+        fd = inproc->fd;
+    }
+
+    release_object( sync );
+    return fd;
+}
+
+#else /* NTSYNC_IOC_EVENT_READ || __APPLE__ */
 
 int get_inproc_device_fd(void)
 {
@@ -359,6 +558,7 @@ DECL_HANDLER(get_inproc_sync_fd)
 
     if ((fd = get_obj_inproc_sync( obj, &reply->type )) < 0) set_error( STATUS_NOT_IMPLEMENTED );
     else if (do_fsync()) reply->fsync_shm_idx = fsync_grab_shm_idx( fd );
+    else if (msync_is_ready()) reply->fsync_shm_idx = (unsigned int)fd;
     else send_client_fd( current->process, fd, req->handle );
 
     release_object( obj );
