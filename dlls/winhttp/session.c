@@ -1551,7 +1551,7 @@ static WCHAR *detect_autoproxyconfig_url_dhcp(void)
         TRACE( "adapter '%s' type %lu dhcpv4 enabled %d\n", wine_dbgstr_w(name), ptr->IfType, ptr->Dhcpv4Enabled );
 
         if (ptr->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-        /* FIXME: also skip adapters where DHCP is disabled */
+        if (!ptr->Dhcpv4Enabled) continue;
 
         size = 256;
         if (!(buf = malloc( size ))) goto done;
