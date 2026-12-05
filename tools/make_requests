@@ -426,22 +426,28 @@ if (update_file( "include/wine/server_protocol.h", @protocol_lines ))
     update_file( "include/wine/server_protocol.h", @protocol_lines );
 }
 
-### Output the dumping function tables
+### Output the dumping dispatchers (typed switch, no function-pointer casts)
 
-push @trace_lines, "typedef void (*dump_func)( const void *req );\n\n";
-push @trace_lines, "static const dump_func req_dumpers[REQ_NB_REQUESTS] =\n{\n";
+push @trace_lines, "static void call_req_dumper( enum request req, const void *req_data )\n{\n    switch (req)\n    {\n";
 foreach my $req (@requests)
 {
-    push @trace_lines, "    (dump_func)dump_${req}_request,\n";
+    push @trace_lines, "    case REQ_$req: dump_${req}_request( req_data ); break;\n";
 }
-push @trace_lines, "};\n\n";
+push @trace_lines, "    default: break;\n    }\n}\n\n";
 
-push @trace_lines, "static const dump_func reply_dumpers[REQ_NB_REQUESTS] =\n{\n";
+push @trace_lines, "static int has_reply_dumper( enum request req )\n{\n    switch (req)\n    {\n";
 foreach my $req (@requests)
 {
-    push @trace_lines, "    ", $replies{$req} ? "(dump_func)dump_${req}_reply,\n" : "NULL,\n";
+    push @trace_lines, "    case REQ_$req:\n" if $replies{$req};
 }
-push @trace_lines, "};\n\n";
+push @trace_lines, "        return 1;\n    default: return 0;\n    }\n}\n\n";
+
+push @trace_lines, "static void call_reply_dumper( enum request req, const void *reply )\n{\n    switch (req)\n    {\n";
+foreach my $req (@requests)
+{
+    push @trace_lines, "    case REQ_$req: dump_${req}_reply( reply ); break;\n" if $replies{$req};
+}
+push @trace_lines, "    default: break;\n    }\n}\n\n";
 
 push @trace_lines, "static const char * const req_names[REQ_NB_REQUESTS] =\n{\n";
 foreach my $req (@requests)
@@ -482,18 +488,17 @@ push @trace_header, "static data_size_t cur_size;\n\n";
 
 update_file( "server/request_trace.h", @trace_header, @trace_lines);
 
-### Output the request handlers list
+### Output the request handler dispatcher (typed switch, no function-pointer casts)
 
 my @request_lines = ( "#include \"request.h\"\n\n" );
 
 foreach my $req (@requests) { push @request_lines, "DECL_HANDLER($req);\n"; }
-push @request_lines, "\ntypedef void (*req_handler)( const void *req, void *reply );\n";
-push @request_lines, "static const req_handler req_handlers[REQ_NB_REQUESTS] =\n{\n";
+push @request_lines, "\nstatic inline void dispatch_req_handler( enum request req, const void *req_data, void *reply )\n{\n    switch (req)\n    {\n";
 foreach my $req (@requests)
 {
-    push @request_lines, "    (req_handler)req_$req,\n";
+    push @request_lines, "    case REQ_$req: req_$req( req_data, reply ); break;\n";
 }
-push @request_lines, "};\n\n";
+push @request_lines, "    default: set_error( STATUS_NOT_IMPLEMENTED ); break;\n    }\n}\n\n";
 
 foreach my $type (sort keys %formats)
 {

@@ -562,6 +562,15 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         }
         else result->virtual_flush.status = STATUS_INVALID_PARAMETER;
         break;
+    case APC_FLUSH_ICACHE:
+        result->type = call->type;
+        addr = wine_server_get_ptr( call->flush_icache.addr );
+        size = call->flush_icache.size;
+        if ((ULONG_PTR)addr == call->flush_icache.addr && size == call->flush_icache.size)
+            result->flush_icache.status = NtFlushInstructionCache( NtCurrentProcess(), addr, size );
+        else
+            result->flush_icache.status = STATUS_INVALID_PARAMETER;
+        break;
     case APC_VIRTUAL_LOCK:
         result->type = call->type;
         addr = wine_server_get_ptr( call->virtual_lock.addr );
