@@ -621,20 +621,29 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH RtlFlsFree( ULONG index )
         return STATUS_INVALID_PARAMETER;
     }
 
+restart:
     for (entry = fls_data.fls_list_head.Flink; entry != &fls_data.fls_list_head; entry = entry->Flink)
     {
         TEB_FLS_DATA *fls = CONTAINING_RECORD(entry, TEB_FLS_DATA, fls_list_entry);
+        void *fls_arg;
 
-        if (fls->fls_data_chunks[chunk_index] && fls->fls_data_chunks[chunk_index][idx + 1])
+        if (!fls->fls_data_chunks[chunk_index] || !(fls_arg = fls->fls_data_chunks[chunk_index][idx + 1]))
+            continue;
+
+        /* Clear the slot before invoking so a rescan or concurrent teardown
+         * never calls it twice. */
+        fls->fls_data_chunks[chunk_index][idx + 1] = NULL;
+        if (callback != (void *)~(ULONG_PTR)0)
         {
-            if (callback != (void *)~(ULONG_PTR)0)
-            {
-                TRACE_(relay)("Calling FLS callback %p, arg %p.\n", callback,
-                        fls->fls_data_chunks[chunk_index][idx + 1]);
+            TRACE_(relay)("Calling FLS callback %p, arg %p.\n", callback, fls_arg);
 
-                callback( fls->fls_data_chunks[chunk_index][idx + 1] );
-            }
-            fls->fls_data_chunks[chunk_index][idx + 1] = NULL;
+            /* Call without fls_section held: a callback may block on a thread
+             * that itself needs the lock (Windows holds no lock here). The list
+             * can change while unlocked, so rescan from the head afterwards. */
+            unlock_fls_data();
+            callback( fls_arg );
+            lock_fls_data();
+            goto restart;
         }
     }
 
@@ -711,6 +720,7 @@ void WINAPI DECLSPEC_HOTPATCH RtlProcessFlsData( void *teb_fls_data, ULONG flags
     if (flags & 1)
     {
         lock_fls_data();
+restart:
         for (i = 0; i < ARRAY_SIZE(fls->fls_data_chunks); ++i)
         {
             if (!fls->fls_data_chunks[i] || !fls_data.fls_callback_chunks[i]
@@ -720,18 +730,23 @@ void WINAPI DECLSPEC_HOTPATCH RtlProcessFlsData( void *teb_fls_data, ULONG flags
             for (index = 0; index < fls_chunk_size( i ); ++index)
             {
                 PFLS_CALLBACK_FUNCTION callback = fls_data.fls_callback_chunks[i]->callbacks[index].callback;
+                void *fls_arg = fls->fls_data_chunks[i][index + 1];
 
-                if (!fls->fls_data_chunks[i][index + 1])
+                if (!fls_arg)
                     continue;
 
+                /* Clear before invoking so a rescan or concurrent free can't double-call. */
+                fls->fls_data_chunks[i][index + 1] = NULL;
                 if (callback && callback != (void *)~(ULONG_PTR)0)
                 {
-                    TRACE_(relay)("Calling FLS callback %p, arg %p.\n", callback,
-                            fls->fls_data_chunks[i][index + 1]);
+                    TRACE_(relay)("Calling FLS callback %p, arg %p.\n", callback, fls_arg);
 
-                    callback( fls->fls_data_chunks[i][index + 1] );
+                    /* Call without fls_section held (see RtlFlsFree); rescan after. */
+                    unlock_fls_data();
+                    callback( fls_arg );
+                    lock_fls_data();
+                    goto restart;
                 }
-                fls->fls_data_chunks[i][index + 1] = NULL;
             }
         }
         /* Not using RemoveEntryList() as Windows does not zero list entry here. */
