@@ -58,6 +58,7 @@
 #include "process.h"
 #include "thread.h"
 #include "request.h"
+#include "shm_rpc.h"
 #include "user.h"
 #include "security.h"
 
@@ -432,6 +433,7 @@ static inline void init_thread_structure( struct thread *thread )
     thread->request_fd      = NULL;
     thread->reply_fd        = NULL;
     thread->wait_fd         = NULL;
+    thread->shm_rpc_slot    = -1;
     thread->state           = RUNNING;
     thread->exit_code       = 0;
     thread->priority        = 0;
@@ -638,8 +640,9 @@ static void cleanup_thread( struct thread *thread )
     }
     clear_apc_queue( &thread->system_apc );
     clear_apc_queue( &thread->user_apc );
-    free( thread->req_data );
+    if (!shm_rpc_is_shm_ptr( thread->req_data )) free( thread->req_data );
     free( thread->reply_data );
+    shm_rpc_detach_thread( thread );
     if (thread->request_fd) release_object( thread->request_fd );
     if (thread->reply_fd) release_object( thread->reply_fd );
     if (thread->wait_fd) release_object( thread->wait_fd );
@@ -1802,7 +1805,12 @@ static int init_thread( struct thread *thread, int reply_fd, int wait_fd )
 
     thread->reply_fd = create_anonymous_fd( &thread_fd_ops, reply_fd, &thread->obj, 0 );
     thread->wait_fd  = create_anonymous_fd( &thread_fd_ops, wait_fd, &thread->obj, 0 );
-    return thread->reply_fd && thread->wait_fd;
+    if (thread->reply_fd && thread->wait_fd)
+    {
+        shm_rpc_attach_thread( thread );
+        return 1;
+    }
+    return 0;
 
  error:
     if (reply_fd != -1) close( reply_fd );

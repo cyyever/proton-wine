@@ -983,6 +983,7 @@ SOURCES = \
 	wine/mscvpdb.h \
 	wine/mssign.h \
 	wine/msync_abi.h \
+	wine/shm_rpc_abi.h \
 	wine/nsi.h \
 	wine/opengl_driver.h \
 	wine/orpc.idl \
