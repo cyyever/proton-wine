@@ -248,7 +248,7 @@ MAKE_FUNCPTR(gnutls_pubkey_encrypt_data);
 MAKE_FUNCPTR(gnutls_pubkey_import_privkey);
 MAKE_FUNCPTR(gnutls_pubkey_init);
 
-#if defined(HAVE_GMP_H) && defined(SONAME_LIBGMP)
+#if defined(HAVE_GMP_H) && (defined(SONAME_LIBGMP) || defined(HAVE_STATIC_GMP))
 static BOOL dh_supported;
 static void *libgmp_handle;
 
@@ -287,6 +287,7 @@ MAKE_FUNCPTR(gcry_sexp_nth_data);
 
 #undef MAKE_FUNCPTR
 
+#ifndef HAVE_STATIC_GNUTLS
 static int compat_gnutls_cipher_tag(gnutls_cipher_hd_t handle, void *tag, size_t tag_size)
 {
     return GNUTLS_E_UNKNOWN_CIPHER_TYPE;
@@ -458,6 +459,7 @@ static int compat_gnutls_privkey_generate2(gnutls_privkey_t privkey, gnutls_pk_a
 {
     return GNUTLS_E_UNKNOWN_PK_ALGORITHM;
 }
+#endif
 
 static void gnutls_log( int level, const char *msg )
 {
@@ -479,6 +481,10 @@ static NTSTATUS gnutls_process_attach( void *args )
         setenv("GNUTLS_SYSTEM_PRIORITY_FILE", "/dev/null", 0);
     }
 
+#ifdef HAVE_STATIC_GNUTLS
+    libgnutls_handle = (void *)1;
+#define LOAD_FUNCPTR(f) p##f = f;
+#else
     if (!(libgnutls_handle = dlopen( SONAME_LIBGNUTLS, RTLD_NOW )))
     {
         ERR_(winediag)( "failed to load libgnutls, no support for encryption\n" );
@@ -491,6 +497,7 @@ static NTSTATUS gnutls_process_attach( void *args )
         ERR( "failed to load %s\n", #f ); \
         goto fail; \
     }
+#endif
 
     LOAD_FUNCPTR(gnutls_cipher_decrypt2)
     LOAD_FUNCPTR(gnutls_cipher_deinit)
@@ -514,7 +521,22 @@ static NTSTATUS gnutls_process_attach( void *args )
     LOAD_FUNCPTR(gnutls_pubkey_init);
 #undef LOAD_FUNCPTR
 
-#if defined(HAVE_GMP_H) && defined(SONAME_LIBGMP)
+#if defined(HAVE_GMP_H) && (defined(SONAME_LIBGMP) || defined(HAVE_STATIC_GMP))
+#ifdef HAVE_STATIC_GMP
+    libgmp_handle = (void *)1;
+#define LOAD_FUNCPTR(f) p##f = (f)
+    LOAD_FUNCPTR(mpz_init);
+    LOAD_FUNCPTR(mpz_clear);
+    LOAD_FUNCPTR(mpz_cmp);
+    LOAD_FUNCPTR(_mpz_cmp_ui);
+    LOAD_FUNCPTR(mpz_sizeinbase);
+    LOAD_FUNCPTR(mpz_import);
+    LOAD_FUNCPTR(mpz_export);
+    LOAD_FUNCPTR(mpz_mod);
+    LOAD_FUNCPTR(mpz_powm);
+    LOAD_FUNCPTR(mpz_sub_ui);
+#undef LOAD_FUNCPTR
+#else
 #define LOAD_FUNCPTR_STR(f) #f
 #define LOAD_FUNCPTR(f) \
     if (!(p##f = dlsym( libgmp_handle, LOAD_FUNCPTR_STR(f) ))) \
@@ -543,6 +565,7 @@ static NTSTATUS gnutls_process_attach( void *args )
     }
 #undef LOAD_FUNCPTR
 #undef LOAD_FUNCPTR_STR
+#endif
 #endif
 
 #if defined(HAVE_GCRYPT_H) && defined(SONAME_LIBGCRYPT)
@@ -584,12 +607,16 @@ static NTSTATUS gnutls_process_attach( void *args )
 #undef LOAD_FUNCPTR
 #endif
 
+#ifdef HAVE_STATIC_GNUTLS
+#define LOAD_FUNCPTR_OPT(f) p##f = (typeof(p##f))(void *)f;
+#else
 #define LOAD_FUNCPTR_OPT(f) \
     if (!(p##f = dlsym( libgnutls_handle, #f ))) \
     { \
         WARN( "failed to load %s\n", #f ); \
         p##f =  compat_##f; \
     }
+#endif
 
     LOAD_FUNCPTR_OPT(gnutls_cipher_tag)
     LOAD_FUNCPTR_OPT(gnutls_cipher_add_auth)
@@ -629,6 +656,13 @@ static NTSTATUS gnutls_process_attach( void *args )
         pgnutls_perror( ret );
         goto fail;
     }
+#ifdef HAVE_STATIC_GNUTLS
+    pgnutls_dh_params_init = gnutls_dh_params_init;
+    pgnutls_dh_params_deinit = gnutls_dh_params_deinit;
+    pgnutls_dh_params_generate2 = gnutls_dh_params_generate2;
+    pgnutls_dh_params_import_raw2 = gnutls_dh_params_import_raw2;
+    pgnutls_dh_params_export_raw = gnutls_dh_params_export_raw;
+#else
     if (!(pgnutls_dh_params_init = dlsym( libgnutls_handle, "gnutls_dh_params_init" )))
     {
         WARN("gnutls_dh_params_init not found\n");
@@ -649,19 +683,22 @@ static NTSTATUS gnutls_process_attach( void *args )
     {
         WARN("gnutls_dh_params_export_raw not found\n");
     }
+#endif
 
-#if defined(HAVE_GMP_H) && defined(SONAME_LIBGMP)
+#if defined(HAVE_GMP_H) && (defined(SONAME_LIBGMP) || defined(HAVE_STATIC_GMP))
     dh_supported = pgnutls_dh_params_init && pgnutls_dh_params_generate2 && pgnutls_dh_params_import_raw2
             && libgmp_handle;
 #else
     ERR_(winediag)("Compiled without DH support.\n");
 #endif
 
+#ifndef HAVE_STATIC_GNUTLS
     if (!(pgnutls_ecdh_compute_key = dlsym( libgnutls_handle, "_gnutls_ecdh_compute_key" ))
             && !(pgnutls_ecdh_compute_key = dlsym( libgnutls_handle, "gnutls_ecdh_compute_key" )))
     {
         WARN("gnutls_ecdh_compute_key not found\n");
     }
+#endif
 
     if (TRACE_ON( bcrypt ))
     {
@@ -674,13 +711,17 @@ static NTSTATUS gnutls_process_attach( void *args )
     return STATUS_SUCCESS;
 
 fail:
+#ifndef HAVE_STATIC_GNUTLS
     dlclose( libgnutls_handle );
+#endif
     libgnutls_handle = NULL;
 
-#if defined(HAVE_GMP_H) && defined(SONAME_LIBGMP)
+#if defined(HAVE_GMP_H) && (defined(SONAME_LIBGMP) || defined(HAVE_STATIC_GMP))
     if (libgmp_handle)
     {
+#ifndef HAVE_STATIC_GMP
         dlclose( libgmp_handle );
+#endif
         libgmp_handle = NULL;
     }
 #endif
@@ -694,13 +735,17 @@ static NTSTATUS gnutls_process_detach( void *args )
         if (TRACE_ON( bcrypt ))
             pgnutls_global_set_log_function( NULL );
         pgnutls_global_deinit();
+#ifndef HAVE_STATIC_GNUTLS
         dlclose( libgnutls_handle );
+#endif
         libgnutls_handle = NULL;
     }
     return STATUS_SUCCESS;
 
-#if defined(HAVE_GMP_H) && defined(SONAME_LIBGMP)
+#if defined(HAVE_GMP_H) && (defined(SONAME_LIBGMP) || defined(HAVE_STATIC_GMP))
+#ifndef HAVE_STATIC_GMP
     dlclose( libgmp_handle );
+#endif
     libgmp_handle = NULL;
 #endif
 
@@ -1361,7 +1406,7 @@ static gnutls_dh_params_t get_dh_params( gnutls_privkey_t privkey )
     return params;
 }
 
-#if defined(HAVE_GMP_H) && defined(SONAME_LIBGMP)
+#if defined(HAVE_GMP_H) && (defined(SONAME_LIBGMP) || defined(HAVE_STATIC_GMP))
 static NTSTATUS CDECL gen_random(void *buffer, unsigned int length)
 {
     unsigned int read_size;
@@ -3018,7 +3063,7 @@ static NTSTATUS privkey_set_rsa_oaep_params( gnutls_privkey_t key, gnutls_digest
 
 static NTSTATUS key_asymmetric_decrypt_gcrypt( void *args );
 
-#if defined(HAVE_GMP_H) && defined(SONAME_LIBGMP)
+#if defined(HAVE_GMP_H) && (defined(SONAME_LIBGMP) || defined(HAVE_STATIC_GMP))
 static NTSTATUS key_rsa_raw_crypt( struct key *key, BOOL is_decrypt, const UCHAR *input, ULONG input_len,
                                    UCHAR *output, ULONG output_len, ULONG *ret_len )
 {
@@ -3102,7 +3147,7 @@ static NTSTATUS key_asymmetric_decrypt( void *args )
     if (gcrypt_available && (params->flags == BCRYPT_PAD_NONE || params->flags == BCRYPT_PAD_OAEP))
         return key_asymmetric_decrypt_gcrypt( args );
 
-#if defined(HAVE_GMP_H) && defined(SONAME_LIBGMP)
+#if defined(HAVE_GMP_H) && (defined(SONAME_LIBGMP) || defined(HAVE_STATIC_GMP))
     if (params->key->alg_id == ALG_ID_RSA && params->flags == BCRYPT_PAD_NONE)
         return key_rsa_raw_crypt( params->key, TRUE, params->input, params->input_len,
                                   params->output, params->output_len, params->ret_len );
@@ -3486,7 +3531,7 @@ static NTSTATUS key_asymmetric_encrypt( void *args )
     if (gcrypt_available && (params->flags == BCRYPT_PAD_NONE || params->flags == BCRYPT_PAD_OAEP))
         return key_asymmetric_encrypt_gcrypt( args );
 
-#if defined(HAVE_GMP_H) && defined(SONAME_LIBGMP)
+#if defined(HAVE_GMP_H) && (defined(SONAME_LIBGMP) || defined(HAVE_STATIC_GMP))
     if (params->key->alg_id == ALG_ID_RSA && params->flags == BCRYPT_PAD_NONE)
         return key_rsa_raw_crypt( params->key, FALSE, params->input, params->input_len,
                                   params->output, params->output_len, params->ret_len );
@@ -3599,7 +3644,7 @@ static NTSTATUS key_asymmetric_derive_key( void *args )
     switch (priv_key->alg_id)
     {
         case ALG_ID_DH:
-#if defined(HAVE_GMP_H) && defined(SONAME_LIBGMP)
+#if defined(HAVE_GMP_H) && (defined(SONAME_LIBGMP) || defined(HAVE_STATIC_GMP))
         {
             mpz_t p, priv, peer, k;
             ULONG key_length;
@@ -3663,7 +3708,11 @@ static NTSTATUS key_asymmetric_derive_key( void *args )
         case ALG_ID_ECDH_P256:
         case ALG_ID_ECDH_P384:
         case ALG_ID_ECDH_P521:
+#ifdef HAVE_STATIC_GNUTLS
+        if (pgnutls_privkey_derive_secret)
+#else
         if (pgnutls_privkey_derive_secret != compat_gnutls_privkey_derive_secret)
+#endif
         {
             int ret;
 

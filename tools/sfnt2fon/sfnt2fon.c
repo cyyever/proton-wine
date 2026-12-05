@@ -26,7 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#ifdef SONAME_LIBFREETYPE
+#if defined(SONAME_LIBFREETYPE) || defined(HAVE_STATIC_FREETYPE)
 
 #ifdef HAVE_FT2BUILD_H
 #include <ft2build.h>
