@@ -3098,7 +3098,17 @@ void signal_init_process(void)
 
 void set_thread_teb( TEB *teb )
 {
+#ifdef __APPLE__
+    /* On macOS %gs is shared with the system pthread TSD and is swapped to the
+     * TEB only around Win32 code by the syscall dispatcher / signal handlers.
+     * The current TEB is located via RSP (see get_current_teb), not %gs, so we
+     * must leave %gs pointing at the pthread TSD here -- overwriting it with the
+     * raw TEB breaks the next pthread call. Mainline Wine has no set_thread_teb
+     * for this reason; make it a no-op on macOS. */
+    (void)teb;
+#else
     arch_prctl( ARCH_SET_GS, teb );
+#endif
 }
 
 /***********************************************************************

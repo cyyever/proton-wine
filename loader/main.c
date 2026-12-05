@@ -171,6 +171,19 @@ static void *try_dlopen( const char *argv0 )
 
     if ((p = remove_tail( dir, "/loader" )))
         path = build_path( p, "dlls/ntdll/ntdll.so" );
+#ifdef __APPLE__
+    else if ((p = remove_tail( dir, "/Contents/MacOS" )))
+    {
+        char *slash = strrchr( p, '/' );
+        if (slash && slash != p)
+        {
+            *slash = 0;
+            path = build_path( p, "lib/wine/x86_64-unix/ntdll.so" );
+        }
+        else
+            path = build_path( dir, "ntdll.so" );
+    }
+#endif
     else
         path = build_path( dir, "ntdll.so" );
 

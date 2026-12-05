@@ -38,7 +38,9 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
 #include <malloc.h>
+#endif
 #include <dlfcn.h>
 #ifdef HAVE_PWD_H
 # include <pwd.h>
@@ -69,6 +71,7 @@
 # include <pthread.h>
 # include <mach/mach.h>
 # include <mach/mach_error.h>
+# include <mach-o/dyld.h>
 # include <mach-o/getsect.h>
 # include <crt_externs.h>
 # ifndef _POSIX_SPAWN_DISABLE_ASLR
@@ -444,6 +447,19 @@ static void init_paths(void)
         bin_dir = build_relative_path( dll_dir, LIBDIR "/wine", BINDIR );
         data_dir = build_relative_path( dll_dir, LIBDIR "/wine", DATADIR "/wine" );
         wineloader = build_path( ntdll_dir, "wine" );
+#ifdef __APPLE__
+        {
+            char self_path[PATH_MAX], real_self[PATH_MAX];
+            uint32_t self_size = sizeof(self_path);
+            if (!_NSGetExecutablePath( self_path, &self_size ) &&
+                realpath( self_path, real_self ) &&
+                strstr( real_self, ".app/Contents/MacOS/" ))
+            {
+                free( (char *)wineloader );
+                wineloader = strdup( real_self );
+            }
+        }
+#endif
     }
 
     set_dll_path();
@@ -2421,7 +2437,9 @@ static void start_main_thread(void)
     set_thread_teb( teb );
 #endif
 
+#ifdef __linux__
     mallopt( M_PERTURB, 0xff );
+#endif
     init_startup_info();
     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
     set_load_order_app_name( main_wargv[0] );
@@ -2430,7 +2448,9 @@ static void start_main_thread(void)
     load_ntdll();
     load_wow64_ntdll( main_image_info.Machine );
     load_apiset_dll();
+#ifdef __linux__
     mallopt( M_PERTURB, 0 );
+#endif
     server_init_process_done();
 }
 

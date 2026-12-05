@@ -61,6 +61,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(fsync);
 #include "poppack.h"
 
 int fsync_enabled;
+
+#ifdef __linux__
 static int current_pid;
 
 /* futex_waitv interface */
@@ -1236,3 +1238,23 @@ NTSTATUS fsync_signal_and_wait( HANDLE signal, HANDLE wait, BOOLEAN alertable,
 
     return fsync_wait_objects( 1, &wait, TRUE, alertable, timeout );
 }
+
+#else  /* !__linux__ : fsync is futex-based (Linux only); stub out so callers
+        * fall back to server-side sync. fsync_enabled stays 0 -> never reached. */
+
+void fsync_init( DWORD pid ) { }
+NTSTATUS fsync_close( HANDLE handle ) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS fsync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev ) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS fsync_query_semaphore( HANDLE handle, void *info ) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS fsync_set_event( HANDLE handle, LONG *prev ) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS fsync_reset_event( HANDLE handle, LONG *prev ) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS fsync_pulse_event( HANDLE handle, LONG *prev ) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS fsync_query_event( HANDLE handle, void *info ) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS fsync_release_mutex( HANDLE handle, LONG *prev ) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS fsync_query_mutex( HANDLE handle, void *info ) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles, BOOLEAN wait_any,
+                             BOOLEAN alertable, const LARGE_INTEGER *timeout ) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS fsync_signal_and_wait( HANDLE signal, HANDLE wait,
+                                BOOLEAN alertable, const LARGE_INTEGER *timeout ) { return STATUS_NOT_IMPLEMENTED; }
+
+#endif  /* __linux__ */

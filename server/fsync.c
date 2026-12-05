@@ -310,7 +310,11 @@ int fsync_grab_shm_idx( unsigned int shm_idx )
 
 static inline int futex_wake( int *addr, int val )
 {
+#ifdef __linux__
     return syscall( __NR_futex, addr, 1, val, NULL, 0, 0 );
+#else
+    return 0;  /* fsync (Linux futex) unavailable on non-Linux; no-op */
+#endif
 }
 
 /* shm layout for events or event-like objects. */
