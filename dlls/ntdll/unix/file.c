@@ -219,6 +219,10 @@ struct dir_data_names
     const WCHAR *long_name;          /* long file name in Unicode */
     const WCHAR *short_name;         /* short file name in Unicode */
     const char  *unix_name;          /* Unix file name in host encoding */
+#ifdef __APPLE__
+    BOOL         has_stat;           /* pre-populated stat from getattrlistbulk */
+    struct stat  st;                 /* cached lstat metadata for this enumeration */
+#endif
 };
 
 struct dir_data
@@ -452,13 +456,9 @@ static BOOL xattr_exists( const char **path, int *filedes, const char *name )
 #endif
 
 
+#ifndef __APPLE__
 static int xattr_get( const char *path, const char *name, void *value, size_t size )
 {
-#ifdef __APPLE__
-    if (!xattr_exists( &path, NULL, name ))
-        return -1;
-#endif
-
 #ifdef HAVE_SYS_XATTR_H
 # ifdef XATTR_ADDITIONAL_OPTIONS
     return getxattr( path, name, value, size, 0, 0 );
@@ -473,6 +473,7 @@ static int xattr_get( const char *path, const char *name, void *value, size_t si
     return -1;
 #endif
 }
+#endif
 
 
 static int xattr_fget( int filedes, const char *name, void *value, size_t size )
@@ -560,6 +561,9 @@ static BOOL add_dir_data_names( struct dir_data *data, const WCHAR *long_name,
 
     if (!(names[data->count].long_name = add_dir_data_nameW( data, long_name ))) return FALSE;
     if (!(names[data->count].unix_name = add_dir_data_nameA( data, unix_name ))) return FALSE;
+#ifdef __APPLE__
+    names[data->count].has_stat = FALSE;
+#endif
     data->count++;
     return TRUE;
 }
@@ -1683,13 +1687,87 @@ static BOOL fd_is_mount_point( int fd, const struct stat *st )
 static unsigned int server_get_unix_name( HANDLE handle, char **unix_name );
 
 
+#ifdef __APPLE__
+/* Query both Wine xattrs using a single listxattr/flistxattr call on macOS,
+ * avoiding two separate listxattr syscalls per file when neither xattr exists. */
+static void xattr_query_info( const char *path, int fd, ULONG *attr, ULONG *reparse_tag )
+{
+    char xattrs[1024];
+    ssize_t ret, i = 0;
+    BOOL has_reparse = FALSE, has_dos = FALSE;
+
+    ret = path ? listxattr( path, xattrs, sizeof(xattrs), 0 )
+               : flistxattr( fd, xattrs, sizeof(xattrs), 0 );
+    if (ret == -1)
+    {
+        if (errno == ERANGE)
+        {
+            has_reparse = TRUE;
+            has_dos = TRUE;
+        }
+        else if (errno != ENOTSUP && errno != EPERM && errno != EACCES)
+        {
+            WARN( "Failed to list extended attributes%s%s. errno %d (%s)\n",
+                  path ? " from " : "", path ? debugstr_a(path) : "", errno, strerror( errno ) );
+        }
+    }
+    else
+    {
+        while (i < ret)
+        {
+            const char *name = &xattrs[i];
+            size_t len = strnlen( name, (size_t)(ret - i) );
+            if (len == sizeof(XATTR_REPARSE) - 1 && !memcmp( name, XATTR_REPARSE, len ))
+                has_reparse = TRUE;
+            else if (len == sizeof(SAMBA_XATTR_DOS_ATTRIB) - 1 && !memcmp( name, SAMBA_XATTR_DOS_ATTRIB, len ))
+                has_dos = TRUE;
+            i += len + 1;
+        }
+    }
+
+    if (has_reparse)
+    {
+        char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+        ssize_t attr_len = path ? getxattr( path, XATTR_REPARSE, buffer, sizeof(buffer), 0, 0 )
+                                : fgetxattr( fd, XATTR_REPARSE, buffer, sizeof(buffer), 0, 0 );
+        if (attr_len >= (ssize_t)sizeof(ULONG))
+        {
+            *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+            if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
+        }
+    }
+
+    if (has_dos)
+    {
+        char attr_data[65];
+        ssize_t attr_len = path ? getxattr( path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data) - 1, 0, 0 )
+                                : fgetxattr( fd, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data) - 1, 0, 0 );
+        if (attr_len != -1)
+        {
+            *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
+            return;
+        }
+        if (errno != ENOTSUP && errno != ENOATTR)
+            WARN( "Failed to get extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)\n",
+                  errno, strerror( errno ) );
+    }
+
+    if (path && is_hidden_file( path ))
+        *attr |= FILE_ATTRIBUTE_HIDDEN;
+}
+#endif
+
+
 /* get the stat info and file attributes for a file (by file descriptor) */
 static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
                              struct stat *st, ULONG *attr, ULONG *reparse_tag )
 {
+#ifndef __APPLE__
     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
     char attr_data[65];
-    int attr_len, ret;
+    int attr_len;
+#endif
+    int ret;
 
     *attr = 0;
     ret = fstat( fd, st );
@@ -1706,6 +1784,9 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
         }
     }
 
+#ifdef __APPLE__
+    xattr_query_info( NULL, fd, attr, reparse_tag );
+#else
     attr_len = xattr_fget( fd, XATTR_REPARSE, buffer, sizeof(buffer) );
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
@@ -1728,6 +1809,7 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
         WARN( "Failed to get extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)\n",
               errno, strerror( errno ) );
     }
+#endif
     return ret;
 }
 
@@ -1807,11 +1889,14 @@ static NTSTATUS fd_set_file_info( int fd, HANDLE handle, UINT attr, BOOL force_s
 /* get the stat info and file attributes for a file (by name) */
 static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG *reparse_tag )
 {
+#ifndef __APPLE__
     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    char attr_data[65];
+    int attr_len;
+#endif
     size_t len = strlen( path );
     char *parent_path;
-    char attr_data[65];
-    int attr_len, ret;
+    int ret;
 
     *attr = 0;
     ret = lstat( path, st );
@@ -1846,6 +1931,9 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
     }
     *attr |= get_file_attributes( st );
 
+#ifdef __APPLE__
+    xattr_query_info( path, -1, attr, reparse_tag );
+#else
     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
@@ -1870,6 +1958,7 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
         WARN( "Failed to get extended attribute " SAMBA_XATTR_DOS_ATTRIB " from %s. errno %d (%s)\n",
               debugstr_a(path), errno, strerror( errno ) );
     }
+#endif
     return ret;
 }
 
@@ -2462,15 +2551,36 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, I
     struct stat st;
     ULONG name_len, start, dir_size, attributes, reparse_tag;
 
-    if (get_file_info( names->unix_name, &st, &attributes, &reparse_tag ) == -1)
+#ifdef __APPLE__
+    if (names->has_stat)
     {
-        TRACE( "file no longer exists %s\n", debugstr_a(names->unix_name) );
-        return STATUS_SUCCESS;
+        st = names->st;
+        if (is_ignored_file( &st ))
+        {
+            TRACE( "ignoring file %s\n", debugstr_a(names->unix_name) );
+            return STATUS_SUCCESS;
+        }
+        attributes = 0;
+        reparse_tag = 0;
+        if (class != FileNamesInformation)
+        {
+            attributes |= get_file_attributes( &st );
+            xattr_query_info( names->unix_name, -1, &attributes, &reparse_tag );
+        }
     }
-    if (is_ignored_file( &st ))
+    else
+#endif
     {
-        TRACE( "ignoring file %s\n", debugstr_a(names->unix_name) );
-        return STATUS_SUCCESS;
+        if (get_file_info( names->unix_name, &st, &attributes, &reparse_tag ) == -1)
+        {
+            TRACE( "file no longer exists %s\n", debugstr_a(names->unix_name) );
+            return STATUS_SUCCESS;
+        }
+        if (is_ignored_file( &st ))
+        {
+            TRACE( "ignoring file %s\n", debugstr_a(names->unix_name) );
+            return STATUS_SUCCESS;
+        }
     }
     start = dir_info_align( io->Information );
     dir_size = dir_info_size( class, 0 );
@@ -2703,6 +2813,252 @@ done:
 }
 
 
+#ifdef __APPLE__
+/***********************************************************************
+ *           read_directory_data_getattrlistbulk
+ *
+ * Read a directory and its lstat metadata in bulk using macOS getattrlistbulk(2).
+ * Symlinks, mount-point fallbacks, "." and ".." leave has_stat = FALSE so
+ * get_dir_data_entry falls back to get_file_info() with exact Wine semantics.
+ */
+static NTSTATUS read_directory_data_getattrlistbulk( struct dir_data *data, const UNICODE_STRING *mask )
+{
+    static const uint32_t req_common = ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
+                                       ATTR_CMN_CRTIME | ATTR_CMN_MODTIME |
+                                       ATTR_CMN_CHGTIME | ATTR_CMN_ACCTIME |
+                                       ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS |
+                                       ATTR_CMN_FILEID;
+    static const uint32_t req_file = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE |
+                                     ATTR_FILE_DATALENGTH;
+    static const size_t bulk_buf_size = 32768;
+    struct attrlist al;
+    struct stat dir_st;
+    char *bulk_buf;
+    int dir_fd;
+    BOOL first_call = TRUE;
+    NTSTATUS status = STATUS_NO_MEMORY;
+
+    dir_fd = open( ".", O_RDONLY );
+    if (dir_fd == -1) return STATUS_NO_SUCH_FILE;
+    if (fstat( dir_fd, &dir_st ) == -1)
+    {
+        close( dir_fd );
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (!(bulk_buf = malloc( bulk_buf_size )))
+    {
+        close( dir_fd );
+        return STATUS_NO_MEMORY;
+    }
+
+    memset( &al, 0, sizeof(al) );
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | req_common | ATTR_CMN_ERROR;
+    al.dirattr = ATTR_DIR_MOUNTSTATUS;
+    al.fileattr = req_file;
+
+    for (;;)
+    {
+        int cnt, k;
+        const char *p, *buf_end;
+
+        cnt = getattrlistbulk( dir_fd, &al, bulk_buf, bulk_buf_size, 0 );
+        if (cnt < 0)
+        {
+            if (errno == EINTR) continue;
+            status = first_call ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+            goto done;
+        }
+
+        if (first_call)
+        {
+            first_call = FALSE;
+            if (!append_entry( data, ".", NULL, mask )) goto done;
+            if (!append_entry( data, "..", NULL, mask )) goto done;
+        }
+
+        if (cnt == 0)
+        {
+            status = STATUS_SUCCESS;
+            break;
+        }
+
+        p = bulk_buf;
+        buf_end = bulk_buf + bulk_buf_size;
+        for (k = 0; k < cnt; k++)
+        {
+            uint32_t entry_len;
+            attribute_set_t ret;
+            const char *f, *entry_end;
+            const char *name = NULL;
+            dev_t dev = 0;
+            fsobj_type_t obj_type = VNON;
+            struct timespec crtime = {0, 0}, modtime = {0, 0}, chgtime = {0, 0}, acctime = {0, 0};
+            uint32_t access_mask = 0, cmn_flags = 0, entry_err = 0, mount_status = 0, link_count = 1;
+            uint64_t file_id = 0;
+            off_t alloc_size = 0, data_len = 0;
+            BOOL parse_ok = TRUE;
+
+            if (p + sizeof(entry_len) > buf_end) break;
+            memcpy( &entry_len, p, sizeof(entry_len) );
+            if (entry_len < sizeof(entry_len) + sizeof(ret) || p + entry_len > buf_end) break;
+            entry_end = p + entry_len;
+
+            f = p + sizeof(entry_len);
+            memcpy( &ret, f, sizeof(ret) );
+            f += sizeof(ret);
+
+            /* Per getattrlistbulk(2), ATTR_CMN_ERROR immediately follows ATTR_CMN_RETURNED_ATTRS. */
+            if (ret.commonattr & ATTR_CMN_ERROR)
+            {
+                if (f + sizeof(entry_err) > entry_end) parse_ok = FALSE;
+                else { memcpy( &entry_err, f, sizeof(entry_err) ); f += sizeof(entry_err); }
+            }
+            if (parse_ok && (ret.commonattr & ATTR_CMN_NAME))
+            {
+                attrreference_t ref;
+                if (f + sizeof(ref) > entry_end) { parse_ok = FALSE; }
+                else
+                {
+                    memcpy( &ref, f, sizeof(ref) );
+                    if (ref.attr_dataoffset >= 0 && ref.attr_length > 0 &&
+                        f + ref.attr_dataoffset + ref.attr_length <= entry_end &&
+                        f[ref.attr_dataoffset + ref.attr_length - 1] == '\0')
+                        name = f + ref.attr_dataoffset;
+                    f += sizeof(ref);
+                }
+            }
+            if (parse_ok && (ret.commonattr & ATTR_CMN_DEVID))
+            {
+                if (f + sizeof(dev) > entry_end) parse_ok = FALSE;
+                else { memcpy( &dev, f, sizeof(dev) ); f += sizeof(dev); }
+            }
+            if (parse_ok && (ret.commonattr & ATTR_CMN_OBJTYPE))
+            {
+                if (f + sizeof(obj_type) > entry_end) parse_ok = FALSE;
+                else { memcpy( &obj_type, f, sizeof(obj_type) ); f += sizeof(obj_type); }
+            }
+            if (parse_ok && (ret.commonattr & ATTR_CMN_CRTIME))
+            {
+                if (f + sizeof(crtime) > entry_end) parse_ok = FALSE;
+                else { memcpy( &crtime, f, sizeof(crtime) ); f += sizeof(crtime); }
+            }
+            if (parse_ok && (ret.commonattr & ATTR_CMN_MODTIME))
+            {
+                if (f + sizeof(modtime) > entry_end) parse_ok = FALSE;
+                else { memcpy( &modtime, f, sizeof(modtime) ); f += sizeof(modtime); }
+            }
+            if (parse_ok && (ret.commonattr & ATTR_CMN_CHGTIME))
+            {
+                if (f + sizeof(chgtime) > entry_end) parse_ok = FALSE;
+                else { memcpy( &chgtime, f, sizeof(chgtime) ); f += sizeof(chgtime); }
+            }
+            if (parse_ok && (ret.commonattr & ATTR_CMN_ACCTIME))
+            {
+                if (f + sizeof(acctime) > entry_end) parse_ok = FALSE;
+                else { memcpy( &acctime, f, sizeof(acctime) ); f += sizeof(acctime); }
+            }
+            if (parse_ok && (ret.commonattr & ATTR_CMN_ACCESSMASK))
+            {
+                if (f + sizeof(access_mask) > entry_end) parse_ok = FALSE;
+                else { memcpy( &access_mask, f, sizeof(access_mask) ); f += sizeof(access_mask); }
+            }
+            if (parse_ok && (ret.commonattr & ATTR_CMN_FLAGS))
+            {
+                if (f + sizeof(cmn_flags) > entry_end) parse_ok = FALSE;
+                else { memcpy( &cmn_flags, f, sizeof(cmn_flags) ); f += sizeof(cmn_flags); }
+            }
+            if (parse_ok && (ret.commonattr & ATTR_CMN_FILEID))
+            {
+                if (f + sizeof(file_id) > entry_end) parse_ok = FALSE;
+                else { memcpy( &file_id, f, sizeof(file_id) ); f += sizeof(file_id); }
+            }
+            if (parse_ok && (ret.dirattr & ATTR_DIR_MOUNTSTATUS))
+            {
+                if (f + sizeof(mount_status) > entry_end) parse_ok = FALSE;
+                else { memcpy( &mount_status, f, sizeof(mount_status) ); f += sizeof(mount_status); }
+            }
+            if (parse_ok && (ret.fileattr & ATTR_FILE_LINKCOUNT))
+            {
+                if (f + sizeof(link_count) > entry_end) parse_ok = FALSE;
+                else { memcpy( &link_count, f, sizeof(link_count) ); f += sizeof(link_count); }
+            }
+            if (parse_ok && (ret.fileattr & ATTR_FILE_ALLOCSIZE))
+            {
+                if (f + sizeof(alloc_size) > entry_end) parse_ok = FALSE;
+                else { memcpy( &alloc_size, f, sizeof(alloc_size) ); f += sizeof(alloc_size); }
+            }
+            if (parse_ok && (ret.fileattr & ATTR_FILE_DATALENGTH))
+            {
+                if (f + sizeof(data_len) > entry_end) parse_ok = FALSE;
+                else { memcpy( &data_len, f, sizeof(data_len) ); f += sizeof(data_len); }
+            }
+
+            if (name && strcmp( name, "." ) && strcmp( name, ".." ))
+            {
+                unsigned int prev_count = data->count;
+
+                if (!append_entry( data, name, NULL, mask )) goto done;
+
+                if (data->count > prev_count && parse_ok && !entry_err &&
+                    (ret.commonattr & req_common) == req_common)
+                {
+                    struct dir_data_names *dst = &data->names[data->count - 1];
+                    BOOL is_firmlink = FALSE;
+#ifdef SF_FIRMLINK
+                    is_firmlink = (cmn_flags & SF_FIRMLINK) != 0;
+#endif
+                    if (is_firmlink)
+                    {
+                        /* Firmlink attrs reflect the link, not the target; fall back to get_file_info(). */
+                    }
+                    else if (obj_type == VREG && (ret.fileattr & req_file) == req_file)
+                    {
+                        memset( &dst->st, 0, sizeof(dst->st) );
+                        dst->st.st_dev = dev;
+                        dst->st.st_ino = file_id;
+                        dst->st.st_mode = S_IFREG | (access_mask & 07777);
+                        dst->st.st_nlink = (nlink_t)link_count;
+                        dst->st.st_size = data_len;
+                        dst->st.st_blocks = alloc_size / 512;
+                        dst->st.st_mtimespec = modtime;
+                        dst->st.st_ctimespec = chgtime;
+                        dst->st.st_atimespec = acctime;
+                        dst->st.st_birthtimespec = crtime;
+                        dst->has_stat = TRUE;
+                    }
+                    else if (obj_type == VDIR && (ret.dirattr & ATTR_DIR_MOUNTSTATUS) &&
+                             !(mount_status & DIR_MNTSTATUS_MNTPOINT) &&
+                             dev == dir_st.st_dev && file_id != dir_st.st_ino)
+                    {
+                        /* Mount points return underlying FS attrs in getattrlistbulk; leave has_stat = FALSE
+                         * for them so get_file_info() queries the mounted root and marks IO_REPARSE_TAG_MOUNT_POINT. */
+                        memset( &dst->st, 0, sizeof(dst->st) );
+                        dst->st.st_dev = dev;
+                        dst->st.st_ino = file_id;
+                        dst->st.st_mode = S_IFDIR | (access_mask & 07777);
+                        dst->st.st_nlink = 1;
+                        dst->st.st_mtimespec = modtime;
+                        dst->st.st_ctimespec = chgtime;
+                        dst->st.st_atimespec = acctime;
+                        dst->st.st_birthtimespec = crtime;
+                        dst->has_stat = TRUE;
+                    }
+                }
+            }
+            p += entry_len;
+        }
+    }
+
+done:
+    free( bulk_buf );
+    close( dir_fd );
+    return status;
+}
+#endif
+
+
 /***********************************************************************
  *           read_directory_data
  *
@@ -2731,6 +3087,11 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
             if (!(status = read_directory_data_stat( data, unix_name ))) return status;
         }
     }
+
+#ifdef __APPLE__
+    status = read_directory_data_getattrlistbulk( data, mask );
+    if (status != STATUS_NOT_SUPPORTED) return status;
+#endif
 
     return read_directory_data_readdir( data, mask );
 }
