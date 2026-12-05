@@ -22,9 +22,7 @@
 
 #import <AppKit/AppKit.h>
 #import <IOKit/graphics/IOGraphicsLib.h>
-#ifdef HAVE_MTLDEVICE_REGISTRYID
 #import <Metal/Metal.h>
-#endif
 #include <dlfcn.h>
 #include "macdrv_cocoa.h"
 
@@ -171,8 +169,6 @@ done:
     return ret;
 }
 }
-
-#ifdef HAVE_MTLDEVICE_REGISTRYID
 
 /***********************************************************************
  *              macdrv_get_gpu_info_from_registry_id
@@ -328,147 +324,22 @@ static int macdrv_get_gpu_info_from_display_id_using_metal(struct macdrv_gpu* gp
 }
 }
 
-#else
-
-static int macdrv_get_gpus_from_metal(struct macdrv_gpu** new_gpus, int* count)
-{
-    return -1;
-}
-
-static int macdrv_get_gpu_info_from_display_id_using_metal(struct macdrv_gpu* gpu, CGDirectDisplayID display_id)
-{
-    return -1;
-}
-
-#endif
-
 /***********************************************************************
  *              macdrv_get_gpu_info_from_display_id
  *
- * Get GPU information from a display id.
+ * Get GPU information from a display id using Metal.
  *
  * Returns non-zero value on failure.
  */
 static int macdrv_get_gpu_info_from_display_id(struct macdrv_gpu* gpu, CGDirectDisplayID display_id)
 {
-    int ret;
-    io_registry_entry_t entry;
-
-    ret = macdrv_get_gpu_info_from_display_id_using_metal(gpu, display_id);
-    if (ret)
-    {
-        entry = CGDisplayIOServicePort(display_id);
-        ret = macdrv_get_gpu_info_from_entry(gpu, entry);
-    }
-    return ret;
-}
-
-/***********************************************************************
- *              macdrv_get_gpus_from_iokit
- *
- * Get a list of GPUs from IOKit.
- * This is a fallback for 32bit build or older Mac OS version where Metal is unavailable.
- *
- * Returns non-zero value on failure with parameters unchanged and zero on success.
- */
-static int macdrv_get_gpus_from_iokit(struct macdrv_gpu** new_gpus, int* count)
-{
-    static const int MAX_GPUS = 4;
-    struct macdrv_gpu primary_gpu = {0};
-    io_registry_entry_t entry;
-    io_iterator_t iterator;
-    struct macdrv_gpu* gpus;
-    int integrated_index = -1;
-    int primary_index = 0;
-    int gpu_count = 0;
-    char buffer[64];
-    int ret = -1;
-    int i;
-
-    gpus = calloc(MAX_GPUS, sizeof(*gpus));
-    if (!gpus)
-        goto done;
-
-    if (IOServiceGetMatchingServices(0, IOServiceMatching("IOPCIDevice"), &iterator)
-        != kIOReturnSuccess)
-        goto done;
-
-    while ((entry = IOIteratorNext(iterator)))
-    {
-        if (!get_entry_property_string(entry, CFSTR("IOName"), buffer, sizeof(buffer)) &&
-            !strcmp(buffer, "display") &&
-            !macdrv_get_gpu_info_from_entry(&gpus[gpu_count], entry))
-        {
-            gpu_count++;
-            assert(gpu_count < MAX_GPUS);
-        }
-        IOObjectRelease(entry);
-    }
-    IOObjectRelease(iterator);
-
-    macdrv_get_gpu_info_from_display_id(&primary_gpu, CGMainDisplayID());
-
-    /* If there are more than two GPUs and an Intel card exists,
-     * assume an automatic graphics pair exists and hide the integrated GPU */
-    if (gpu_count > 1)
-    {
-        for (i = 0; i < gpu_count; i++)
-        {
-            /* FIXME:
-             * Find integrated GPU without Metal support.
-             * Assuming integrated GPU vendor is Intel for now */
-            if (gpus[i].vendor_id == 0x8086)
-            {
-                integrated_gpu_id = gpus[i].id;
-                integrated_index = i;
-            }
-
-            if (gpus[i].id == primary_gpu.id)
-            {
-                primary_index = i;
-            }
-        }
-
-        if (integrated_index != -1)
-        {
-            if (integrated_index != gpu_count - 1)
-                gpus[integrated_index] = gpus[gpu_count - 1];
-
-            /* FIXME:
-             * Find the dedicated GPU in an automatic graphics switching pair and use that as primary GPU.
-             * Choose the first dedicated GPU as primary */
-            if (primary_index == integrated_index)
-                primary_index = 0;
-            else if (primary_index == gpu_count - 1)
-                primary_index = integrated_index;
-
-            dedicated_gpu_id = gpus[primary_index].id;
-            gpu_count--;
-        }
-    }
-
-    /* Make sure the first GPU is primary */
-    if (primary_index)
-    {
-        struct macdrv_gpu tmp;
-        tmp = gpus[0];
-        gpus[0] = gpus[primary_index];
-        gpus[primary_index] = tmp;
-    }
-
-    *new_gpus = gpus;
-    *count = gpu_count;
-    ret = 0;
-done:
-    if (ret)
-        macdrv_free_gpus(gpus);
-    return ret;
+    return macdrv_get_gpu_info_from_display_id_using_metal(gpu, display_id);
 }
 
 /***********************************************************************
  *              macdrv_get_gpus
  *
- * Get a list of GPUs currently in the system. The first GPU is primary.
+ * Get a list of GPUs currently in the system via Metal. The first GPU is primary.
  * Call macdrv_free_gpus() when you are done using the data.
  *
  * Returns non-zero value on failure with parameters unchanged and zero on success.
@@ -478,10 +349,7 @@ int macdrv_get_gpus(struct macdrv_gpu** new_gpus, int* count)
     integrated_gpu_id = 0;
     dedicated_gpu_id = 0;
 
-    if (!macdrv_get_gpus_from_metal(new_gpus, count))
-        return 0;
-    else
-        return macdrv_get_gpus_from_iokit(new_gpus, count);
+    return macdrv_get_gpus_from_metal(new_gpus, count);
 }
 
 /***********************************************************************
