@@ -53,4 +53,138 @@ NTSTATUS CDECL winedmo_demuxer_stream_name( struct winedmo_demuxer demuxer, UINT
 NTSTATUS CDECL winedmo_demuxer_stream_type( struct winedmo_demuxer demuxer, UINT stream,
                                             GUID *major, union winedmo_format **format );
 
+struct winedmo_video_converter { UINT64 handle; };
+
+struct winedmo_video_format
+{
+    GUID subtype;
+    UINT32 width;
+    UINT32 height;
+    INT32 stride;       /* signed: negative = bottom-up RGB, 0 = default top-down */
+    UINT32 color_range; /* 0 = limited (16-235), 1 = full (0-255) */
+    UINT32 color_space; /* 0 = auto (BT.601 SD / BT.709 HD), 1 = BT.601, 2 = BT.709 */
+};
+
+NTSTATUS CDECL winedmo_video_converter_create( const struct winedmo_video_format *input,
+                                               const struct winedmo_video_format *output,
+                                               struct winedmo_video_converter *converter );
+NTSTATUS CDECL winedmo_video_converter_destroy( struct winedmo_video_converter *converter );
+NTSTATUS CDECL winedmo_video_converter_convert( struct winedmo_video_converter converter,
+                                                const void *src, UINT32 src_size,
+                                                void *dst, UINT32 dst_size );
+
+struct winedmo_audio_resampler { UINT64 handle; };
+
+struct winedmo_audio_format
+{
+    UINT32 format_tag;      /* WAVE_FORMAT_PCM (1) or WAVE_FORMAT_IEEE_FLOAT (3) */
+    UINT32 channels;
+    UINT32 sample_rate;
+    UINT32 bits_per_sample; /* 8, 16, 24, 32 */
+    UINT32 channel_mask;    /* 0 = default layout for channel count */
+};
+
+NTSTATUS CDECL winedmo_audio_resampler_create( const struct winedmo_audio_format *input,
+                                               const struct winedmo_audio_format *output,
+                                               struct winedmo_audio_resampler *resampler );
+NTSTATUS CDECL winedmo_audio_resampler_destroy( struct winedmo_audio_resampler *resampler );
+NTSTATUS CDECL winedmo_audio_resampler_push( struct winedmo_audio_resampler resampler,
+                                             const void *src, UINT32 src_size );
+NTSTATUS CDECL winedmo_audio_resampler_pull( struct winedmo_audio_resampler resampler,
+                                             void *dst, UINT32 dst_capacity,
+                                             UINT32 *dst_size, UINT32 *remaining );
+NTSTATUS CDECL winedmo_audio_resampler_drain( struct winedmo_audio_resampler resampler );
+NTSTATUS CDECL winedmo_audio_resampler_flush( struct winedmo_audio_resampler resampler );
+
+struct winedmo_decoder { UINT64 handle; };
+
+struct winedmo_audio_decoder_config
+{
+    GUID subtype;
+    UINT32 channels;
+    UINT32 sample_rate;
+    UINT32 bits_per_sample;
+    UINT32 block_align;
+    UINT32 avg_bytes_per_sec;
+    UINT32 payload_type;      /* AAC HEAACWAVEINFO wPayloadType: 0=raw, 1=ADTS, 3=LOAS */
+    UINT32 channel_mask;      /* input channel mask (0 = default) */
+    struct winedmo_audio_format output;
+};
+
+#define WINEDMO_DECODER_PKT_FLAG_HAS_PTS       1
+#define WINEDMO_DECODER_PKT_FLAG_DISCONTINUITY 2
+
+struct winedmo_decoder_packet
+{
+    const void *data;
+    UINT32 size;
+    UINT32 flags;
+    INT64 pts;                /* 100ns MF units */
+    INT64 duration;           /* 100ns MF units */
+};
+
+#define WINEDMO_DECODER_OUT_FLAG_HAS_PTS       1
+#define WINEDMO_DECODER_OUT_FLAG_KEYFRAME      2
+
+struct winedmo_decoder_output_info
+{
+    UINT32 size;              /* bytes written to dst */
+    union
+    {
+        UINT32 remaining;     /* audio: bytes still queued in FIFO after this read */
+        UINT32 width;         /* video: decoded frame width (also set on STATUS_MEDIA_CHANGED) */
+    };
+    INT64 pts;                /* 100ns MF units */
+    INT64 duration;           /* 100ns MF units */
+    UINT32 flags;
+    union
+    {
+        UINT32 pad;
+        UINT32 height;        /* video: decoded frame height (also set on STATUS_MEDIA_CHANGED) */
+    };
+};
+
+NTSTATUS CDECL winedmo_audio_decoder_check( const GUID *subtype );
+NTSTATUS CDECL winedmo_audio_decoder_create( const struct winedmo_audio_decoder_config *cfg,
+                                             const void *extradata, UINT32 extradata_size,
+                                             struct winedmo_decoder *out );
+NTSTATUS CDECL winedmo_audio_decoder_destroy( struct winedmo_decoder *dec );
+NTSTATUS CDECL winedmo_audio_decoder_process_input( struct winedmo_decoder dec,
+                                                    const struct winedmo_decoder_packet *pkt );
+NTSTATUS CDECL winedmo_audio_decoder_process_output( struct winedmo_decoder dec,
+                                                     void *dst, UINT32 dst_capacity,
+                                                     struct winedmo_decoder_output_info *info );
+NTSTATUS CDECL winedmo_audio_decoder_drain( struct winedmo_decoder dec );
+NTSTATUS CDECL winedmo_audio_decoder_flush( struct winedmo_decoder dec );
+
+#define WINEDMO_VIDEO_DECODER_FLAG_LOW_LATENCY     1
+#define WINEDMO_VIDEO_DECODER_FLAG_ALIGN_16        2
+#define WINEDMO_VIDEO_DECODER_FLAG_EDGE_REPLICATE  4
+
+struct winedmo_video_decoder_config
+{
+    GUID subtype;
+    UINT32 width;
+    UINT32 height;
+    UINT32 flags;
+    UINT32 pad;
+    struct winedmo_video_format output;
+};
+
+NTSTATUS CDECL winedmo_video_decoder_check( const GUID *subtype );
+NTSTATUS CDECL winedmo_video_decoder_create( const struct winedmo_video_decoder_config *cfg,
+                                             const void *extradata, UINT32 extradata_size,
+                                             struct winedmo_decoder *out );
+NTSTATUS CDECL winedmo_video_decoder_set_output_format( struct winedmo_decoder dec,
+                                                        const struct winedmo_video_format *out );
+NTSTATUS CDECL winedmo_video_decoder_destroy( struct winedmo_decoder *dec );
+NTSTATUS CDECL winedmo_video_decoder_process_input( struct winedmo_decoder dec,
+                                                    const struct winedmo_decoder_packet *pkt );
+NTSTATUS CDECL winedmo_video_decoder_process_output( struct winedmo_decoder dec,
+                                                     void *dst, UINT32 dst_capacity,
+                                                     INT32 dst_stride,
+                                                     struct winedmo_decoder_output_info *info );
+NTSTATUS CDECL winedmo_video_decoder_drain( struct winedmo_decoder dec );
+NTSTATUS CDECL winedmo_video_decoder_flush( struct winedmo_decoder dec );
+
 #endif /* __WINE_WINEDMO_H */

@@ -38,6 +38,7 @@ struct stream
 {
     AVBSFContext *filter;
     BOOL eos;
+    BOOL reverse_pcm; /* byte-swap PCM samples after the (null) filter, see demuxer_create_streams */
 };
 
 struct demuxer
@@ -144,14 +145,25 @@ static NTSTATUS demuxer_create_streams( struct demuxer *demuxer )
         }
         else if (codec_is_big_endian_pcm(par->codec_id))
         {
-            /* WAVEFORMATEX does not contain endianness info, so this needs to be converted here. */
-            if (av_bsf_alloc( &ff_pcm_byte_order_reverse_bsf, &stream->filter ) < 0) return STATUS_UNSUCCESSFUL;
+            /* WAVEFORMATEX does not contain endianness info, so this needs to be converted here.
+             * FFmpeg 8 dropped the AVBSFContext internals an out-of-tree bitstream filter relied
+             * on, so pass the packets through a null filter and byte-swap the samples ourselves. */
+            if (av_bsf_get_null_filter( &stream->filter ) < 0) return STATUS_UNSUCCESSFUL;
             avcodec_parameters_copy( stream->filter->par_in, par );
-            av_bsf_init( stream->filter );
+            avcodec_parameters_copy( stream->filter->par_out, par );
+            /* A track whose parameters avformat could not fully probe (zero
+             * channels, or a sample format that is not a whole number of bytes)
+             * cannot be byte-swapped. Leave it as a plain pass-through rather
+             * than failing: this is one stream of a file, and refusing it here
+             * makes the whole file unopenable, including its other streams. */
+            if (pcm_byte_order_reverse_bsf_init( par, stream->filter->par_out ) < 0)
+                WARN( "stream %u: cannot reverse PCM byte order, passing through unswapped\n", i );
+            else
+                stream->reverse_pcm = TRUE;
             continue;
         }
 
-        av_bsf_get_null_filter( &stream->filter );
+        if (av_bsf_get_null_filter( &stream->filter ) < 0) return STATUS_UNSUCCESSFUL;
         avcodec_parameters_copy( stream->filter->par_in, demuxer->ctx->streams[i]->codecpar );
         avcodec_parameters_copy( stream->filter->par_out, demuxer->ctx->streams[i]->codecpar );
     }
@@ -239,6 +251,8 @@ NTSTATUS demuxer_create( void *arg )
     const AVInputFormat *format;
     struct demuxer *demuxer;
     int i, ret;
+
+    if (!ext) ext = "";
 
     TRACE( "context %p, url %s, mime %s\n", params->context, debugstr_a(params->url), debugstr_a(params->mime_type) );
 
@@ -347,7 +361,17 @@ static NTSTATUS demuxer_filter_packet( struct demuxer *demuxer, AVPacket **packe
         if (!(stream = demuxer->last_stream)) ret = 0;
         else
         {
-            if (!(ret = av_bsf_receive_packet( stream->filter, *packet ))) return STATUS_SUCCESS;
+            if (!(ret = av_bsf_receive_packet( stream->filter, *packet )))
+            {
+                if (stream->reverse_pcm &&
+                    (ret = pcm_byte_order_reverse_bsf_filter( stream->filter->par_in, *packet )) < 0)
+                {
+                    WARN( "Failed to byte-swap PCM packet, error %s.\n", debugstr_averr( ret ) );
+                    av_packet_free( packet );
+                    return STATUS_UNSUCCESSFUL;
+                }
+                return STATUS_SUCCESS;
+            }
             if (ret == AVERROR_EOF) stream->eos = TRUE;
             if (!ret || ret == AVERROR_EOF || ret == AVERROR(EAGAIN)) ret = 0;
             else WARN( "Failed to read packet from filter, error %s.\n", debugstr_averr( ret ) );

@@ -157,6 +157,34 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     X( demuxer_stream_lang ),
     X( demuxer_stream_name ),
     X( demuxer_stream_type ),
+
+    X( video_converter_create ),
+    X( video_converter_destroy ),
+    X( video_converter_convert ),
+
+    X( audio_resampler_create ),
+    X( audio_resampler_destroy ),
+    X( audio_resampler_push ),
+    X( audio_resampler_pull ),
+    X( audio_resampler_drain ),
+    X( audio_resampler_flush ),
+
+    X( audio_decoder_check ),
+    X( audio_decoder_create ),
+    X( audio_decoder_destroy ),
+    X( audio_decoder_process_input ),
+    X( audio_decoder_process_output ),
+    X( audio_decoder_drain ),
+    X( audio_decoder_flush ),
+
+    X( video_decoder_check ),
+    X( video_decoder_create ),
+    X( video_decoder_set_output_format ),
+    X( video_decoder_destroy ),
+    X( video_decoder_process_input ),
+    X( video_decoder_process_output ),
+    X( video_decoder_drain ),
+    X( video_decoder_flush ),
 };
 
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_funcs) == unix_funcs_count);
@@ -220,6 +248,34 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     X( demuxer_stream_lang ),
     X( demuxer_stream_name ),
     X( demuxer_stream_type ),
+
+    X( video_converter_create ),
+    X( video_converter_destroy ),
+    X( video_converter_convert ),
+
+    X( audio_resampler_create ),
+    X( audio_resampler_destroy ),
+    X( audio_resampler_push ),
+    X( audio_resampler_pull ),
+    X( audio_resampler_drain ),
+    X( audio_resampler_flush ),
+
+    X( audio_decoder_check ),
+    X( audio_decoder_create ),
+    X( audio_decoder_destroy ),
+    X( audio_decoder_process_input ),
+    X( audio_decoder_process_output ),
+    X( audio_decoder_drain ),
+    X( audio_decoder_flush ),
+
+    X( video_decoder_check ),
+    X( video_decoder_create ),
+    X( video_decoder_set_output_format ),
+    X( video_decoder_destroy ),
+    X( video_decoder_process_input ),
+    X( video_decoder_process_output ),
+    X( video_decoder_drain ),
+    X( video_decoder_flush ),
 };
 
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count);
