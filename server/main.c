@@ -43,6 +43,7 @@
 #include "security.h"
 
 #include "fsync.h"
+#include "msync.h"
 
 /* command-line options */
 int debug_level = 0;
@@ -264,6 +265,12 @@ int main( int argc, char *argv[] )
 
     if (do_fsync())
         fsync_init();
+    else if (do_msync())
+        msync_init();
+#ifdef __APPLE__
+    else
+        fprintf( stderr, "wineserver: using server-side synchronization.\n" );
+#endif
 
     if (debug_level) fprintf( stderr, "wineserver: starting (pid=%ld)\n", (long) getpid() );
     set_current_time();
