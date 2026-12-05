@@ -31,9 +31,11 @@
 #include <fcntl.h>
 #include <errno.h>
 
+#ifdef __linux__
 #include <xf86drm.h>
 #include <amdgpu_drm.h>
 #include <amdgpu.h>
+#endif
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -47,6 +49,8 @@
 WINE_DEFAULT_DEBUG_CHANNEL(amd_ags);
 
 #define MAX_DEVICE_COUNT 64
+
+#ifdef __linux__
 
 static unsigned int device_count;
 static struct drm_amdgpu_info_device *amd_info;
@@ -275,6 +279,22 @@ static NTSTATUS get_device_info( void *args )
     TRACE("Device %04x not found.\n", params->device_id);
     return STATUS_NOT_FOUND;
 }
+
+#else /* __linux__ */
+
+/* No libdrm/amdgpu outside Linux (e.g. macOS); Apple Silicon has no AMD GPU.
+ * Report no device so games fall back to generic, non-AMD rendering paths. */
+static NTSTATUS init( void *args )
+{
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS get_device_info( void *args )
+{
+    return STATUS_NOT_FOUND;
+}
+
+#endif /* __linux__ */
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {

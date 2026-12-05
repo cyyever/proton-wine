@@ -1284,6 +1284,11 @@ static BOOL logical_proc_info_add_group( DWORD num_cpus, ULONG_PTR mask )
     return TRUE;
 }
 
+#ifndef linux  /* macOS/non-Linux: sysfs (Linux /sys) CPU-topology helpers are unavailable */
+static BOOL sysfs_parse_bitmap(const char *filename, ULONG_PTR *mask) { return FALSE; }
+static void fill_performance_core_info(void) { }
+#endif
+
 #ifdef linux
 
 /* Helper function for counting bitmap values as commonly used by the Linux kernel
