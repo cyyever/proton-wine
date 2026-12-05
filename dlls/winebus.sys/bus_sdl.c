@@ -58,7 +58,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(hid);
 
-#ifdef SONAME_LIBSDL2
+#if defined(SONAME_LIBSDL2) || defined(HAVE_STATIC_SDL2)
 
 static pthread_mutex_t sdl_cs = PTHREAD_MUTEX_INITIALIZER;
 static const struct bus_options *options;
@@ -1107,6 +1107,10 @@ NTSTATUS sdl_bus_init(void *args)
 
     options = (struct bus_options *)args;
 
+#ifdef HAVE_STATIC_SDL2
+    sdl_handle = (void *)1;
+#define LOAD_FUNCPTR(f) p##f = f
+#else
     if (!(sdl_handle = dlopen(SONAME_LIBSDL2, RTLD_NOW)))
     {
         WARN("could not load %s\n", SONAME_LIBSDL2);
@@ -1118,6 +1122,7 @@ NTSTATUS sdl_bus_init(void *args)
         WARN("could not find symbol %s\n", #f);  \
         goto failed;                             \
     }
+#endif
     LOAD_FUNCPTR(SDL_GetError);
     LOAD_FUNCPTR(SDL_Init);
     LOAD_FUNCPTR(SDL_JoystickClose);
@@ -1168,6 +1173,15 @@ NTSTATUS sdl_bus_init(void *args)
     LOAD_FUNCPTR(SDL_LogSetPriority);
     LOAD_FUNCPTR(SDL_SetHintWithPriority);
 #undef LOAD_FUNCPTR
+#ifdef HAVE_STATIC_SDL2
+    pSDL_JoystickRumble = SDL_JoystickRumble;
+    pSDL_JoystickRumbleTriggers = SDL_JoystickRumbleTriggers;
+    pSDL_JoystickGetProduct = SDL_JoystickGetProduct;
+    pSDL_JoystickGetProductVersion = SDL_JoystickGetProductVersion;
+    pSDL_JoystickGetVendor = SDL_JoystickGetVendor;
+    pSDL_JoystickGetType = SDL_JoystickGetType;
+    pSDL_JoystickGetSerial = SDL_JoystickGetSerial;
+#else
     pSDL_JoystickRumble = dlsym(sdl_handle, "SDL_JoystickRumble");
     pSDL_JoystickRumbleTriggers = dlsym(sdl_handle, "SDL_JoystickRumbleTriggers");
     pSDL_JoystickGetProduct = dlsym(sdl_handle, "SDL_JoystickGetProduct");
@@ -1175,6 +1189,7 @@ NTSTATUS sdl_bus_init(void *args)
     pSDL_JoystickGetVendor = dlsym(sdl_handle, "SDL_JoystickGetVendor");
     pSDL_JoystickGetType = dlsym(sdl_handle, "SDL_JoystickGetType");
     pSDL_JoystickGetSerial = dlsym(sdl_handle, "SDL_JoystickGetSerial");
+#endif
 
     /* CW-Bug-Id: #23185: Disable SDL 2.30 new behavior, we need the steam virtual
      * controller name to figure which slot number it represents. */
@@ -1228,7 +1243,9 @@ NTSTATUS sdl_bus_init(void *args)
     return STATUS_SUCCESS;
 
 failed:
+#ifndef HAVE_STATIC_SDL2
     dlclose(sdl_handle);
+#endif
     sdl_handle = NULL;
     return STATUS_UNSUCCESSFUL;
 }
@@ -1250,7 +1267,9 @@ NTSTATUS sdl_bus_wait(void *args)
 
     TRACE("SDL main loop exiting\n");
     bus_event_queue_destroy(&event_queue);
+#ifndef HAVE_STATIC_SDL2
     dlclose(sdl_handle);
+#endif
     sdl_handle = NULL;
     return STATUS_SUCCESS;
 }

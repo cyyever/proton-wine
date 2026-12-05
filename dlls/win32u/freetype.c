@@ -71,7 +71,7 @@
 #include "wine/debug.h"
 #include "wine/list.h"
 
-#ifdef SONAME_LIBFREETYPE
+#if defined(SONAME_LIBFREETYPE) || defined(HAVE_STATIC_FREETYPE)
 
 WINE_DEFAULT_DEBUG_CHANNEL(font);
 
@@ -86,7 +86,9 @@ static FT_Version_t FT_Version;
 static DWORD FT_SimpleVersion;
 #define FT_VERSION_VALUE(major, minor, patch) (((major) << 16) | ((minor) << 8) | (patch))
 
+#ifndef HAVE_STATIC_FREETYPE
 static void *ft_handle = NULL;
+#endif
 
 #define MAKE_FUNCPTR(f) static typeof(f) * p##f = NULL
 MAKE_FUNCPTR(FT_Done_Face);
@@ -1478,6 +1480,9 @@ static void load_mac_fonts(void)
 
 static BOOL init_freetype(void)
 {
+#ifdef HAVE_STATIC_FREETYPE
+#define LOAD_FUNCPTR(f) p##f = f;
+#else
     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
     if(!ft_handle) {
         WINE_MESSAGE(
@@ -1489,6 +1494,7 @@ static BOOL init_freetype(void)
     }
 
 #define LOAD_FUNCPTR(f) if((p##f = dlsym(ft_handle, #f)) == NULL){WARN("Can't find symbol %s\n", #f); goto sym_not_found;}
+#endif
 
     LOAD_FUNCPTR(FT_Done_Face)
     LOAD_FUNCPTR(FT_Get_Char_Index)
@@ -1527,8 +1533,10 @@ static BOOL init_freetype(void)
 
     if(pFT_Init_FreeType(&library) != 0) {
         ERR("Can't init FreeType library\n");
+#ifndef HAVE_STATIC_FREETYPE
 	dlclose(ft_handle);
         ft_handle = NULL;
+#endif
 	return FALSE;
     }
     pFT_Library_Version(library,&FT_Version.major,&FT_Version.minor,&FT_Version.patch);
@@ -1549,6 +1557,7 @@ static BOOL init_freetype(void)
 
     return TRUE;
 
+#ifndef HAVE_STATIC_FREETYPE
 sym_not_found:
     WINE_MESSAGE(
       "Wine cannot find certain functions that it needs inside the FreeType\n"
@@ -1558,6 +1567,7 @@ sym_not_found:
     dlclose(ft_handle);
     ft_handle = NULL;
     return FALSE;
+#endif
 }
 
 /*************************************************************
