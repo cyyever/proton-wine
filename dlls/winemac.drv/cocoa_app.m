@@ -471,9 +471,18 @@ static NSString* WineLocalizedString(unsigned int stringID)
         return CFEqual(source1, source2);
     }
 
+static atomic_int cached_using_input_method = -1;
+
+static inline void invalidate_using_input_method_cache(void)
+{
+    atomic_store_explicit(&cached_using_input_method, -1, memory_order_release);
+}
+
     - (void) keyboardSelectionDidChange:(BOOL)force
     {
         TISInputSourceRef inputSource, inputSourceLayout;
+
+        invalidate_using_input_method_cache();
 
         if (!force)
         {
@@ -546,7 +555,13 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) enabledKeyboardInputSourcesChanged
     {
+        invalidate_using_input_method_cache();
         atomic_store_explicit(&macdrv_layout_list_needs_update, TRUE, memory_order_seq_cst);
+    }
+
+    - (void) selectedKeyboardInputSourceChanged
+    {
+        invalidate_using_input_method_cache();
     }
 
     - (CGFloat) primaryScreenHeight
@@ -1975,6 +1990,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
                     name:(NSString*)kTISNotifyEnabledKeyboardInputSourcesChanged
                   object:nil];
 
+        [dnc addObserver:self
+                selector:@selector(selectedKeyboardInputSourceChanged)
+                    name:(NSString*)kTISNotifySelectedKeyboardInputSourceChanged
+                  object:nil];
+
         if ([NSApplication instancesRespondToSelector:@selector(yieldActivationToApplication:)])
         {
             /* App activation cooperation, starting in macOS 14 Sonoma. */
@@ -2202,6 +2222,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
     {
         NSNumber* displayID;
         NSDictionary* modesToRealize = [latentDisplayModes autorelease];
+
+        invalidate_using_input_method_cache();
 
         latentDisplayModes = [[NSMutableDictionary alloc] init];
         for (displayID in modesToRealize)
@@ -2564,6 +2586,15 @@ void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
  */
 int macdrv_get_cursor_position(CGPoint *pos)
 {
+    CGEventRef event = CGEventCreate(NULL);
+    if (event)
+    {
+        CGPoint location = CGEventGetLocation(event);
+        CFRelease(event);
+        *pos = cgpoint_win_from_mac(location);
+        return TRUE;
+    }
+
     OnMainThread(^{
         NSPoint location = [NSEvent mouseLocation];
         location = [[WineApplicationController sharedController] flippedMouseLocation:location];
@@ -2669,10 +2700,15 @@ void macdrv_quit_reply(int reply)
  */
 bool macdrv_using_input_method(void)
 {
+    int cached = atomic_load_explicit(&cached_using_input_method, memory_order_acquire);
     __block bool ret;
+
+    if (cached >= 0)
+        return cached != 0;
 
     OnMainThread(^{
         ret = [[WineApplicationController sharedController] inputSourceIsInputMethod];
+        atomic_store_explicit(&cached_using_input_method, ret ? 1 : 0, memory_order_release);
     });
 
     return ret;
@@ -2747,6 +2783,8 @@ bool macdrv_select_input_source(TISInputSourceRef input_source)
 
     OnMainThread(^{
         ret = (TISSelectInputSource(input_source) == noErr);
+        if (ret)
+            invalidate_using_input_method_cache();
     });
 
     return ret;
