@@ -41,6 +41,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
 
+BOOL __wine_qpc_fast;
+
 #define TICKSPERSEC        10000000
 #define TICKSPERMSEC       10000
 #define SECSPERDAY         86400
@@ -382,7 +384,14 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
  */
 BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 {
-    NtQueryPerformanceCounter( counter, NULL );
+    LARGE_INTEGER value;
+
+    if (__wine_qpc_fast)
+    {
+        WINE_UNIX_CALL( unix_query_performance_counter, &value );
+        *counter = value;
+    }
+    else NtQueryPerformanceCounter( counter, NULL );
     return TRUE;
 }
 

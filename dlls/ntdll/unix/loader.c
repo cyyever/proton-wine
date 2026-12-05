@@ -1314,6 +1314,10 @@ const char * wine_debuginfostr_pc( void *pc )
     return __wine_dbg_strdup( buffer );
 }
 
+#if defined(__APPLE__) && defined(__x86_64__)
+static BOOL use_fast_qpc;
+#endif
+
 static const unixlib_entry_t unix_call_funcs[] =
 {
     load_so_dll,
@@ -1330,6 +1334,7 @@ static const unixlib_entry_t unix_call_funcs[] =
     steamclient_setup_trampolines,
     debugstr_pc,
     unixcall_compat_wine_nt_to_unix_file_name,
+    query_performance_counter,
 };
 
 
@@ -1429,6 +1434,7 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
     wow64_steamclient_setup_trampolines,
     wow64_debugstr_pc,
     wow64_compat_wine_nt_to_unix_file_name,
+    query_performance_counter,
 };
 
 #endif  /* _WIN64 */
@@ -1989,6 +1995,15 @@ static void load_ntdll_functions( HMODULE module )
         *p__wine_unix_call_dispatcher_arm64ec = __wine_unix_call_dispatcher;
     }
     else *p__wine_unix_call_dispatcher = __wine_unix_call_dispatcher;
+#if defined(__APPLE__) && defined(__x86_64__)
+    if ((use_fast_qpc = init_fast_qpc()))
+    {
+        BOOL *enabled = (void *)find_named_export( module, exports, "__wine_qpc_fast" );
+
+        *p__wine_unix_call_dispatcher = __wine_unix_call_dispatcher_qpc;
+        *enabled = TRUE;
+    }
+#endif
 #undef GET_FUNC
 }
 
@@ -2017,6 +2032,15 @@ static void load_ntdll_wow64_functions( HMODULE module )
 #undef GET_FUNC
 
     p__wine_ctrl_routine = (void *)find_named_export( module, exports, "__wine_ctrl_routine" );
+
+#if defined(__APPLE__) && defined(__x86_64__)
+    if (use_fast_qpc)
+    {
+        BOOL *enabled = (void *)find_named_export( module, exports, "__wine_qpc_fast" );
+
+        *enabled = TRUE;
+    }
+#endif
 
 #ifdef _WIN64
     {
