@@ -195,6 +195,11 @@ struct macdrv_client_surface
     macdrv_view           cocoa_view;
     macdrv_metal_device   metal_device;
     macdrv_metal_view     metal_view;
+    double                metal_dpi_ratio;
+    RECT                  last_rect;
+    macdrv_view           last_superview;
+    macdrv_window         last_cocoa_window;
+    BOOL                  has_last_geom;
 };
 
 static inline struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client)
@@ -217,13 +222,14 @@ extern void macdrv_window_close_requested(HWND hwnd);
 extern void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event);
 extern void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event);
 extern void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event);
-extern void macdrv_app_activated(void);
-extern void macdrv_app_deactivated(void);
+extern void macdrv_app_activated(const macdrv_event *event);
+extern void macdrv_app_deactivated(const macdrv_event *event);
 extern void macdrv_app_quit_requested(const macdrv_event *event);
 extern void macdrv_window_maximize_requested(HWND hwnd);
 extern void macdrv_window_minimize_requested(HWND hwnd);
 extern void macdrv_window_did_minimize(HWND hwnd);
 extern void macdrv_window_did_unminimize(HWND hwnd);
+extern void macdrv_window_occlusion_changed(HWND hwnd, const macdrv_event *event);
 extern void macdrv_window_brought_forward(HWND hwnd);
 extern void macdrv_window_resize_ended(HWND hwnd);
 extern void macdrv_window_restore_requested(HWND hwnd, const macdrv_event *event);

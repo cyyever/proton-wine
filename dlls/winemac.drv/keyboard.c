@@ -320,9 +320,9 @@ struct layout
 
 static pthread_mutex_t layout_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-int macdrv_layout_list_needs_update = TRUE;
+atomic_int macdrv_layout_list_needs_update = TRUE;
 
-static const NLS_LOCALE_HEADER *locale_table;
+static _Atomic(const NLS_LOCALE_HEADER *) locale_table;
 
 static int compare_locale_names(const WCHAR *n1, const WCHAR *n2)
 {
@@ -384,6 +384,7 @@ static DWORD get_lcid(CFStringRef lang)
         } *header;
         LCID system_lcid;
         LARGE_INTEGER size;
+        const NLS_LOCALE_HEADER *expected = NULL;
 
         if (NtInitializeNlsFiles((void **)&header, &system_lcid, &size))
         {
@@ -391,8 +392,9 @@ static DWORD get_lcid(CFStringRef lang)
             return 0;
         }
 
-        if (InterlockedCompareExchangePointer((void **)&locale_table,
-                                              (char *)header + header->locales, NULL))
+        if (!atomic_compare_exchange_strong_explicit(&locale_table, &expected,
+                (const NLS_LOCALE_HEADER *)((char *)header + header->locales),
+                memory_order_seq_cst, memory_order_seq_cst))
             NtUnmapViewOfSection(GetCurrentProcess(), header);
     }
 
@@ -472,7 +474,7 @@ static void update_layout_list(void)
     struct layout *layout;
     int i;
 
-    if (!InterlockedExchange((LONG *)&macdrv_layout_list_needs_update, FALSE)) return;
+    if (!atomic_exchange_explicit(&macdrv_layout_list_needs_update, FALSE, memory_order_seq_cst)) return;
 
     sources = macdrv_create_input_source_list();
 
@@ -1112,6 +1114,42 @@ UINT macdrv_ImeProcessKey(HIMC himc, UINT wparam, UINT lparam, const BYTE *key_s
         case VK_CAPITAL:
         case VK_MENU:
         return 0;
+    }
+
+    if (!macdrv_ime_has_marked_text())
+    {
+        /* Auto-repeat keydowns and non-composing navigation/control/function
+         * keys never start a new CJK IME composition when no marked text is
+         * active; skip the synchronous OnMainThread + IMKInputSession XPC
+         * round-trip that otherwise stalls game input loops. */
+        if (repeat) return 0;
+        switch (vkey)
+        {
+            case VK_BACK:
+            case VK_TAB:
+            case VK_RETURN:
+            case VK_ESCAPE:
+            case VK_PRIOR:
+            case VK_NEXT:
+            case VK_END:
+            case VK_HOME:
+            case VK_LEFT:
+            case VK_UP:
+            case VK_RIGHT:
+            case VK_DOWN:
+            case VK_INSERT:
+            case VK_DELETE:
+            case VK_LWIN:
+            case VK_RWIN:
+            case VK_APPS:
+            case VK_F1:  case VK_F2:  case VK_F3:  case VK_F4:
+            case VK_F5:  case VK_F6:  case VK_F7:  case VK_F8:
+            case VK_F9:  case VK_F10: case VK_F11: case VK_F12:
+            case VK_F13: case VK_F14: case VK_F15: case VK_F16:
+            case VK_F17: case VK_F18: case VK_F19: case VK_F20:
+            case VK_F21: case VK_F22: case VK_F23: case VK_F24:
+                return 0;
+        }
     }
 
     flags = thread_data->last_modifiers;

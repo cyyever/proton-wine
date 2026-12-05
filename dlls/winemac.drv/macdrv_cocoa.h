@@ -64,6 +64,7 @@
 #endif
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 
 #include "macdrv_res.h"
@@ -300,6 +301,7 @@ enum {
     WINDOW_LOST_FOCUS,
     WINDOW_MAXIMIZE_REQUESTED,
     WINDOW_MINIMIZE_REQUESTED,
+    WINDOW_OCCLUSION_CHANGED,
     WINDOW_RESIZE_ENDED,
     WINDOW_RESTORE_REQUESTED,
     NUM_EVENT_TYPES
@@ -315,11 +317,17 @@ enum {
 typedef uint64_t macdrv_event_mask;
 
 typedef struct macdrv_event {
-    int                 refs;
-    int                 deliver;
+    atomic_int          refs;
+    atomic_int          deliver;
     int                 type;
     macdrv_window       window;
     union {
+        struct {
+            uint64_t serial;
+        }                                           app_focus;
+        struct {
+            uint64_t serial;
+        }                                           window_lost_focus;
         struct {
             int reason;
         }                                           app_quit_requested;
@@ -397,8 +405,12 @@ typedef struct macdrv_event {
         }                                           window_frame_changed;
         struct {
             unsigned long   serial;
+            uint64_t        focus_serial;
             void           *tried_windows;
         }                                           window_got_focus;
+        struct {
+            bool    occluded;
+        }                                           window_occlusion_changed;
         struct {
             bool    keep_frame;
             CGRect  frame;
@@ -419,7 +431,7 @@ enum {
 };
 
 typedef struct macdrv_query {
-    int                 refs;
+    atomic_int          refs;
     int                 type;
     macdrv_window       window;
     bool                status;
@@ -525,11 +537,13 @@ extern void macdrv_remove_view_opengl_context(macdrv_view v, macdrv_opengl_conte
 extern macdrv_metal_device macdrv_create_metal_device(void);
 extern void macdrv_release_metal_device(macdrv_metal_device d);
 extern macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_device d);
+extern void macdrv_metal_view_set_dpi_ratio(macdrv_metal_view v, double ratio);
 extern macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v);
 extern void macdrv_view_release_metal_view(macdrv_metal_view v);
 extern bool macdrv_get_view_backing_size(macdrv_view v, int backing_size[2]);
 extern void macdrv_set_view_backing_size(macdrv_view v, const int backing_size[2]);
 extern uint32_t macdrv_window_background_color(void);
+extern bool macdrv_ime_has_marked_text(void);
 extern bool macdrv_ime_process_key(int keyc, unsigned int flags, int repeat, void *data);
 extern bool macdrv_is_any_wine_window_visible(void);
 
@@ -542,7 +556,7 @@ extern bool macdrv_select_input_source(TISInputSourceRef input_source);
 extern const CFStringRef macdrv_input_source_input_key;
 extern const CFStringRef macdrv_input_source_type_key;
 extern const CFStringRef macdrv_input_source_lang_key;
-extern int macdrv_layout_list_needs_update;
+extern atomic_int macdrv_layout_list_needs_update;
 
 
 /* clipboard */

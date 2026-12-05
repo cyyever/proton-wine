@@ -28,6 +28,9 @@
 
 static NSString* const WineAppWaitQueryResponseMode = @"WineAppWaitQueryResponseMode";
 
+/* App activation notifications are produced only on the Cocoa main thread. */
+static uint64_t app_focus_serial;
+
 // Private notifications that are reliably dispatched when a window is moved by dragging its titlebar.
 // The object of the notification is the window being dragged.
 // Available in macOS 10.12+
@@ -220,20 +223,51 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [super dealloc];
     }
 
+    - (void) demoteProcessIfNoVisibleWindows
+    {
+        if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular || [NSApp isHidden])
+            return;
+
+        for (NSWindow* window in [NSApp windows])
+        {
+            if ([window isKindOfClass:[WineWindow class]] &&
+                ([window isVisible] || [window isMiniaturized]))
+                return;
+        }
+
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    }
+
+    - (void) scheduleDemoteProcessIfNoVisibleWindows
+    {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                                 selector:@selector(demoteProcessIfNoVisibleWindows)
+                                                   object:nil];
+        [self performSelector:@selector(demoteProcessIfNoVisibleWindows)
+                   withObject:nil
+                   afterDelay:0.5];
+    }
+
     - (void) transformProcessToForeground:(BOOL)activateIfTransformed
     {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                                 selector:@selector(demoteProcessIfNoVisibleWindows)
+                                                   object:nil];
         if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular)
         {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+
+            if (activateIfTransformed)
+                [self tryToActivateIgnoringOtherApps:YES];
+
+            if ([NSApp mainMenu])
+                return;
+
             NSMenu* mainMenu;
             NSMenu* submenu;
             NSString* bundleName;
             NSString* title;
             NSMenuItem* item;
-
-            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-
-            if (activateIfTransformed)
-                [self tryToActivateIgnoringOtherApps:YES];
 
             if (!enable_app_nap)
             {
@@ -386,10 +420,13 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         event = macdrv_create_event(WINDOW_GOT_FOCUS, window);
         event->window_got_focus.serial = windowFocusSerial;
+        event->window_got_focus.focus_serial = ++app_focus_serial;
         if (triedWindows)
             event->window_got_focus.tried_windows = [triedWindows retain];
         else
             event->window_got_focus.tried_windows = [[NSMutableSet alloc] init];
+        [window.queue discardEventsMatchingMask:event_mask_for_type(WINDOW_LOST_FOCUS)
+                                      forWindow:window];
         [window.queue postEvent:event];
         macdrv_release_event(event);
     }
@@ -509,7 +546,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) enabledKeyboardInputSourcesChanged
     {
-        macdrv_layout_list_needs_update = TRUE;
+        atomic_store_explicit(&macdrv_layout_list_needs_update, TRUE, memory_order_seq_cst);
     }
 
     - (CGFloat) primaryScreenHeight
@@ -755,7 +792,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         // event, so it can send it directly to the desktop window.  Otherwise,
         // we need all of the threads to get it because we don't know which owns
         // the desktop window and only that one will do anything with it.
-        if (activating) event->deliver = 1;
+        if (activating) atomic_store_explicit(&event->deliver, 1, memory_order_relaxed);
 
         for (queue in eventQueues)
             [queue postEvent:event];
@@ -2218,6 +2255,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [self invalidateGotFocusEvents];
 
         event = macdrv_create_event(APP_DEACTIVATED, nil);
+        event->app_focus.serial = ++app_focus_serial;
+        /* Deactivation updates process-wide foreground state. A delayed queue
+         * must not replay it after another thread has handled APP_ACTIVATED. */
+        atomic_store_explicit(&event->deliver, 1, memory_order_relaxed);
 
         [eventQueuesLock lock];
         for (queue in eventQueues)
@@ -2251,7 +2292,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         WineEventQueue* queue;
 
         event = macdrv_create_event(APP_QUIT_REQUESTED, nil);
-        event->deliver = 1;
+        atomic_store_explicit(&event->deliver, 1, memory_order_relaxed);
         switch ([[desc attributeDescriptorForKeyword:kAEQuitReason] int32Value])
         {
             case kAELogOut:
@@ -2285,14 +2326,24 @@ static NSString* WineLocalizedString(unsigned int stringID)
         return ret;
     }
 
+    - (uint64_t) nextAppFocusSerial
+    {
+        return ++app_focus_serial;
+    }
+
     - (void)applicationWillBecomeActive:(NSNotification *)notification
     {
         macdrv_event* event = macdrv_create_event(APP_ACTIVATED, nil);
-        event->deliver = 1;
+        event->app_focus.serial = ++app_focus_serial;
+        atomic_store_explicit(&event->deliver, 1, memory_order_relaxed);
 
         [eventQueuesLock lock];
         for (WineEventQueue* queue in eventQueues)
+        {
+            [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_LOST_FOCUS)
+                                   forWindow:nil];
             [queue postEvent:event];
+        }
         [eventQueuesLock unlock];
 
         macdrv_release_event(event);

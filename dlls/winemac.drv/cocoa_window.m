@@ -346,15 +346,19 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 @end
 
 
-@interface WineMetalView : WineBaseView
+@interface WineMetalView : WineBaseView <NSViewLayerContentScaleDelegate>
 {
     id<MTLDevice> _device;
+    CGFloat _dpiRatio;
 }
 
     - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device;
+    - (void) setDpiRatio:(CGFloat)ratio;
 
 @end
 
+
+static atomic_int g_ime_has_marked_text;
 
 @interface WineContentView : WineBaseView <NSTextInputClient, NSViewLayerContentScaleDelegate>
 {
@@ -411,6 +415,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
 @property (assign, nonatomic) void* himc;
 @property (nonatomic) BOOL commandDone;
+@property (nonatomic) BOOL imeDidOutput;
 
 @property (readonly, copy, nonatomic) NSArray* childWineWindows;
 
@@ -493,6 +498,8 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (void) dealloc
     {
+        if ([markedText length] > 0)
+            atomic_store_explicit(&g_ime_has_marked_text, 0, memory_order_release);
         [markedText release];
         [glContexts release];
         [pendingGlContexts release];
@@ -776,6 +783,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     {
         [markedText deleteCharactersInRange:NSMakeRange(0, [markedText length])];
         markedTextSelection = NSMakeRange(0, 0);
+        atomic_store_explicit(&g_ime_has_marked_text, 0, memory_order_release);
         [[self inputContext] discardMarkedText];
     }
 
@@ -783,6 +791,8 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     {
         macdrv_event* event;
         WineWindow* window = (WineWindow*)[self window];
+
+        window.imeDidOutput = TRUE;
 
         event = macdrv_create_event(IM_SET_TEXT, window);
         event->im_set_text.himc = [window himc];
@@ -860,12 +870,15 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
             macdrv_event* event;
             WineWindow* window = (WineWindow*)[self window];
 
+            window.imeDidOutput = TRUE;
+
             if (replacementRange.location == NSNotFound)
                 replacementRange = NSMakeRange(0, [markedText length]);
 
             [markedText replaceCharactersInRange:replacementRange withString:string];
             markedTextSelection = selectedRange;
             markedTextSelection.location += replacementRange.location;
+            atomic_store_explicit(&g_ime_has_marked_text, [markedText length] > 0 ? 1 : 0, memory_order_release);
 
             event = macdrv_create_event(IM_SET_TEXT, window);
             event->im_set_text.himc = [window himc];
@@ -959,6 +972,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         if (self)
         {
             _device = [device retain];
+            _dpiRatio = 1.0;
             self.wantsLayer = YES;
             self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         }
@@ -971,10 +985,26 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         [super dealloc];
     }
 
+    - (void) setDpiRatio:(CGFloat)ratio
+    {
+        if (ratio <= 0.0) ratio = 1.0;
+        _dpiRatio = ratio;
+        self.layer.contentsScale = (retina_on ? 2.0 : 1.0) * _dpiRatio;
+        self.layer.magnificationFilter = (_dpiRatio != 1.0) ? kCAFilterLinear : kCAFilterNearest;
+    }
+
     - (void) setRetinaMode:(BOOL)mode
     {
-        self.layer.contentsScale = mode ? 2.0 : 1.0;
+        self.layer.contentsScale = (mode ? 2.0 : 1.0) * (_dpiRatio > 0.0 ? _dpiRatio : 1.0);
         [super setRetinaMode:mode];
+    }
+
+    - (BOOL) layer:(CALayer*)layer shouldInheritContentsScale:(CGFloat)newScale fromWindow:(NSWindow*)window
+    {
+        CGFloat desired = (retina_on ? 2.0 : 1.0) * (_dpiRatio > 0.0 ? _dpiRatio : 1.0);
+        if (layer.contentsScale != desired)
+            layer.contentsScale = desired;
+        return NO;
     }
 
     - (CALayer*) makeBackingLayer
@@ -982,9 +1012,9 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = _device;
         layer.framebufferOnly = YES;
-        layer.magnificationFilter = kCAFilterNearest;
+        layer.magnificationFilter = (_dpiRatio != 1.0 && _dpiRatio > 0.0) ? kCAFilterLinear : kCAFilterNearest;
         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-        layer.contentsScale = retina_on ? 2.0 : 1.0;
+        layer.contentsScale = (retina_on ? 2.0 : 1.0) * (_dpiRatio > 0.0 ? _dpiRatio : 1.0);
         return layer;
     }
 
@@ -1004,7 +1034,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     @synthesize drawnSinceShown;
     @synthesize shapeChangedSinceLastDraw;
     @synthesize usePerPixelAlpha;
-    @synthesize himc, commandDone;
+    @synthesize himc, commandDone, imeDidOutput;
     @synthesize contentViewMaskLayer;
 
     + (WineWindow*) createWindowWithFeatures:(const struct macdrv_window_features*)wf
@@ -1278,6 +1308,20 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
                                forWindow:self];
 
         event = macdrv_create_event(WINDOW_DID_UNMINIMIZE, self);
+        [queue postEvent:event];
+        macdrv_release_event(event);
+    }
+
+    - (void) postOcclusionStateChangedEvent:(BOOL)occluded
+    {
+        macdrv_event* event;
+
+        /* Coalesce events by discarding any previous ones still in the queue. */
+        [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_OCCLUSION_CHANGED)
+                               forWindow:self];
+
+        event = macdrv_create_event(WINDOW_OCCLUSION_CHANGED, self);
+        event->window_occlusion_changed.occluded = occluded;
         [queue postEvent:event];
         macdrv_release_event(event);
     }
@@ -1889,6 +1933,11 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         else
             [self orderOut:nil];
         [self checkWineDisplayLink];
+        if (lastOccluded)
+        {
+            lastOccluded = NO;
+            [self postOcclusionStateChangedEvent:NO];
+        }
         [self setBackgroundColor:[NSColor clearColor]];
         [self setOpaque:NO];
         drawnSinceShown = NO;
@@ -1897,6 +1946,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
             [controller updateFullscreenWindows];
         [controller adjustWindowLevels];
         [NSApp removeWindowsItem:self];
+        [controller scheduleDemoteProcessIfNoVisibleWindows];
 
         [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_BROUGHT_FORWARD) |
                                          event_mask_for_type(WINDOW_GOT_FOCUS) |
@@ -1956,6 +2006,38 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
            (left, bottom) in a bottom-up space. */
         [[WineApplicationController sharedController] flipRect:&contentRect];
 
+        BOOL snapped = FALSE;
+
+        /* rcWork and rcMonitor share an origin on Windows -- the taskbar is at
+           the bottom -- but not on macOS, where the menu bar is at the top.  An
+           app that asks for the work-area origin while sizing to the full
+           monitor is therefore self-consistent only on Windows; here it lands
+           one menu-bar height too low, leaving the menu bar visible and hanging
+           the same number of pixels off the bottom.
+
+           Correct exactly that: a window the size of a display whose top edge
+           was aligned to that display's work area.  Matching on "borderless and
+           display-sized and not at the origin" instead would also drag back a
+           window an app deliberately placed elsewhere.
+
+           Still borderless-only: a titled window whose content happened to be
+           display-sized would have its title bar pushed under the menu bar. */
+        if (!([self styleMask] & NSWindowStyleMaskTitled) && !NSIsEmptyRect(contentRect))
+        {
+            for (NSScreen* snapScreen in [NSScreen screens])
+            {
+                NSRect sf = [snapScreen frame], vf = [snapScreen visibleFrame];
+
+                if (!NSEqualSizes(contentRect.size, sf.size)) continue;
+                if (fabs(NSMaxY(contentRect) - NSMaxY(vf)) > 1.0) continue;
+                if (NSEqualPoints(contentRect.origin, sf.origin)) continue;
+
+                contentRect.origin = sf.origin;
+                snapped = TRUE;
+                break;
+            }
+        }
+
         /* The back end is establishing a new window size and position.  It's
            not interested in any stale events regarding those that may be sitting
            in the queue. */
@@ -1965,6 +2047,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         if (!NSIsEmptyRect(contentRect))
         {
             NSRect frame, oldFrame;
+            BOOL frameChanged = FALSE;
 
             oldFrame = self.wine_fractionalFrame;
             frame = [self frameRectForContentRect:contentRect];
@@ -2016,13 +2099,21 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
                 [self updateFullscreen];
 
-                if ([self isOrderedIn])
-                {
-                    /* In case Cocoa adjusted the frame we tried to set, generate a frame-changed
-                       event.  The back end will ignore it if nothing actually changed. */
-                    [self windowDidResize:nil skipSizeMove:TRUE];
-                }
+                frameChanged = TRUE;
             }
+
+            /* In case Cocoa adjusted the frame we tried to set, generate a frame-changed
+               event.  The back end will ignore it if nothing actually changed.
+
+               Also unconditionally after a snap: that moved the NSWindow somewhere
+               Wine did not ask for, and Wine has to be told or every click lands
+               offset by the menu-bar height.  Neither of the two conditions above
+               covers it -- initial positioning runs before show_window(), so
+               isOrderedIn is false, and once the NSWindow sits at the snapped
+               origin a repeat SetWindowPos with the same rect compares equal to
+               oldFrame, so the desync would never be repaired. */
+            if ((frameChanged && [self isOrderedIn]) || snapped)
+                [self windowDidResize:nil skipSizeMove:TRUE];
         }
     }
 
@@ -2939,6 +3030,12 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         if (event)
             [self flagsChanged:event];
 
+        if (lastOccluded && (self.occlusionState & NSWindowOcclusionStateVisible))
+        {
+            lastOccluded = NO;
+            [self postOcclusionStateChangedEvent:NO];
+        }
+
         if (causing_becomeKeyWindow == self) return;
 
         [controller windowGotFocus:self];
@@ -2946,7 +3043,16 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (void) windowDidChangeOcclusionState:(NSNotification*)notification
     {
+        BOOL occluded;
+
         [self checkWineDisplayLink];
+
+        occluded = !(self.occlusionState & NSWindowOcclusionStateVisible);
+        if (occluded != lastOccluded)
+        {
+            lastOccluded = occluded;
+            [self postOcclusionStateChangedEvent:occluded];
+        }
     }
 
     - (void) windowDidChangeScreen:(NSNotification*)notification
@@ -3052,6 +3158,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         if (causing_becomeKeyWindow) return;
 
         event = macdrv_create_event(WINDOW_LOST_FOCUS, self);
+        event->window_lost_focus.serial = [[WineApplicationController sharedController] nextAppFocusSerial];
         [queue postEvent:event];
         macdrv_release_event(event);
     }
@@ -3682,7 +3789,7 @@ void macdrv_set_window_mask(macdrv_window w, CGRect rect)
     WineWindow* window = (WineWindow*)w;
 
     OnMainThread(^{
-        [window setMask:rect];
+        [window setMask:cgrect_mac_from_win(rect)];
     });
 }
 }
@@ -3951,6 +4058,15 @@ macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_devi
     return (macdrv_metal_view)metalView;
 }
 
+void macdrv_metal_view_set_dpi_ratio(macdrv_metal_view v, double ratio)
+{
+    WineMetalView* view = (WineMetalView*)v;
+
+    OnMainThread(^{
+        [view setDpiRatio:(CGFloat)ratio];
+    });
+}
+
 macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v)
 {
     WineMetalView* view = (WineMetalView*)v;
@@ -4040,6 +4156,11 @@ uint32_t macdrv_window_background_color(void)
  * processed by input sources (AKA IMEs). This is only called when there is an
  * active non-keyboard input source.
  */
+bool macdrv_ime_has_marked_text(void)
+{
+    return atomic_load_explicit(&g_ime_has_marked_text, memory_order_acquire) != 0;
+}
+
 bool macdrv_ime_process_key(int keyc, unsigned int flags, int repeat, void *himc)
 {
     __block bool ret;
@@ -4071,8 +4192,14 @@ bool macdrv_ime_process_key(int keyc, unsigned int flags, int repeat, void *himc
             event = [NSEvent eventWithCGEvent:c];
             CFRelease(c);
 
+            BOOL hadMarkedText = [[window contentView] hasMarkedText];
+            BOOL handled;
+
             window.commandDone = FALSE;
-            ret = [[[window contentView] inputContext] handleEvent:event] && !window.commandDone;
+            window.imeDidOutput = FALSE;
+            handled = [[[window contentView] inputContext] handleEvent:event];
+            ret = handled && !window.commandDone &&
+                  (window.imeDidOutput || hadMarkedText || [[window contentView] hasMarkedText]);
         }
         else
             ret = false;
