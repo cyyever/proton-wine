@@ -244,6 +244,10 @@ static void dump_apc_call( const char *prefix, const union apc_call *call )
         dump_uint64( "APC_VIRTUAL_FLUSH,addr=", &call->virtual_flush.addr );
         dump_uint64( ",size=", &call->virtual_flush.size );
         break;
+    case APC_FLUSH_ICACHE:
+        dump_uint64( "APC_FLUSH_ICACHE,addr=", &call->flush_icache.addr );
+        dump_uint64( ",size=", &call->flush_icache.size );
+        break;
     case APC_VIRTUAL_LOCK:
         dump_uint64( "APC_VIRTUAL_LOCK,addr=", &call->virtual_lock.addr );
         dump_uint64( ",size=", &call->virtual_lock.size );
@@ -338,6 +342,10 @@ static void dump_apc_result( const char *prefix, const union apc_result *result 
                  get_status_name( result->virtual_flush.status ));
         dump_uint64( ",addr=", &result->virtual_flush.addr );
         dump_uint64( ",size=", &result->virtual_flush.size );
+        break;
+    case APC_FLUSH_ICACHE:
+        fprintf( stderr, "APC_FLUSH_ICACHE,status=%s",
+                 get_status_name( result->flush_icache.status ));
         break;
     case APC_VIRTUAL_LOCK:
         fprintf( stderr, "APC_VIRTUAL_LOCK,status=%s",
@@ -1629,12 +1637,9 @@ void trace_request(void)
     if (req < REQ_NB_REQUESTS)
     {
         fprintf( stderr, "%04x: %s(", current->id, req_names[req] );
-        if (req_dumpers[req])
-        {
-            cur_data = get_req_data();
-            cur_size = get_req_data_size();
-            req_dumpers[req]( &current->req );
-        }
+        cur_data = get_req_data();
+        cur_size = get_req_data_size();
+        call_req_dumper( req, &current->req );
         fprintf( stderr, " )\n" );
     }
     else fprintf( stderr, "%04x: %d(?)\n", current->id, req );
@@ -1646,12 +1651,12 @@ void trace_reply( enum request req, const union generic_reply *reply )
     {
         fprintf( stderr, "%04x: %s() = %s",
                  current->id, req_names[req], get_status_name(current->error) );
-        if (reply_dumpers[req])
+        if (has_reply_dumper( req ))
         {
             fprintf( stderr, " {" );
             cur_data = current->reply_data;
             cur_size = reply->reply_header.reply_size;
-            reply_dumpers[req]( reply );
+            call_reply_dumper( req, reply );
             fprintf( stderr, " }" );
         }
         fputc( '\n', stderr );

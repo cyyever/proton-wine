@@ -457,9 +457,16 @@ static struct memory_view *find_mapped_addr( struct process *process, client_ptr
 static int is_valid_view_addr( struct process *process, client_ptr_t addr, mem_size_t size )
 {
     struct memory_view *view;
+    size_t align_mask = host_page_mask;
+
+#if defined(__aarch64__) && defined(__APPLE__)
+    /* Rosetta 2 x86_64/i386 clients use 4KB pages while arm64 wineserver has 16KB host pages. */
+    if (process->machine == IMAGE_FILE_MACHINE_AMD64 || process->machine == IMAGE_FILE_MACHINE_I386)
+        align_mask = page_mask;
+#endif
 
     if (!size) return 0;
-    if (addr & host_page_mask) return 0;
+    if (addr & align_mask) return 0;
     if (addr + size < addr) return 0;  /* overflow */
 
     /* check for overlapping view */

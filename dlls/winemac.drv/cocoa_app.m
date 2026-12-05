@@ -237,7 +237,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
             if (!enable_app_nap)
             {
-                [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                const char *no_lc = getenv("WHISKY_NO_LATENCY_CRITICAL");
+                const char *dbg = getenv("WHISKY_SCHED_DEBUG");
+                NSActivityOptions opts = NSActivityUserInitiatedAllowingIdleSystemSleep;
+                if (!(no_lc && atoi(no_lc)))
+                    opts |= NSActivityLatencyCritical;
+                if (dbg && atoi(dbg))
+                    fprintf(stderr, "[whisky-sched] NSActivityOptions=0x%llx\n", (unsigned long long)opts);
+                [[[NSProcessInfo processInfo] beginActivityWithOptions:opts
                                                                 reason:@"Running Windows program"] retain]; // intentional leak
             }
 

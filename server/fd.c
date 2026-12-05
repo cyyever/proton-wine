@@ -644,47 +644,79 @@ static inline void main_loop_epoll(void)
 #elif defined(HAVE_KQUEUE)
 
 static int kqueue_fd = -1;
+static struct kevent kq_changes[128];
+static int kq_nchanges = 0;
 
 static inline void init_epoll(void)
 {
     kqueue_fd = kqueue();
+    kq_nchanges = 0;
 }
 
-static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
+static void flush_kqueue_changes(void)
 {
-    struct kevent ev[2];
+    if (kqueue_fd == -1 || !kq_nchanges) return;
 
-    if (kqueue_fd == -1) return;
-
-    EV_SET( &ev[0], fd->unix_fd, EVFILT_READ, 0, NOTE_LOWAT, 1, (void *)(long)user );
-    EV_SET( &ev[1], fd->unix_fd, EVFILT_WRITE, 0, NOTE_LOWAT, 1, (void *)(long)user );
-
-    if (events == -1)  /* stop waiting on this fd completely */
-    {
-        if (pollfd[user].fd == -1) return;  /* already removed */
-        ev[0].flags |= EV_DELETE;
-        ev[1].flags |= EV_DELETE;
-    }
-    else if (pollfd[user].fd == -1)
-    {
-        ev[0].flags |= EV_ADD | ((events & POLLIN) ? EV_ENABLE : EV_DISABLE);
-        ev[1].flags |= EV_ADD | ((events & POLLOUT) ? EV_ENABLE : EV_DISABLE);
-    }
-    else
-    {
-        if (pollfd[user].events == events) return;  /* nothing to do */
-        ev[0].flags |= (events & POLLIN) ? EV_ENABLE : EV_DISABLE;
-        ev[1].flags |= (events & POLLOUT) ? EV_ENABLE : EV_DISABLE;
-    }
-
-    if (kevent( kqueue_fd, ev, 2, NULL, 0, NULL ) == -1)
+    if (kevent( kqueue_fd, kq_changes, kq_nchanges, NULL, 0, NULL ) == -1)
     {
         if (errno == ENOMEM)  /* not enough memory, give up on kqueue */
         {
             close( kqueue_fd );
             kqueue_fd = -1;
         }
-        else perror( "kevent" );  /* should not happen */
+        else if (errno != ENOENT && errno != EBADF)
+            perror( "kevent" );  /* should not happen */
+    }
+    kq_nchanges = 0;
+}
+
+static inline void queue_kqueue_change( uintptr_t ident, short filter, u_short flags,
+                                        u_int fflags, intptr_t data, void *udata )
+{
+    if (kq_nchanges >= (int)ARRAY_SIZE( kq_changes )) flush_kqueue_changes();
+    if (kqueue_fd == -1) return;
+    EV_SET( &kq_changes[kq_nchanges++], ident, filter, flags, fflags, data, udata );
+}
+
+static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
+{
+    if (kqueue_fd == -1) return;
+
+    if (events == -1)  /* stop waiting on this fd completely */
+    {
+        struct kevent ev[2];
+        if (pollfd[user].fd == -1) return;  /* already removed */
+        /* Flush pending adds/enables before synchronous delete so fd close/reuse
+         * can never race with a deferred changelist entry. */
+        flush_kqueue_changes();
+        if (kqueue_fd == -1) return;
+        EV_SET( &ev[0], fd->unix_fd, EVFILT_READ, EV_DELETE, 0, 0, 0 );
+        EV_SET( &ev[1], fd->unix_fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0 );
+        kevent( kqueue_fd, ev, 2, NULL, 0, NULL );
+        return;
+    }
+
+    if (pollfd[user].fd == -1)
+    {
+        queue_kqueue_change( fd->unix_fd, EVFILT_READ,
+                             EV_ADD | ((events & POLLIN) ? EV_ENABLE : EV_DISABLE),
+                             NOTE_LOWAT, 1, (void *)(long)user );
+        queue_kqueue_change( fd->unix_fd, EVFILT_WRITE,
+                             EV_ADD | ((events & POLLOUT) ? EV_ENABLE : EV_DISABLE),
+                             NOTE_LOWAT, 1, (void *)(long)user );
+    }
+    else
+    {
+        int diff = pollfd[user].events ^ events;
+        if (!diff) return;  /* nothing to do */
+        if (diff & POLLIN)
+            queue_kqueue_change( fd->unix_fd, EVFILT_READ,
+                                 (events & POLLIN) ? EV_ENABLE : EV_DISABLE,
+                                 NOTE_LOWAT, 1, (void *)(long)user );
+        if (diff & POLLOUT)
+            queue_kqueue_change( fd->unix_fd, EVFILT_WRITE,
+                                 (events & POLLOUT) ? EV_ENABLE : EV_DISABLE,
+                                 NOTE_LOWAT, 1, (void *)(long)user );
     }
 }
 
@@ -696,6 +728,8 @@ static inline void remove_epoll_user( struct fd *fd, int user )
     {
         struct kevent ev[2];
 
+        flush_kqueue_changes();
+        if (kqueue_fd == -1) return;
         EV_SET( &ev[0], fd->unix_fd, EVFILT_READ, EV_DELETE, 0, 0, 0 );
         EV_SET( &ev[1], fd->unix_fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0 );
         kevent( kqueue_fd, ev, 2, NULL, 0, NULL );
@@ -712,34 +746,57 @@ static inline void main_loop_epoll(void)
 
     while (active_users)
     {
+        int nchanges;
+
         timeout = get_next_timeout( &ts );
 
         if (!active_users) break;  /* last user removed by a timeout */
         if (kqueue_fd == -1) break;  /* an error occurred with kqueue */
 
-        ret = kevent( kqueue_fd, NULL, 0, events, ARRAY_SIZE( events ), timeout == -1 ? NULL : &ts );
+        nchanges = kq_nchanges;
+        kq_nchanges = 0;
+        ret = kevent( kqueue_fd, nchanges ? kq_changes : NULL, nchanges,
+                      events, ARRAY_SIZE( events ), timeout == -1 ? NULL : &ts );
 
         set_current_time();
 
         /* put the events into the pollfd array first, like poll does */
         for (i = 0; i < ret; i++)
         {
-            long user = (long)events[i].udata;
+            long user;
+            if (events[i].flags & EV_ERROR)
+            {
+                if (events[i].data == ENOMEM)
+                {
+                    close( kqueue_fd );
+                    kqueue_fd = -1;
+                    break;
+                }
+                if (events[i].data != ENOENT && events[i].data != EBADF)
+                    fprintf( stderr, "wineserver: kevent changelist error %ld on fd %lu\n",
+                             (long)events[i].data, (unsigned long)events[i].ident );
+                continue;
+            }
+            user = (long)events[i].udata;
             pollfd[user].revents = 0;
         }
+        if (kqueue_fd == -1) break;
         for (i = 0; i < ret; i++)
         {
-            long user = (long)events[i].udata;
+            long user;
+            if (events[i].flags & EV_ERROR) continue;
+            user = (long)events[i].udata;
             if (events[i].filter == EVFILT_READ) pollfd[user].revents |= POLLIN;
             else if (events[i].filter == EVFILT_WRITE) pollfd[user].revents |= POLLOUT;
             if (events[i].flags & EV_EOF) pollfd[user].revents |= POLLHUP;
-            if (events[i].flags & EV_ERROR) pollfd[user].revents |= POLLERR;
         }
 
         /* read events from the pollfd array, as set_fd_events may modify them */
         for (i = 0; i < ret; i++)
         {
-            long user = (long)events[i].udata;
+            long user;
+            if (events[i].flags & EV_ERROR) continue;
+            user = (long)events[i].udata;
             if (pollfd[user].revents) fd_poll_event( poll_users[user], pollfd[user].revents );
             pollfd[user].revents = 0;
         }

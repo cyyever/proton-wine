@@ -83,8 +83,8 @@ struct window
     unsigned int     is_layered : 1;  /* has layered info been set? */
     unsigned int     is_orphan : 1;   /* is window orphaned */
     unsigned int     set_foreground : 1;/* has window been foreground once */
-    int              is_update_region_full_frame : 1; /* the whole window rect is invalidated */
-    int              is_update_region_full_client : 1; /* the whole client rect is invalidated */
+    unsigned int     is_update_region_full_frame : 1; /* the whole window rect is invalidated */
+    unsigned int     is_update_region_full_client : 1; /* the whole client rect is invalidated */
     unsigned int     color_key;       /* color key for a layered window */
     unsigned int     alpha;           /* alpha value for a layered window */
     unsigned int     layered_flags;   /* flags for a layered window */
