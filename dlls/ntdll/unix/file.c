@@ -1244,6 +1244,18 @@ done:
     mutex_unlock( &fs_cache_mutex );
     return ret;
 }
+
+static int get_dev_case_sensitivity_cached( dev_t dev )
+{
+    struct fs_cache *entry;
+    int ret = -1;
+
+    mutex_lock( &fs_cache_mutex );
+    entry = look_up_fs_cache( dev );
+    if (entry) ret = entry->case_sensitive;
+    mutex_unlock( &fs_cache_mutex );
+    return ret;
+}
 #endif
 
 /***********************************************************************
@@ -3735,6 +3747,64 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
             if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
             return STATUS_SUCCESS;
         }
+#if defined(__APPLE__) && defined(HAVE_GETATTRLIST) && defined(ATTR_VOL_CAPABILITIES) && \
+    defined(VOL_CAPABILITIES_FORMAT) && defined(VOL_CAP_FMT_CASE_SENSITIVE)
+        /* Fast path for missing files on case-insensitive macOS APFS volumes:
+         * if the parent directory already exists on a case-insensitive volume,
+         * the last component is neither an 8.3 short name nor a Wine reparse
+         * point ('?' suffix), skip the N-component fstatat + getattrlistat walk. */
+        if (errno == ENOENT && name_len > 0 && !is_unix && name[name_len - 1] != '\\')
+        {
+            const WCHAR *last_w = name + name_len;
+            unsigned int last_wlen;
+            while (last_w > name && last_w[-1] != '\\') last_w--;
+            last_wlen = (unsigned int)(name + name_len - last_w);
+            if (!(last_wlen >= 8 && last_w[4] == '~' && is_legal_8dot3_name( last_w, last_wlen )))
+            {
+                char *last_sep = strrchr( unix_name + pos, '/' );
+                size_t full_len = (size_t)pos + 1u + (size_t)ret;
+                if (last_sep && full_len + 1u < (size_t)unix_len)
+                {
+                    struct stat parent_st;
+                    const char *parent_path;
+                    int cs = -1;
+
+                    if (last_sep == unix_name)
+                    {
+                        parent_path = "/";
+                    }
+                    else
+                    {
+                        *last_sep = 0;
+                        parent_path = unix_name;
+                    }
+
+                    if (!fstatat( root_fd, parent_path, &parent_st, 0 ) && S_ISDIR( parent_st.st_mode ))
+                    {
+                        cs = get_dev_case_sensitivity_cached( parent_st.st_dev );
+                        if (cs == -1) cs = get_dir_case_sensitivity_attr( root_fd, parent_path );
+                    }
+
+                    if (last_sep != unix_name) *last_sep = '/';
+
+                    if (cs == FALSE)
+                    {
+                        int has_reparse;
+                        unix_name[full_len] = '?';
+                        unix_name[full_len + 1] = 0;
+                        has_reparse = !fstatat( root_fd, unix_name, &st, 0 );
+                        unix_name[full_len] = 0;
+                        if (!has_reparse)
+                        {
+                            if (disposition == FILE_OPEN || disposition == FILE_OVERWRITE)
+                                return STATUS_OBJECT_NAME_NOT_FOUND;
+                            return STATUS_NO_SUCH_FILE;
+                        }
+                    }
+                }
+            }
+        }
+#endif
     }
 
     if (!name_len)  /* empty name -> drive root doesn't exist */
