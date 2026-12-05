@@ -185,8 +185,17 @@ static NTSTATUS audio_format_from_codec_params( const AVCodecParameters *params,
 
 #if LIBAVUTIL_VERSION_MAJOR >= 58
     if (!(channels = params->ch_layout.nb_channels)) channels = 1;
-    if (params->ch_layout.order != AV_CHANNEL_ORDER_NATIVE) channel_mask = 0;
-    else channel_mask = params->ch_layout.u.mask;
+    if (params->ch_layout.order == AV_CHANNEL_ORDER_NATIVE && params->ch_layout.u.mask)
+        channel_mask = params->ch_layout.u.mask;
+    else if (channels > 2)
+    {
+        AVChannelLayout def_layout = {};
+        av_channel_layout_default( &def_layout, channels );
+        channel_mask = (def_layout.order == AV_CHANNEL_ORDER_NATIVE) ? def_layout.u.mask : 0;
+        av_channel_layout_uninit( &def_layout );
+    }
+    else
+        channel_mask = 0;
 #else
     if (!(channels = params->channels)) channels = 1;
     channel_mask = params->channel_layout;
@@ -197,7 +206,7 @@ static NTSTATUS audio_format_from_codec_params( const AVCodecParameters *params,
     /* Big-endian PCM in native Windows is given the usual WAVE_FORMAT_PCM tag. */
     else if (params->codec_id == AV_CODEC_ID_PCM_S16BE) format_tag = WAVE_FORMAT_PCM;
 
-    if (format_tag == WAVE_FORMAT_EXTENSIBLE || format_tag >> 16 || (channels > 2 && channel_mask != 0) ||
+    if (format_tag == WAVE_FORMAT_EXTENSIBLE || format_tag >> 16 || channels > 2 ||
         params->codec_id == AV_CODEC_ID_VORBIS)
     {
         GUID subtype = MFAudioFormat_Base;

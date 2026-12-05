@@ -24,12 +24,15 @@
 
 #ifdef HAVE_FFMPEG
 #include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/imgutils.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #ifdef HAVE_LIBAVCODEC_BSF_H
 # include <libavcodec/bsf.h>
 #endif
+#include <libswscale/swscale.h>
+#include <libswresample/swresample.h>
 #else
 typedef struct AVFormatContext AVFormatContext;
 typedef struct AVCodecParameters AVCodecParameters;
@@ -44,9 +47,11 @@ extern void mediaconv_demuxer_init(void);
 extern void mediaconv_demuxer_exit(void);
 extern int mediaconv_demuxer_open( AVFormatContext **ctx, struct stream_context *context );
 
-/* libavcodec/pcm_byte_order_reverse.c */
+/* libavcodec/pcm_byte_order_reverse_bsf.c */
 #ifdef HAVE_FFMPEG
-extern const AVBitStreamFilter ff_pcm_byte_order_reverse_bsf;
+extern enum AVCodecID pcm_byte_order_reverse_codec_id( enum AVCodecID codec_id );
+extern int pcm_byte_order_reverse_bsf_init( const AVCodecParameters *par_in, AVCodecParameters *par_out );
+extern int pcm_byte_order_reverse_bsf_filter( const AVCodecParameters *par_in, AVPacket *pkt );
 #endif
 
 /* unixlib.c */
@@ -66,3 +71,31 @@ extern NTSTATUS demuxer_stream_type( void * );
 /* unix_media_type.c */
 extern NTSTATUS media_type_from_codec_params( const AVCodecParameters *params, const AVRational *sar, const AVRational *fps,
                                               UINT32 align, struct media_type *media_type );
+
+/* unix_transform.c */
+extern NTSTATUS video_converter_create( void * );
+extern NTSTATUS video_converter_destroy( void * );
+extern NTSTATUS video_converter_convert( void * );
+extern NTSTATUS audio_resampler_create( void * );
+extern NTSTATUS audio_resampler_destroy( void * );
+extern NTSTATUS audio_resampler_push( void * );
+extern NTSTATUS audio_resampler_pull( void * );
+extern NTSTATUS audio_resampler_drain( void * );
+extern NTSTATUS audio_resampler_flush( void * );
+
+/* unix_decoder.c */
+extern NTSTATUS audio_decoder_check( void * );
+extern NTSTATUS audio_decoder_create( void * );
+extern NTSTATUS audio_decoder_destroy( void * );
+extern NTSTATUS audio_decoder_process_input( void * );
+extern NTSTATUS audio_decoder_process_output( void * );
+extern NTSTATUS audio_decoder_drain( void * );
+extern NTSTATUS audio_decoder_flush( void * );
+extern NTSTATUS video_decoder_check( void * );
+extern NTSTATUS video_decoder_create( void * );
+extern NTSTATUS video_decoder_set_output_format( void * );
+extern NTSTATUS video_decoder_destroy( void * );
+extern NTSTATUS video_decoder_process_input( void * );
+extern NTSTATUS video_decoder_process_output( void * );
+extern NTSTATUS video_decoder_drain( void * );
+extern NTSTATUS video_decoder_flush( void * );

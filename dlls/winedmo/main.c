@@ -333,3 +333,316 @@ NTSTATUS CDECL winedmo_demuxer_stream_type( struct winedmo_demuxer demuxer, UINT
     TRACE( "demuxer %#I64x, stream %u, major %p, format %p\n", demuxer.handle, stream, major, format );
     return get_media_type( unix_demuxer_stream_type, &params, &params.media_type, major, format );
 }
+
+NTSTATUS CDECL winedmo_video_converter_create( const struct winedmo_video_format *input,
+                                               const struct winedmo_video_format *output,
+                                               struct winedmo_video_converter *converter )
+{
+    struct video_converter_create_params params = {0};
+    NTSTATUS status;
+
+    if (!input || !output || !converter) return STATUS_INVALID_PARAMETER;
+    params.input = *input;
+    params.output = *output;
+
+    if (!(status = UNIX_CALL( video_converter_create, &params )))
+        *converter = params.converter;
+    else
+        converter->handle = 0;
+
+    return status;
+}
+
+NTSTATUS CDECL winedmo_video_converter_destroy( struct winedmo_video_converter *converter )
+{
+    struct video_converter_destroy_params params;
+    NTSTATUS status;
+
+    if (!converter || !converter->handle) return STATUS_SUCCESS;
+    params.converter = *converter;
+    converter->handle = 0;
+
+    status = UNIX_CALL( video_converter_destroy, &params );
+    return status;
+}
+
+NTSTATUS CDECL winedmo_video_converter_convert( struct winedmo_video_converter converter,
+                                                const void *src, UINT32 src_size,
+                                                void *dst, UINT32 dst_size )
+{
+    struct video_converter_convert_params params =
+    {
+        .converter = converter,
+        .src = (UINT_PTR)src,
+        .dst = (UINT_PTR)dst,
+        .src_size = src_size,
+        .dst_size = dst_size,
+    };
+
+    if (!converter.handle || !src || !dst) return STATUS_INVALID_PARAMETER;
+    return UNIX_CALL( video_converter_convert, &params );
+}
+
+NTSTATUS CDECL winedmo_audio_resampler_create( const struct winedmo_audio_format *input,
+                                               const struct winedmo_audio_format *output,
+                                               struct winedmo_audio_resampler *resampler )
+{
+    struct audio_resampler_create_params params = {0};
+    NTSTATUS status;
+
+    if (!input || !output || !resampler) return STATUS_INVALID_PARAMETER;
+    params.input = *input;
+    params.output = *output;
+
+    if (!(status = UNIX_CALL( audio_resampler_create, &params )))
+        *resampler = params.resampler;
+    else
+        resampler->handle = 0;
+
+    return status;
+}
+
+NTSTATUS CDECL winedmo_audio_resampler_destroy( struct winedmo_audio_resampler *resampler )
+{
+    struct audio_resampler_destroy_params params;
+
+    if (!resampler || !resampler->handle) return STATUS_SUCCESS;
+    params.resampler = *resampler;
+    resampler->handle = 0;
+
+    return UNIX_CALL( audio_resampler_destroy, &params );
+}
+
+NTSTATUS CDECL winedmo_audio_resampler_push( struct winedmo_audio_resampler resampler,
+                                             const void *src, UINT32 src_size )
+{
+    struct audio_resampler_push_params params =
+    {
+        .resampler = resampler,
+        .src = (UINT_PTR)src,
+        .src_size = src_size,
+    };
+
+    if (!resampler.handle || (!src && src_size)) return STATUS_INVALID_PARAMETER;
+    return UNIX_CALL( audio_resampler_push, &params );
+}
+
+NTSTATUS CDECL winedmo_audio_resampler_pull( struct winedmo_audio_resampler resampler,
+                                             void *dst, UINT32 dst_capacity,
+                                             UINT32 *dst_size, UINT32 *remaining )
+{
+    struct audio_resampler_pull_params params =
+    {
+        .resampler = resampler,
+        .dst = (UINT_PTR)dst,
+        .dst_capacity = dst_capacity,
+    };
+    NTSTATUS status;
+
+    if (!resampler.handle || !dst || !dst_size) return STATUS_INVALID_PARAMETER;
+    status = UNIX_CALL( audio_resampler_pull, &params );
+    *dst_size = params.dst_size;
+    if (remaining) *remaining = params.remaining;
+    return status;
+}
+
+NTSTATUS CDECL winedmo_audio_resampler_drain( struct winedmo_audio_resampler resampler )
+{
+    struct audio_resampler_op_params params = {.resampler = resampler};
+    if (!resampler.handle) return STATUS_INVALID_PARAMETER;
+    return UNIX_CALL( audio_resampler_drain, &params );
+}
+
+NTSTATUS CDECL winedmo_audio_resampler_flush( struct winedmo_audio_resampler resampler )
+{
+    struct audio_resampler_op_params params = {.resampler = resampler};
+    if (!resampler.handle) return STATUS_INVALID_PARAMETER;
+    return UNIX_CALL( audio_resampler_flush, &params );
+}
+
+NTSTATUS CDECL winedmo_audio_decoder_check( const GUID *subtype )
+{
+    struct audio_decoder_check_params params = {0};
+
+    if (!subtype) return STATUS_INVALID_PARAMETER;
+    params.subtype = *subtype;
+    return UNIX_CALL( audio_decoder_check, &params );
+}
+
+NTSTATUS CDECL winedmo_audio_decoder_create( const struct winedmo_audio_decoder_config *cfg,
+                                             const void *extradata, UINT32 extradata_size,
+                                             struct winedmo_decoder *out )
+{
+    struct audio_decoder_create_params params = {0};
+    NTSTATUS status;
+
+    if (!cfg || !out || (!extradata && extradata_size)) return STATUS_INVALID_PARAMETER;
+    params.cfg = *cfg;
+    params.extradata = (UINT_PTR)extradata;
+    params.extradata_size = extradata_size;
+
+    if (!(status = UNIX_CALL( audio_decoder_create, &params )))
+        *out = params.decoder;
+    else
+        out->handle = 0;
+
+    return status;
+}
+
+NTSTATUS CDECL winedmo_audio_decoder_destroy( struct winedmo_decoder *dec )
+{
+    struct audio_decoder_destroy_params params;
+
+    if (!dec || !dec->handle) return STATUS_SUCCESS;
+    params.decoder = *dec;
+    dec->handle = 0;
+
+    return UNIX_CALL( audio_decoder_destroy, &params );
+}
+
+NTSTATUS CDECL winedmo_audio_decoder_process_input( struct winedmo_decoder dec,
+                                                    const struct winedmo_decoder_packet *pkt )
+{
+    struct audio_decoder_input_params params;
+
+    if (!dec.handle || !pkt || (!pkt->data && pkt->size)) return STATUS_INVALID_PARAMETER;
+    params.decoder = dec;
+    params.data = (UINT_PTR)pkt->data;
+    params.size = pkt->size;
+    params.flags = pkt->flags;
+    params.pts = pkt->pts;
+    params.duration = pkt->duration;
+
+    return UNIX_CALL( audio_decoder_process_input, &params );
+}
+
+NTSTATUS CDECL winedmo_audio_decoder_process_output( struct winedmo_decoder dec,
+                                                     void *dst, UINT32 dst_capacity,
+                                                     struct winedmo_decoder_output_info *info )
+{
+    struct audio_decoder_output_params params = {0};
+    NTSTATUS status;
+
+    if (!dec.handle || !dst || !info) return STATUS_INVALID_PARAMETER;
+    params.decoder = dec;
+    params.dst = (UINT_PTR)dst;
+    params.dst_capacity = dst_capacity;
+
+    status = UNIX_CALL( audio_decoder_process_output, &params );
+    *info = params.info;
+    return status;
+}
+
+NTSTATUS CDECL winedmo_audio_decoder_drain( struct winedmo_decoder dec )
+{
+    struct audio_decoder_op_params params = {.decoder = dec};
+    if (!dec.handle) return STATUS_INVALID_PARAMETER;
+    return UNIX_CALL( audio_decoder_drain, &params );
+}
+
+NTSTATUS CDECL winedmo_audio_decoder_flush( struct winedmo_decoder dec )
+{
+    struct audio_decoder_op_params params = {.decoder = dec};
+    if (!dec.handle) return STATUS_INVALID_PARAMETER;
+    return UNIX_CALL( audio_decoder_flush, &params );
+}
+
+NTSTATUS CDECL winedmo_video_decoder_check( const GUID *subtype )
+{
+    struct video_decoder_check_params params = {0};
+
+    if (!subtype) return STATUS_INVALID_PARAMETER;
+    params.subtype = *subtype;
+    return UNIX_CALL( video_decoder_check, &params );
+}
+
+NTSTATUS CDECL winedmo_video_decoder_create( const struct winedmo_video_decoder_config *cfg,
+                                             const void *extradata, UINT32 extradata_size,
+                                             struct winedmo_decoder *out )
+{
+    struct video_decoder_create_params params = {0};
+    NTSTATUS status;
+
+    if (!cfg || !out || (!extradata && extradata_size)) return STATUS_INVALID_PARAMETER;
+    params.cfg = *cfg;
+    params.extradata = (UINT_PTR)extradata;
+    params.extradata_size = extradata_size;
+
+    if (!(status = UNIX_CALL( video_decoder_create, &params )))
+        *out = params.decoder;
+    else
+        out->handle = 0;
+
+    return status;
+}
+
+NTSTATUS CDECL winedmo_video_decoder_set_output_format( struct winedmo_decoder dec,
+                                                        const struct winedmo_video_format *out )
+{
+    struct video_decoder_set_output_format_params params = {0};
+
+    if (!dec.handle || !out) return STATUS_INVALID_PARAMETER;
+    params.decoder = dec;
+    params.output = *out;
+    return UNIX_CALL( video_decoder_set_output_format, &params );
+}
+
+NTSTATUS CDECL winedmo_video_decoder_destroy( struct winedmo_decoder *dec )
+{
+    struct video_decoder_destroy_params params;
+
+    if (!dec || !dec->handle) return STATUS_SUCCESS;
+    params.decoder = *dec;
+    dec->handle = 0;
+
+    return UNIX_CALL( video_decoder_destroy, &params );
+}
+
+NTSTATUS CDECL winedmo_video_decoder_process_input( struct winedmo_decoder dec,
+                                                    const struct winedmo_decoder_packet *pkt )
+{
+    struct video_decoder_input_params params;
+
+    if (!dec.handle || !pkt || (!pkt->data && pkt->size)) return STATUS_INVALID_PARAMETER;
+    params.decoder = dec;
+    params.data = (UINT_PTR)pkt->data;
+    params.size = pkt->size;
+    params.flags = pkt->flags;
+    params.pts = pkt->pts;
+    params.duration = pkt->duration;
+
+    return UNIX_CALL( video_decoder_process_input, &params );
+}
+
+NTSTATUS CDECL winedmo_video_decoder_process_output( struct winedmo_decoder dec,
+                                                     void *dst, UINT32 dst_capacity,
+                                                     INT32 dst_stride,
+                                                     struct winedmo_decoder_output_info *info )
+{
+    struct video_decoder_output_params params = {0};
+    NTSTATUS status;
+
+    if (!dec.handle || !dst || !info) return STATUS_INVALID_PARAMETER;
+    params.decoder = dec;
+    params.dst = (UINT_PTR)dst;
+    params.dst_capacity = dst_capacity;
+    params.dst_stride = dst_stride;
+
+    status = UNIX_CALL( video_decoder_process_output, &params );
+    *info = params.info;
+    return status;
+}
+
+NTSTATUS CDECL winedmo_video_decoder_drain( struct winedmo_decoder dec )
+{
+    struct video_decoder_op_params params = {.decoder = dec};
+    if (!dec.handle) return STATUS_INVALID_PARAMETER;
+    return UNIX_CALL( video_decoder_drain, &params );
+}
+
+NTSTATUS CDECL winedmo_video_decoder_flush( struct winedmo_decoder dec )
+{
+    struct video_decoder_op_params params = {.decoder = dec};
+    if (!dec.handle) return STATUS_INVALID_PARAMETER;
+    return UNIX_CALL( video_decoder_flush, &params );
+}
