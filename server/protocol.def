@@ -502,6 +502,7 @@ enum apc_type
     APC_VIRTUAL_QUERY,
     APC_VIRTUAL_PROTECT,
     APC_VIRTUAL_FLUSH,
+    APC_FLUSH_ICACHE,
     APC_VIRTUAL_LOCK,
     APC_VIRTUAL_UNLOCK,
     APC_MAP_VIEW,
@@ -582,6 +583,13 @@ union apc_call
         client_ptr_t     addr;      /* requested address */
         mem_size_t       size;      /* requested size */
     } virtual_flush;
+    struct
+    {
+        enum apc_type    type;      /* APC_FLUSH_ICACHE */
+        int              __pad;
+        client_ptr_t     addr;      /* requested address */
+        mem_size_t       size;      /* requested size */
+    } flush_icache;
     struct
     {
         enum apc_type    type;      /* APC_VIRTUAL_LOCK */
@@ -705,6 +713,11 @@ union apc_result
         client_ptr_t     addr;      /* resulting address */
         mem_size_t       size;      /* resulting size */
     } virtual_flush;
+    struct
+    {
+        enum apc_type    type;      /* APC_FLUSH_ICACHE */
+        unsigned int     status;    /* status returned by call */
+    } flush_icache;
     struct
     {
         enum apc_type    type;      /* APC_VIRTUAL_LOCK */
@@ -2059,6 +2072,7 @@ struct process_info
     VARARG(data,bytes);        /* data to write */
 @REPLY
     data_size_t written;       /* number of bytes written */
+    int         flush_icache;  /* target executable page modified under Rosetta */
 @END
 
 

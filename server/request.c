@@ -301,10 +301,7 @@ static void call_req_handler( struct thread *thread )
 
     if (debug_level) trace_request();
 
-    if (req < REQ_NB_REQUESTS)
-        req_handlers[req]( &current->req, &reply );
-    else
-        set_error( STATUS_NOT_IMPLEMENTED );
+    dispatch_req_handler( req, &current->req, &reply );
 
     if (current)
     {

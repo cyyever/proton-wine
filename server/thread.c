@@ -382,6 +382,19 @@ static void apply_thread_priority( struct thread *thread )
                            THREAD_TIME_CONSTRAINT_POLICY_COUNT );
     }
     mach_port_deallocate( mach_task_self(), thread_port );
+    {
+        static int sched_dbg = -1;
+        if (sched_dbg == -1)
+        {
+            const char *e = getenv( "WHISKY_SCHED_DEBUG" );
+            sched_dbg = (e && atoi( e )) ? 1 : 0;
+        }
+        if (sched_dbg)
+            fprintf( stderr, "[whisky-sched-srv] tid=%04x unix_pid=%d unix_tid=%d base=%d prio=%d eff=%d tqos=%d lqos=%d imp=%d ts=%d\n",
+                     thread->id, thread->unix_pid, thread->unix_tid, thread->base_priority, thread->priority,
+                     effective_priority, throughput_qos, latency_qos, thread_precedence_policy.importance,
+                     thread_extended_policy.timeshare );
+    }
 }
 
 #else
@@ -2202,6 +2215,9 @@ DECL_HANDLER(queue_apc)
     case APC_VIRTUAL_UNLOCK:
     case APC_UNMAP_VIEW:
         process = get_process_from_handle( req->handle, PROCESS_VM_OPERATION );
+        break;
+    case APC_FLUSH_ICACHE:
+        process = get_process_from_handle( req->handle, PROCESS_VM_WRITE );
         break;
     case APC_VIRTUAL_QUERY:
         process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION );

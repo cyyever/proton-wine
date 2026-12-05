@@ -7241,6 +7241,7 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
                                       SIZE_T size, SIZE_T *bytes_written )
 {
     unsigned int status;
+    int flush_icache = 0;
 
     if (virtual_check_buffer_for_read( buffer, size ))
     {
@@ -7251,8 +7252,13 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
             wine_server_add_data( req, buffer, size );
             status = wine_server_call( req );
             size = reply->written;
+            flush_icache = reply->flush_icache;
         }
         SERVER_END_REQ;
+#ifdef __APPLE__
+        if (!status && size && flush_icache)
+            NtFlushInstructionCache( process, addr, size );
+#endif
     }
     else
     {
@@ -7404,7 +7410,32 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
  */
 NTSTATUS WINAPI NtFlushInstructionCache( HANDLE handle, const void *addr, SIZE_T size )
 {
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__APPLE__) && defined(__x86_64__)
+    if (!addr || !size) return STATUS_SUCCESS;
+
+    if (handle != NtCurrentProcess())
+    {
+        union apc_call call = {};
+        union apc_result result;
+        unsigned int status;
+
+        call.flush_icache.type = APC_FLUSH_ICACHE;
+        call.flush_icache.addr = wine_server_client_ptr( addr );
+        call.flush_icache.size = size;
+        status = server_queue_process_apc( handle, &call, &result );
+        return status ? status : result.flush_icache.status;
+    }
+    else
+    {
+        sigset_t sigset;
+        void *base = ROUND_ADDR( addr, host_page_mask );
+        size_t len = ROUND_SIZE( addr, size, host_page_mask );
+
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        if (find_view( base, len )) mprotect_range( base, len, 0, 0 );
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    }
+#elif defined(__x86_64__) || defined(__i386__)
     /* no-op */
 #elif defined(HAVE___CLEAR_CACHE)
     if (handle == GetCurrentProcess())

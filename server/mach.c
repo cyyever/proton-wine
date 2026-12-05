@@ -93,6 +93,34 @@ static int is_rosetta( void )
     return rosetta_status;
 }
 
+static int is_rosetta_process( const struct process *process )
+{
+#if defined(__aarch64__) && defined(__APPLE__)
+    /* Native arm64 wineserver serves x86_64/i386 clients running under Rosetta 2. */
+    if (process && (process->machine == IMAGE_FILE_MACHINE_AMD64 ||
+                    process->machine == IMAGE_FILE_MACHINE_I386))
+        return 1;
+#endif
+    return is_rosetta();
+}
+
+static int has_nonzero_debug_regs( const struct context_data *context )
+{
+    switch (context->machine)
+    {
+    case IMAGE_FILE_MACHINE_I386:
+        return (context->debug.i386_regs.dr0 | context->debug.i386_regs.dr1 |
+                context->debug.i386_regs.dr2 | context->debug.i386_regs.dr3 |
+                context->debug.i386_regs.dr6 | context->debug.i386_regs.dr7) != 0;
+    case IMAGE_FILE_MACHINE_AMD64:
+        return (context->debug.x86_64_regs.dr0 | context->debug.x86_64_regs.dr1 |
+                context->debug.x86_64_regs.dr2 | context->debug.x86_64_regs.dr3 |
+                context->debug.x86_64_regs.dr6 | context->debug.x86_64_regs.dr7) != 0;
+    default:
+        return 1;
+    }
+}
+
 extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, mach_port_t sp, uint64_t flags );
 
 /* initialize the process control mechanism */
@@ -189,7 +217,7 @@ void get_thread_context( struct thread *thread, struct context_data *context, un
     /* all other regs are handled on the client side */
     assert( flags == SERVER_CTX_DEBUG_REGISTERS );
 
-    if (is_rosetta())
+    if (is_rosetta_process( thread->process ))
     {
         /* getting debug registers of a translated process is not supported cross-process, return all zeroes */
         memset( &context->debug, 0, sizeof(context->debug) );
@@ -258,6 +286,17 @@ void get_thread_context( struct thread *thread, struct context_data *context, un
         mach_set_error( ret );
 done:
     mach_port_deallocate( mach_task_self(), port );
+#elif defined(__aarch64__) && defined(__APPLE__)
+    /* all other regs are handled on the client side */
+    assert( flags == SERVER_CTX_DEBUG_REGISTERS );
+
+    if (is_rosetta_process( thread->process ))
+    {
+        /* getting debug registers of a translated process is not supported cross-process, return all zeroes */
+        context->debug = (typeof(context->debug)){};
+        context->flags |= SERVER_CTX_DEBUG_REGISTERS;
+        return;
+    }
 #endif
 }
 
@@ -275,12 +314,13 @@ void set_thread_context( struct thread *thread, const struct context_data *conte
     /* all other regs are handled on the client side */
     assert( flags == SERVER_CTX_DEBUG_REGISTERS );
 
-    if (is_rosetta())
+    if (is_rosetta_process( thread->process ))
     {
         /* Setting debug registers of a translated process is not supported cross-process
-         * (and even in-process, setting debug registers never has the desired effect).
+         * (and even in-process, setting debug registers never has the desired effect),
+         * but allow all-zero debug registers (e.g. SetThreadContext after GetThreadContext(CONTEXT_ALL)).
          */
-        set_error( STATUS_UNSUCCESSFUL );
+        if (has_nonzero_debug_regs( context )) set_error( STATUS_UNSUCCESSFUL );
         return;
     }
 
@@ -357,6 +397,19 @@ void set_thread_context( struct thread *thread, const struct context_data *conte
         mach_set_error( ret );
 done:
     mach_port_deallocate( mach_task_self(), port );
+#elif defined(__aarch64__) && defined(__APPLE__)
+    /* all other regs are handled on the client side */
+    assert( flags == SERVER_CTX_DEBUG_REGISTERS );
+
+    if (is_rosetta_process( thread->process ))
+    {
+        /* Setting debug registers of a translated process is not supported cross-process
+         * (and even in-process, setting debug registers never has the desired effect),
+         * but allow all-zero debug registers (e.g. SetThreadContext after GetThreadContext(CONTEXT_ALL)).
+         */
+        if (has_nonzero_debug_regs( context )) set_error( STATUS_UNSUCCESSFUL );
+        return;
+    }
 #endif
 }
 
@@ -421,6 +474,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
     kern_return_t ret;
     mach_port_t process_port = get_process_port( process );
     mach_vm_offset_t data;
+    int flushed_exec = 0;
 
     if (written) *written = 0;
 
@@ -482,7 +536,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
          * For now we will just have to ignore failures due to the wrong
          * protection here.
          */
-        if (!is_rosetta() && !(info.protection & VM_PROT_WRITE))
+        if (!is_rosetta_process( process ) && !(info.protection & VM_PROT_WRITE))
         {
             ret = KERN_PROTECTION_FAILURE;
             goto out;
@@ -510,7 +564,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
             }
 
             /* FIXME: See the above Rosetta remark. */
-            if (!is_rosetta() && !(info.protection & VM_PROT_WRITE))
+            if (!is_rosetta_process( process ) && !(info.protection & VM_PROT_WRITE))
             {
                 ret = KERN_PROTECTION_FAILURE;
                 break;
@@ -531,6 +585,9 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
                     info.protection );
             if (ret != KERN_SUCCESS) break;
 
+            if (is_rosetta_process( process ) && (info.protection & VM_PROT_EXECUTE))
+                flushed_exec = 1;
+
             if (written) *written += write_size;
             current_address       += write_size;
             remaining_size        -= write_size;
@@ -543,7 +600,7 @@ out:
     free( (void *)data );
     mach_set_error( ret );
     if (ret == KERN_SUCCESS && written) *written = size;
-    return (ret == KERN_SUCCESS);
+    return (ret == KERN_SUCCESS) ? (flushed_exec ? 2 : 1) : 0;
 }
 
 #endif  /* USE_MACH */
