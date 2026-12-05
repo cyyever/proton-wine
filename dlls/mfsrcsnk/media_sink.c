@@ -39,8 +39,12 @@ static const IMFSinkClassFactoryVtbl mp3_sink_factory_vtbl =
 
 static HRESULT WINAPI mp3_sink_class_factory_CreateInstance(IClassFactory *iface, IUnknown *outer, REFIID riid, void **out)
 {
-    static const GUID CLSID_wg_mp3_sink_factory = {0x1f302877,0xaaab,0x40a3,{0xb9,0xe0,0x9f,0x48,0xda,0xf3,0x5b,0xc8}};
-    return CoCreateInstance(&CLSID_wg_mp3_sink_factory, outer, CLSCTX_INPROC_SERVER, riid, out);
+    struct sink_class_factory *factory = sink_class_factory_from_IClassFactory(iface);
+
+    if (outer)
+        return CLASS_E_NOAGGREGATION;
+
+    return IMFSinkClassFactory_QueryInterface(&factory->IMFSinkClassFactory_iface, riid, out);
 }
 
 static const IClassFactoryVtbl mp3_sink_class_factory_vtbl =
@@ -77,8 +81,12 @@ static const IMFSinkClassFactoryVtbl mpeg4_sink_factory_vtbl =
 
 static HRESULT WINAPI mpeg4_sink_class_factory_CreateInstance(IClassFactory *iface, IUnknown *outer, REFIID riid, void **out)
 {
-    static const GUID CLSID_wg_mpeg4_sink_factory = {0x5d5407d9,0xc6ca,0x4770,{0xa7,0xcc,0x27,0xc0,0xcb,0x8a,0x76,0x27}};
-    return CoCreateInstance(&CLSID_wg_mpeg4_sink_factory, outer, CLSCTX_INPROC_SERVER, riid, out);
+    struct sink_class_factory *factory = sink_class_factory_from_IClassFactory(iface);
+
+    if (outer)
+        return CLASS_E_NOAGGREGATION;
+
+    return IMFSinkClassFactory_QueryInterface(&factory->IMFSinkClassFactory_iface, riid, out);
 }
 
 static const IClassFactoryVtbl mpeg4_sink_class_factory_vtbl =
