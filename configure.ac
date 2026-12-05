@@ -2138,6 +2138,8 @@ fi
 dnl **** Platform-specific checks ****
 
 AC_SUBST(WINELOADER_PROGRAMS,"wine")
+dnl macOS also builds a 64-bit loader (loader64); keep its program list in step.
+AC_SUBST(WINELOADER64_PROGRAMS,"wine64")
 
 case $host_os in
   linux*)
@@ -2151,6 +2153,7 @@ esac
 if test "$wine_use_preloader" = "yes"
 then
   WINELOADER_PROGRAMS="$WINELOADER_PROGRAMS wine-preloader"
+  WINELOADER64_PROGRAMS="$WINELOADER64_PROGRAMS wine64-preloader"
   AC_DEFINE(HAVE_WINE_PRELOADER, 1, [Define to 1 if the Wine preloader is being used.])
 fi
 
@@ -2656,8 +2659,6 @@ WINE_CONFIG_MAKEFILE(dlls/d3dcompiler_43)
 WINE_CONFIG_MAKEFILE(dlls/d3dcompiler_43/tests)
 WINE_CONFIG_MAKEFILE(dlls/d3dcompiler_46)
 WINE_CONFIG_MAKEFILE(dlls/d3dcompiler_46/tests)
-WINE_CONFIG_MAKEFILE(dlls/d3dcompiler_47)
-WINE_CONFIG_MAKEFILE(dlls/d3dcompiler_47/tests)
 WINE_CONFIG_MAKEFILE(dlls/d3dim)
 WINE_CONFIG_MAKEFILE(dlls/d3dim700)
 WINE_CONFIG_MAKEFILE(dlls/d3drm)
