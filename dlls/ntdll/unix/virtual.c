@@ -4040,6 +4040,43 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
     }
     else if (prefer_native && (image_info->dll_charact & IMAGE_DLLCHARACTERISTICS_PREFER_NATIVE))
     {
+        /* The builtin is skipped because a native file is present and the builtin
+         * asks to yield to one -- upstream's per-DLL judgement, often right. But
+         * the application then runs against an implementation this tree neither
+         * builds nor tests, recorded only in a TRACE nobody has on, and
+         * applications install these themselves: SSFIV's DXSETUP drops 89 native
+         * DLLs into the prefix on first launch. A probe compiled into the builtin
+         * xaudio2_7 could never fire for exactly this reason, and the empty log
+         * nearly read as "the game does not use XAudio2".
+         *
+         * Warn, do not override: forcing builtin here would undo that judgement
+         * for every DLL at once. Once per module, best-effort. */
+        {
+            static WCHAR warned[32][64];
+            static unsigned int warned_count;
+            /* nt_name is a counted UNICODE_STRING and is NOT NUL-terminated, so
+             * the basename must be copied out before any wcs* call or
+             * debugstr_w reads it; printing it in place emitted the name
+             * followed by whatever happened to sit after it. */
+            WCHAR base[64];
+            unsigned int total = nt_name.Length / sizeof(WCHAR), off = 0, len, i;
+
+            for (i = 0; i < total; i++) if (nt_name.Buffer[i] == '\\') off = i + 1;
+            len = total - off;
+            if (len >= ARRAY_SIZE(base)) len = ARRAY_SIZE(base) - 1;
+            memcpy( base, nt_name.Buffer + off, len * sizeof(WCHAR) );
+            base[len] = 0;
+
+            for (i = 0; i < warned_count && i < ARRAY_SIZE(warned); i++)
+                if (!wcsicmp( warned[i], base )) break;
+            if (i == warned_count && warned_count < ARRAY_SIZE(warned))
+            {
+                wcscpy( warned[warned_count++], base );
+                ERR_(module)( "%s: using the NATIVE file, ignoring the builtin this "
+                              "tree ships. Set WINEDLLOVERRIDES=%s=b to compare.\n",
+                              debugstr_w(base), debugstr_w(base) );
+            }
+        }
         TRACE_(module)( "%s has prefer-native flag, ignoring builtin\n", debugstr_us(&nt_name) );
         status = STATUS_IMAGE_ALREADY_LOADED;
     }
