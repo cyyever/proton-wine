@@ -1156,7 +1156,12 @@ static int use_lsteamclient(void)
 
     if (use != -1) return use;
 
-    use = !get_env( L"PROTON_DISABLE_LSTEAMCLIENT", env, sizeof(env) ) || *env == '0';
+    /* Off unless PROTON_DISABLE_LSTEAMCLIENT=0 asks for it. The bridge redirects
+     * steamclient64/gameoverlayrenderer64 imports to Proton's Linux-host tier0
+     * shims, which can never reach a Linux Steam on macOS -- and against the real
+     * Windows client it strands g_pMemAllocSteam on ntdll stubs this fork does not
+     * have, so steamclient64's DllMain access-violates and Steam says "reinstall". */
+    use = get_env( L"PROTON_DISABLE_LSTEAMCLIENT", env, sizeof(env) ) && *env == '0';
     if (!use)
         ERR("lsteamclient disabled.\n");
     return use;
@@ -1680,9 +1685,22 @@ static WINE_MODREF *alloc_module( HMODULE hModule, const UNICODE_STRING *nt_name
 
     if (!(nt->OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_NX_COMPAT))
     {
-        ULONG flags = MEM_EXECUTE_OPTION_ENABLE;
-        WARN( "disabling no-exec because of %s\n", debugstr_w(wm->ldr.BaseDllName.Buffer) );
-        NtSetInformationProcess( GetCurrentProcess(), ProcessExecuteFlags, &flags, sizeof(flags) );
+        /* Keep DEP enabled for legacy (non-NX_COMPAT) images; WINE_NX_COMPAT=0
+         * restores upstream behaviour, per program, for a game that needs the
+         * DEP-off legacy handling. Disabling no-exec forces PROT_EXEC on data
+         * pages used by the Metal-backed Vulkan driver. Keep data non-executable
+         * unless the application explicitly needs the legacy behaviour. */
+        UNICODE_STRING nx_name = RTL_CONSTANT_STRING( L"WINE_NX_COMPAT" );
+        WCHAR nx_buf[8];
+        UNICODE_STRING nx_value = { 0, sizeof(nx_buf), nx_buf };
+        NTSTATUS nx_status = RtlQueryEnvironmentVariable_U( NULL, &nx_name, &nx_value );
+
+        if (!nx_status && nx_value.Length == sizeof(WCHAR) && nx_buf[0] == '0')
+        {
+            ULONG flags = MEM_EXECUTE_OPTION_ENABLE;
+            WARN( "disabling no-exec because of %s\n", debugstr_w(wm->ldr.BaseDllName.Buffer) );
+            NtSetInformationProcess( GetCurrentProcess(), ProcessExecuteFlags, &flags, sizeof(flags) );
+        }
     }
     return wm;
 }
@@ -4623,6 +4641,52 @@ static void release_address_space(void)
 #endif
 }
 
+#ifdef __i386__
+struct x87jit_module_stats_abi
+{
+    ULONG candidates_found;
+    ULONG functions_patched;
+    SIZE_T code_bytes_used;
+};
+
+static void maybe_accelerate_x87_main_module( void *image_base )
+{
+    static const WCHAR dll_suffix[] = L"\\whisky_x87jit.dll";
+    ANSI_STRING proc_name = RTL_CONSTANT_STRING( "x87jit_accelerate_module" );
+    int (CDECL *accelerate)( void *, const void *, struct x87jit_module_stats_abi * );
+    struct x87jit_module_stats_abi stats = { 0 };
+    WCHAR env_str[16], var_name[32];
+    UNICODE_STRING dll_path;
+    HMODULE mod = NULL;
+    void *proc = NULL;
+    DWORD i;
+
+    if (get_env( L"WHISKY_X87_JIT", env_str, sizeof(env_str) ) && env_str[0] == L'0') return;
+    for (i = 0; !mod; i++)
+    {
+        swprintf( var_name, ARRAY_SIZE(var_name), L"WINEDLLDIR%u", i );
+        if (get_env_var( var_name, wcslen(pe_dir) + ARRAY_SIZE(dll_suffix), &dll_path )) break;
+        if (dll_path.Length >= 4 * sizeof(WCHAR) &&
+            dll_path.Buffer[0] == L'\\' && dll_path.Buffer[1] == L'?' &&
+            dll_path.Buffer[2] == L'?' && dll_path.Buffer[3] == L'\\')
+            dll_path.Buffer[1] = L'\\';
+        RtlAppendUnicodeToString( &dll_path, pe_dir );
+        RtlAppendUnicodeToString( &dll_path, dll_suffix );
+        if (LdrLoadDll( NULL, 0, &dll_path, &mod ) != STATUS_SUCCESS) mod = NULL;
+        RtlFreeUnicodeString( &dll_path );
+    }
+    if (!mod) return;
+    if (LdrGetProcedureAddress( mod, &proc_name, 0, &proc ) == STATUS_SUCCESS && proc)
+    {
+        accelerate = proc;
+        if (accelerate( image_base, NULL, &stats ) == 0 && stats.functions_patched)
+            TRACE( "x87jit accelerated %p: found=%lu patched=%lu bytes=%Iu\n",
+                   image_base, stats.candidates_found, stats.functions_patched, stats.code_bytes_used );
+    }
+    LdrUnloadDll( mod );
+}
+#endif
+
 /******************************************************************
  *		loader_init
  *
@@ -4635,6 +4699,9 @@ void loader_init( CONTEXT *context, void **entry )
     NTSTATUS status;
     ULONG_PTR cookie, port = 0;
     WINE_MODREF *wm;
+#ifdef __i386__
+    void *x87_accel_base = NULL;
+#endif
 
     if (process_detaching) NtTerminateThread( GetCurrentThread(), 0 );
 
@@ -4792,6 +4859,10 @@ void loader_init( CONTEXT *context, void **entry )
 
         NtQueryInformationProcess( GetCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL );
         if (port) process_breakpoint();
+#ifdef __i386__
+        if (!port && !(wm->ldr.Flags & LDR_WINE_INTERNAL))
+            x87_accel_base = wm->ldr.DllBase;
+#endif
     }
     else
     {
@@ -4802,6 +4873,9 @@ void loader_init( CONTEXT *context, void **entry )
     }
 
     RtlLeaveCriticalSection( &loader_section );
+#ifdef __i386__
+    if (x87_accel_base) maybe_accelerate_x87_main_module( x87_accel_base );
+#endif
 }
 
 
