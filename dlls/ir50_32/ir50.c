@@ -18,8 +18,11 @@
  *
  */
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include "windef.h"
 #include "winbase.h"
 #include "wingdi.h"
@@ -40,27 +43,33 @@ static HINSTANCE IR50_32_hModule;
 
 DEFINE_MEDIATYPE_GUID(MFVideoFormat_IV50, MAKEFOURCC('I','V','5','0'));
 
-static inline UINT64
-make_uint64( UINT32 high, UINT32 low )
+struct ir50_instance
 {
-    return ((UINT64)high << 32) | low;
-}
+    struct winedmo_decoder decoder;
+    UINT32 out_width;
+    UINT32 out_height;
+    INT32 out_stride;
+    UINT32 out_bpp;
+    BYTE *tmp_buf;
+    UINT32 tmp_cap;
+};
 
-
-static LRESULT
-IV50_Open( const ICINFO *icinfo )
+static LRESULT IV50_Open( const ICINFO *icinfo )
 {
-    IMFTransform *decoder = NULL;
+    struct ir50_instance *inst;
 
     TRACE("DRV_OPEN %p\n", icinfo);
 
     if ( icinfo && compare_fourcc( icinfo->fccType, ICTYPE_VIDEO ) )
         return 0;
 
-    if ( FAILED(winegstreamer_create_video_decoder( &decoder )) )
+    if ( winedmo_video_decoder_check( &MFVideoFormat_IV50 ) )
         return 0;
 
-    return (LRESULT)decoder;
+    if ( !(inst = calloc( 1, sizeof(*inst) )) )
+        return 0;
+
+    return (LRESULT)inst;
 }
 
 static LRESULT decompress_query( ICDECOMPRESSEX *params )
@@ -125,8 +134,7 @@ static LRESULT decompress_query( ICDECOMPRESSEX *params )
     return ICERR_OK;
 }
 
-static LRESULT
-IV50_DecompressGetFormat( LPBITMAPINFO in, LPBITMAPINFO out )
+static LRESULT IV50_DecompressGetFormat( LPBITMAPINFO in, LPBITMAPINFO out )
 {
     TRACE("ICM_DECOMPRESS_GETFORMAT %p %p\n", in, out);
 
@@ -142,24 +150,24 @@ IV50_DecompressGetFormat( LPBITMAPINFO in, LPBITMAPINFO out )
         out->bmiHeader.biCompression = BI_RGB;
         out->bmiHeader.biPlanes = 1;
         out->bmiHeader.biBitCount = 24;
-        out->bmiHeader.biSizeImage = out->bmiHeader.biWidth * out->bmiHeader.biHeight * 3;
+        out->bmiHeader.biSizeImage = ((out->bmiHeader.biWidth * 3 + 3) & ~3) * out->bmiHeader.biHeight;
         return ICERR_OK;
     }
 
     return offsetof(BITMAPINFO, bmiColors[256]);
 }
 
-static LRESULT decompress_begin( IMFTransform *decoder, ICDECOMPRESSEX *params )
+static LRESULT decompress_begin( struct ir50_instance *inst, ICDECOMPRESSEX *params )
 {
     const BITMAPINFO *in = (BITMAPINFO *)params->lpbiSrc, *out = (BITMAPINFO *)params->lpbiDst;
-    IMFMediaType *input_type, *output_type;
+    struct winedmo_video_decoder_config cfg = {0};
     const GUID *output_subtype;
-    LRESULT r = ICERR_INTERNAL;
-    unsigned int stride;
+    LONG depth, row_stride;
+    NTSTATUS status;
 
-    TRACE( "decoder %p, in %p, out %p.\n", decoder, in, out );
+    TRACE( "inst %p, in %p, out %p.\n", inst, in, out );
 
-    if ( !decoder )
+    if ( !inst )
         return ICERR_BADPARAM;
 
     if (out->bmiHeader.biCompression == BI_BITFIELDS)
@@ -173,133 +181,113 @@ static LRESULT decompress_begin( IMFTransform *decoder, ICDECOMPRESSEX *params )
     else
         return ICERR_BADFORMAT;
 
-    stride = (out->bmiHeader.biWidth + 3) & ~3;
-    if (out->bmiHeader.biHeight >= 0)
-        stride = -stride;
+    winedmo_video_decoder_destroy( &inst->decoder );
 
-    if ( FAILED(MFCreateMediaType( &input_type )) )
-        return ICERR_INTERNAL;
+    depth = out->bmiHeader.biBitCount / 8;
+    row_stride = (params->dxDst * depth + 3) & ~3;
 
-    if ( FAILED(MFCreateMediaType( &output_type )) )
+    cfg.subtype = MFVideoFormat_IV50;
+    cfg.width = in->bmiHeader.biWidth;
+    cfg.height = abs( in->bmiHeader.biHeight );
+    cfg.flags = WINEDMO_VIDEO_DECODER_FLAG_LOW_LATENCY;
+    cfg.output.subtype = *output_subtype;
+    cfg.output.width = params->dxDst;
+    cfg.output.height = params->dyDst;
+    cfg.output.stride = out->bmiHeader.biHeight >= 0 ? -row_stride : row_stride;
+
+    if ( (status = winedmo_video_decoder_create( &cfg, NULL, 0, &inst->decoder )) )
     {
-        IMFMediaType_Release( input_type );
+        ERR( "winedmo_video_decoder_create failed, status %#lx.\n", status );
         return ICERR_INTERNAL;
     }
 
-    if ( FAILED(IMFMediaType_SetGUID( input_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video )) ||
-         FAILED(IMFMediaType_SetGUID( input_type, &MF_MT_SUBTYPE, &MFVideoFormat_IV50 )) )
-        goto done;
-    if ( FAILED(IMFMediaType_SetUINT64(
-                    input_type, &MF_MT_FRAME_SIZE,
-                    make_uint64( in->bmiHeader.biWidth, in->bmiHeader.biHeight ) )) )
-        goto done;
-
-    if ( FAILED(IMFMediaType_SetGUID( output_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video )) ||
-         FAILED(IMFMediaType_SetGUID( output_type, &MF_MT_SUBTYPE, output_subtype )) )
-        goto done;
-    if (FAILED(IMFMediaType_SetUINT64( output_type, &MF_MT_FRAME_SIZE,
-            make_uint64( params->dxDst, params->dyDst ) )))
-        goto done;
-    if ( FAILED(IMFMediaType_SetUINT32( output_type, &MF_MT_DEFAULT_STRIDE, stride)) )
-        goto done;
-
-    if ( FAILED(IMFTransform_SetInputType( decoder, 0, input_type, 0 )) ||
-         FAILED(IMFTransform_SetOutputType( decoder, 0, output_type, 0 )) )
-        goto done;
-
-    r = ICERR_OK;
-
-done:
-    IMFMediaType_Release( input_type );
-    IMFMediaType_Release( output_type );
-    return r;
+    inst->out_width = params->dxDst;
+    inst->out_height = params->dyDst;
+    inst->out_stride = row_stride;
+    inst->out_bpp = depth;
+    return ICERR_OK;
 }
 
-static LRESULT decompress( IMFTransform *decoder, ICDECOMPRESSEX *params )
+static LRESULT decompress( struct ir50_instance *inst, ICDECOMPRESSEX *params )
 {
-    IMFSample *in_sample = NULL, *out_sample = NULL;
-    IMFMediaBuffer *in_buf = NULL, *out_buf = NULL;
-    MFT_OUTPUT_DATA_BUFFER mft_buf;
-    DWORD mft_status;
-    BYTE *data;
-    HRESULT hr;
-    LRESULT r = ICERR_INTERNAL;
+    struct winedmo_decoder_packet pkt = {0};
+    struct winedmo_decoder_output_info info = {0};
+    LONG depth, dst_stride, copy_bytes, y;
+    BOOL direct;
+    BYTE *dst_buf;
+    UINT32 dst_cap;
+    NTSTATUS status;
 
-    TRACE( "decoder %p, params %p.\n", decoder, params );
+    TRACE( "inst %p, params %p.\n", inst, params );
 
-    if ( FAILED(MFCreateSample( &in_sample )) )
-        return ICERR_INTERNAL;
+    if ( !inst )
+        return ICERR_BADPARAM;
 
-    if ( FAILED(MFCreateMemoryBuffer( params->lpbiSrc->biSizeImage, &in_buf )) )
-        goto done;
-
-    if ( FAILED(IMFSample_AddBuffer( in_sample, in_buf )) )
-        goto done;
-
-    if ( FAILED(MFCreateSample( &out_sample )) )
-        goto done;
-
-    if ( FAILED(MFCreateMemoryBuffer( params->lpbiDst->biSizeImage, &out_buf )) )
-        goto done;
-
-    if ( FAILED(IMFSample_AddBuffer( out_sample, out_buf )) )
-        goto done;
-
-    if ( FAILED(IMFMediaBuffer_Lock( in_buf, &data, NULL, NULL )))
-        goto done;
-
-    memcpy( data, params->lpSrc, params->lpbiSrc->biSizeImage );
-
-    if ( FAILED(IMFMediaBuffer_Unlock( in_buf )) )
-        goto done;
-
-    if ( FAILED(IMFMediaBuffer_SetCurrentLength( in_buf, params->lpbiSrc->biSizeImage )) )
-        goto done;
-
-    if ( FAILED(IMFTransform_ProcessInput( decoder, 0, in_sample, 0 )) )
-        goto done;
-
-    memset( &mft_buf, 0, sizeof(mft_buf) );
-    mft_buf.pSample = out_sample;
-
-    hr = IMFTransform_ProcessOutput( decoder, 0, 1, &mft_buf, &mft_status );
-    if ( hr == MF_E_TRANSFORM_STREAM_CHANGE )
-        hr = IMFTransform_ProcessOutput( decoder, 0, 1, &mft_buf, &mft_status );
-
-    if ( SUCCEEDED(hr) )
+    if ( !inst->decoder.handle )
     {
-        LONG depth = params->lpbiDst->biBitCount / 8;
-        LONG width = params->lpbiDst->biWidth * depth;
-        LONG stride = (width + 3) & ~3;
-        BYTE *output = params->lpDst;
-
-        if ( FAILED(IMFMediaBuffer_Lock( out_buf, &data, NULL, NULL )))
-            goto done;
-
-        output += params->yDst * stride;
-        output += params->xDst * depth;
-        MFCopyImage( output, stride, data, stride, params->dxDst * depth, params->dyDst );
-
-        IMFMediaBuffer_Unlock( out_buf );
-        r = ICERR_OK;
+        LRESULT r = decompress_begin( inst, params );
+        if ( r != ICERR_OK )
+            return r;
     }
-    else if ( hr == MF_E_TRANSFORM_NEED_MORE_INPUT )
+
+    pkt.data = params->lpSrc;
+    pkt.size = params->lpbiSrc->biSizeImage;
+
+    if ( (status = winedmo_video_decoder_process_input( inst->decoder, &pkt )) )
+    {
+        ERR( "winedmo_video_decoder_process_input failed, status %#lx.\n", status );
+        return ICERR_INTERNAL;
+    }
+
+    depth = params->lpbiDst->biBitCount / 8;
+    dst_stride = (params->lpbiDst->biWidth * depth + 3) & ~3;
+    direct = !params->xDst && !params->yDst
+            && params->dxDst == params->lpbiDst->biWidth
+            && params->dyDst == abs( params->lpbiDst->biHeight );
+
+    if ( direct )
+    {
+        dst_buf = params->lpDst;
+        dst_cap = params->lpbiDst->biSizeImage ? params->lpbiDst->biSizeImage : (UINT32)(dst_stride * params->dyDst);
+    }
+    else
+    {
+        dst_cap = (UINT32)inst->out_stride * inst->out_height;
+        if ( inst->tmp_cap < dst_cap )
+        {
+            BYTE *new_buf = realloc( inst->tmp_buf, dst_cap );
+            if ( !new_buf )
+                return ICERR_MEMORY;
+            inst->tmp_buf = new_buf;
+            inst->tmp_cap = dst_cap;
+        }
+        dst_buf = inst->tmp_buf;
+    }
+
+    status = winedmo_video_decoder_process_output( inst->decoder, dst_buf, dst_cap, 0, &info );
+    if ( status == STATUS_MEDIA_CHANGED )
+        status = winedmo_video_decoder_process_output( inst->decoder, dst_buf, dst_cap, 0, &info );
+
+    if ( status == STATUS_NO_MORE_ENTRIES )
     {
         TRACE("no output received.\n");
-        r = ICERR_OK;
+        return ICERR_OK;
+    }
+    if ( status != STATUS_SUCCESS )
+    {
+        ERR( "winedmo_video_decoder_process_output failed, status %#lx.\n", status );
+        return ICERR_INTERNAL;
     }
 
-done:
-    if ( in_buf )
-        IMFMediaBuffer_Release( in_buf );
-    if ( in_sample )
-        IMFSample_Release( in_sample );
-    if ( out_buf )
-        IMFMediaBuffer_Release( out_buf );
-    if ( out_sample )
-        IMFSample_Release( out_sample );
+    if ( !direct )
+    {
+        BYTE *output = (BYTE *)params->lpDst + params->yDst * dst_stride + params->xDst * depth;
+        copy_bytes = params->dxDst * depth;
+        for ( y = 0; y < params->dyDst; ++y )
+            memcpy( output + y * dst_stride, dst_buf + y * inst->out_stride, copy_bytes );
+    }
 
-    return r;
+    return ICERR_OK;
 }
 
 static LRESULT IV50_GetInfo( ICINFO *icinfo, DWORD dwSize )
@@ -344,7 +332,7 @@ static void fill_decompressex_params( ICDECOMPRESSEX *params,
 LRESULT WINAPI IV50_DriverProc( DWORD_PTR dwDriverId, HDRVR hdrvr, UINT msg,
                                 LPARAM lParam1, LPARAM lParam2 )
 {
-    IMFTransform *decoder = (IMFTransform *) dwDriverId;
+    struct ir50_instance *inst = (struct ir50_instance *)dwDriverId;
     LRESULT r = ICERR_UNSUPPORTED;
 
     TRACE("%Id %p %04x %08Ix %08Ix\n", dwDriverId, hdrvr, msg, lParam1, lParam2);
@@ -362,8 +350,12 @@ LRESULT WINAPI IV50_DriverProc( DWORD_PTR dwDriverId, HDRVR hdrvr, UINT msg,
 
     case DRV_CLOSE:
         TRACE("DRV_CLOSE\n");
-        if ( decoder )
-            IMFTransform_Release( decoder );
+        if ( inst )
+        {
+            winedmo_video_decoder_destroy( &inst->decoder );
+            free( inst->tmp_buf );
+            free( inst );
+        }
         r = 1;
         break;
 
@@ -404,25 +396,27 @@ LRESULT WINAPI IV50_DriverProc( DWORD_PTR dwDriverId, HDRVR hdrvr, UINT msg,
         ex_params.dwFlags = params->dwFlags;
         ex_params.lpSrc = params->lpInput;
         ex_params.lpDst = params->lpOutput;
-        return decompress( decoder, &ex_params );
+        return decompress( inst, &ex_params );
     }
 
     case ICM_DECOMPRESSEX:
-        return decompress( decoder, (ICDECOMPRESSEX *)lParam1 );
+        return decompress( inst, (ICDECOMPRESSEX *)lParam1 );
 
     case ICM_DECOMPRESS_BEGIN:
     {
         ICDECOMPRESSEX params;
 
         fill_decompressex_params( &params, (BITMAPINFOHEADER *)lParam1, (BITMAPINFOHEADER *)lParam2 );
-        return decompress_begin( decoder, &params );
+        return decompress_begin( inst, &params );
     }
 
     case ICM_DECOMPRESSEX_BEGIN:
-        return decompress_begin( decoder, (ICDECOMPRESSEX *)lParam1 );
+        return decompress_begin( inst, (ICDECOMPRESSEX *)lParam1 );
 
     case ICM_DECOMPRESS_END:
     case ICM_DECOMPRESSEX_END:
+        if ( inst )
+            winedmo_video_decoder_destroy( &inst->decoder );
         r = ICERR_OK;
         break;
 

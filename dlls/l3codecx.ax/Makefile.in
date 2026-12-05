@@ -1,5 +1,5 @@
 MODULE    = l3codecx.ax
-IMPORTS   = combase msdmo dmoguids strmiids wmcodecdspuuid uuid
+IMPORTS   = combase ole32 oleaut32 msdmo dmoguids mfuuid strmbase strmiids wmcodecdspuuid uuid winedmo
 
 SOURCES = \
 	l3codecx.c \

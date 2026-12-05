@@ -18,6 +18,8 @@
  *
  */
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include <stdarg.h>
 #include <stdlib.h>
@@ -34,8 +36,6 @@
 #include "iyuv_private.h"
 #include "wine/debug.h"
 
-#include "mferror.h"
-
 WINE_DEFAULT_DEBUG_CHANNEL(iyuv_32);
 
 static HINSTANCE IYUV_32_module;
@@ -45,24 +45,46 @@ static HINSTANCE IYUV_32_module;
 
 #define compare_fourcc(fcc1, fcc2) (((fcc1) ^ (fcc2)) & ~0x20202020)
 
-static inline UINT64 make_uint64(UINT32 high, UINT32 low)
+struct iyuv_instance
 {
-    return ((UINT64)high << 32) | low;
-}
+    struct winedmo_video_converter converter;
+};
 
 static LRESULT IYUV_Open(const ICINFO *icinfo)
 {
-    IMFTransform *transform;
+    struct iyuv_instance *inst;
 
     TRACE("DRV_OPEN %p\n", icinfo);
 
     if (icinfo && compare_fourcc(icinfo->fccType, ICTYPE_VIDEO))
         return 0;
 
-    if (FAILED(winegstreamer_create_color_converter(&transform)))
-        transform = NULL;
+    if (!(inst = calloc(1, sizeof(*inst))))
+        return 0;
 
-    return (LRESULT)transform;
+    return (LRESULT)inst;
+}
+
+static const GUID *iyuv_output_subtype(const BITMAPINFOHEADER *out)
+{
+    if (out->biCompression == BI_BITFIELDS)
+    {
+        const DWORD *masks = (const DWORD *)((const BYTE *)out + out->biSize);
+        if (out->biBitCount == 16 && masks[0] == 0xf800 && masks[1] == 0x07e0 && masks[2] == 0x001f)
+            return &MFVideoFormat_RGB565;
+        return NULL;
+    }
+    if (out->biCompression != BI_RGB)
+        return NULL;
+
+    switch (out->biBitCount)
+    {
+    case 32: return &MFVideoFormat_RGB32;
+    case 24: return &MFVideoFormat_RGB24;
+    case 16: return &MFVideoFormat_RGB555;
+    case 8:  return &MFVideoFormat_RGB8;
+    default: return NULL;
+    }
 }
 
 static LRESULT IYUV_DecompressQuery(const BITMAPINFOHEADER *in, const BITMAPINFOHEADER *out)
@@ -91,13 +113,10 @@ static LRESULT IYUV_DecompressQuery(const BITMAPINFOHEADER *in, const BITMAPINFO
         TRACE("out->width  = %ld\n", out->biWidth);
         TRACE("out->compr  = %#lx\n", out->biCompression);
 
-        if (out->biCompression != BI_RGB)
+        if (!iyuv_output_subtype(out))
             return ICERR_BADFORMAT;
 
-        if (out->biBitCount != 24 && out->biBitCount != 16 && out->biBitCount != 8)
-            return ICERR_BADFORMAT;
-
-        if (in->biWidth != out->biWidth || in->biHeight != out->biHeight)
+        if (in->biWidth != out->biWidth || abs(in->biHeight) != abs(out->biHeight))
             return ICERR_BADFORMAT;
     }
 
@@ -120,150 +139,94 @@ static LRESULT IYUV_DecompressGetFormat(BITMAPINFOHEADER *in, BITMAPINFOHEADER *
         out->biCompression = BI_RGB;
         out->biPlanes = 1;
         out->biBitCount = 24;
-        out->biSizeImage = out->biWidth * out->biHeight * 3;
+        out->biSizeImage = ((out->biWidth * 3 + 3) & ~3) * out->biHeight;
         return ICERR_OK;
     }
 
     return sizeof(*out);
 }
 
-static LRESULT IYUV_DecompressBegin(IMFTransform *transform, const BITMAPINFOHEADER *in, const BITMAPINFOHEADER *out)
+static LRESULT IYUV_DecompressBegin(struct iyuv_instance *inst, const BITMAPINFOHEADER *in, const BITMAPINFOHEADER *out)
 {
-    IMFMediaType *input_type, *output_type;
-    LRESULT r = ICERR_INTERNAL;
+    struct winedmo_video_format src_fmt = {0}, dst_fmt = {0};
     const GUID *output_subtype;
     LONG stride, depth;
+    NTSTATUS status;
 
-    TRACE("transform %p, in %p, out %p.\n", transform, in, out);
+    TRACE("inst %p, in %p, out %p.\n", inst, in, out);
 
-    if (!transform)
+    if (!inst)
         return ICERR_BADPARAM;
 
-    if (out->biCompression != BI_RGB)
+    if (compare_fourcc(in->biCompression, FOURCC_I420) && compare_fourcc(in->biCompression, FOURCC_IYUV))
         return ICERR_BADFORMAT;
 
-    if (out->biBitCount == 24)
-        output_subtype = &MFVideoFormat_RGB24;
-    else if (out->biBitCount == 16)
-        output_subtype = &MFVideoFormat_RGB555;
-    else if (out->biBitCount == 8)
-        output_subtype = &MFVideoFormat_RGB8;
-    else
+    if (!(output_subtype = iyuv_output_subtype(out)))
         return ICERR_BADFORMAT;
 
-    if (in->biWidth != out->biWidth || in->biHeight != out->biHeight)
+    if (in->biWidth != out->biWidth || abs(in->biHeight) != abs(out->biHeight))
         return ICERR_BADFORMAT;
+
+    winedmo_video_converter_destroy(&inst->converter);
 
     depth = out->biBitCount / 8;
-    stride = -((out->biWidth * depth + 3) & ~3);
+    stride = (out->biWidth * depth + 3) & ~3;
 
-    if (FAILED(MFCreateMediaType(&input_type)))
-        return ICERR_INTERNAL;
+    src_fmt.subtype = MFVideoFormat_I420;
+    src_fmt.width = in->biWidth;
+    src_fmt.height = abs(in->biHeight);
+    src_fmt.stride = in->biWidth;
 
-    if (FAILED(MFCreateMediaType(&output_type)))
+    dst_fmt.subtype = *output_subtype;
+    dst_fmt.width = out->biWidth;
+    dst_fmt.height = abs(out->biHeight);
+    dst_fmt.stride = out->biHeight >= 0 ? -stride : stride;
+
+    if ((status = winedmo_video_converter_create(&src_fmt, &dst_fmt, &inst->converter)))
     {
-        IMFMediaType_Release(input_type);
+        ERR("winedmo_video_converter_create failed, status %#lx.\n", status);
         return ICERR_INTERNAL;
     }
 
-    if (FAILED(IMFMediaType_SetGUID(input_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)) ||
-        FAILED(IMFMediaType_SetGUID(input_type, &MF_MT_SUBTYPE, &MFVideoFormat_I420)))
-        goto done;
-    if (FAILED(IMFMediaType_SetUINT64(input_type, &MF_MT_FRAME_SIZE, make_uint64(in->biWidth, in->biHeight))))
-        goto done;
-
-    if (FAILED(IMFMediaType_SetGUID(output_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)) ||
-        FAILED(IMFMediaType_SetGUID(output_type, &MF_MT_SUBTYPE, output_subtype)))
-        goto done;
-    if (FAILED(IMFMediaType_SetUINT64(output_type, &MF_MT_FRAME_SIZE, make_uint64(out->biWidth, out->biHeight))))
-        goto done;
-    if (FAILED(IMFMediaType_SetUINT32(output_type, &MF_MT_DEFAULT_STRIDE, stride)))
-        goto done;
-
-    if (FAILED(IMFTransform_SetInputType(transform, 0, input_type, 0)) ||
-        FAILED(IMFTransform_SetOutputType(transform, 0, output_type, 0)))
-        goto done;
-
-    r = ICERR_OK;
-
-done:
-    IMFMediaType_Release(input_type);
-    IMFMediaType_Release(output_type);
-    return r;
+    return ICERR_OK;
 }
 
-static LRESULT IYUV_Decompress(IMFTransform *transform, const ICDECOMPRESS *params)
+static LRESULT IYUV_Decompress(struct iyuv_instance *inst, const ICDECOMPRESS *params)
 {
-    IMFSample *in_sample = NULL, *out_sample = NULL;
-    IMFMediaBuffer *in_buf = NULL, *out_buf = NULL;
-    MFT_OUTPUT_DATA_BUFFER mft_buf;
-    LRESULT r = ICERR_INTERNAL;
-    DWORD mft_status;
-    BYTE *data;
+    UINT32 src_size, dst_size;
+    LONG depth, stride;
+    NTSTATUS status;
 
-    TRACE("transform %p, params %p.\n", transform, params);
+    TRACE("inst %p, params %p.\n", inst, params);
 
-    if (FAILED(MFCreateSample(&in_sample)))
-        return ICERR_INTERNAL;
+    if (!inst)
+        return ICERR_BADPARAM;
 
-    if (FAILED(MFCreateMemoryBuffer(params->lpbiInput->biSizeImage, &in_buf)))
-        goto done;
-
-    if (FAILED(IMFSample_AddBuffer(in_sample, in_buf)))
-        goto done;
-
-    if (FAILED(MFCreateSample(&out_sample)))
-        goto done;
-
-    if (FAILED(MFCreateMemoryBuffer(params->lpbiOutput->biSizeImage, &out_buf)))
-        goto done;
-
-    if (FAILED(IMFSample_AddBuffer(out_sample, out_buf)))
-        goto done;
-
-    if (FAILED(IMFMediaBuffer_Lock(in_buf, &data, NULL, NULL)))
-        goto done;
-
-    memcpy(data, params->lpInput, params->lpbiInput->biSizeImage);
-
-    if (FAILED(IMFMediaBuffer_Unlock(in_buf)))
-        goto done;
-
-    if (FAILED(IMFMediaBuffer_SetCurrentLength(in_buf, params->lpbiInput->biSizeImage)))
-        goto done;
-
-    if (FAILED(IMFTransform_ProcessInput(transform, 0, in_sample, 0)))
-        goto done;
-
-    memset(&mft_buf, 0, sizeof(mft_buf));
-    mft_buf.pSample = out_sample;
-
-    if (SUCCEEDED(IMFTransform_ProcessOutput(transform, 0, 1, &mft_buf, &mft_status)))
+    if (!inst->converter.handle)
     {
-        LONG depth = params->lpbiOutput->biBitCount / 8;
-        LONG width = params->lpbiOutput->biWidth * depth;
-        LONG stride = (width + 3) & ~3;
-
-        if (FAILED(IMFMediaBuffer_Lock(out_buf, &data, NULL, NULL)))
-            goto done;
-
-        MFCopyImage(params->lpOutput, stride, data, stride, width, params->lpbiOutput->biHeight);
-
-        IMFMediaBuffer_Unlock(out_buf);
-        r = ICERR_OK;
+        LRESULT r = IYUV_DecompressBegin(inst, params->lpbiInput, params->lpbiOutput);
+        if (r != ICERR_OK)
+            return r;
     }
 
-done:
-    if (in_buf)
-        IMFMediaBuffer_Release(in_buf);
-    if (in_sample)
-        IMFSample_Release(in_sample);
-    if (out_buf)
-        IMFMediaBuffer_Release(out_buf);
-    if (out_sample)
-        IMFSample_Release(out_sample);
+    src_size = params->lpbiInput->biSizeImage;
+    if (!src_size)
+        src_size = params->lpbiInput->biWidth * abs(params->lpbiInput->biHeight) * 3 / 2;
 
-    return r;
+    depth = params->lpbiOutput->biBitCount / 8;
+    stride = (params->lpbiOutput->biWidth * depth + 3) & ~3;
+    dst_size = params->lpbiOutput->biSizeImage;
+    if (!dst_size)
+        dst_size = stride * abs(params->lpbiOutput->biHeight);
+
+    if ((status = winedmo_video_converter_convert(inst->converter, params->lpInput, src_size,
+            params->lpOutput, dst_size)))
+    {
+        ERR("winedmo_video_converter_convert failed, status %#lx.\n", status);
+        return ICERR_INTERNAL;
+    }
+
+    return ICERR_OK;
 }
 
 static LRESULT IYUV_GetInfo(ICINFO *icinfo, DWORD size)
@@ -294,7 +257,7 @@ static LRESULT IYUV_GetInfo(ICINFO *icinfo, DWORD size)
  */
 LRESULT WINAPI IYUV_DriverProc(DWORD_PTR driver_id, HDRVR hdrvr, UINT msg, LPARAM param1, LPARAM param2)
 {
-    IMFTransform *transform = (IMFTransform *)driver_id;
+    struct iyuv_instance *inst = (struct iyuv_instance *)driver_id;
     LRESULT r = ICERR_UNSUPPORTED;
 
     TRACE("%Id %p %04x %08Ix %08Ix\n", driver_id, hdrvr, msg, param1, param2);
@@ -312,8 +275,11 @@ LRESULT WINAPI IYUV_DriverProc(DWORD_PTR driver_id, HDRVR hdrvr, UINT msg, LPARA
 
     case DRV_CLOSE:
         TRACE("DRV_CLOSE\n");
-        if (transform)
-            IMFTransform_Release(transform);
+        if (inst)
+        {
+            winedmo_video_converter_destroy(&inst->converter);
+            free(inst);
+        }
         r = TRUE;
         break;
 
@@ -339,14 +305,16 @@ LRESULT WINAPI IYUV_DriverProc(DWORD_PTR driver_id, HDRVR hdrvr, UINT msg, LPARA
         break;
 
     case ICM_DECOMPRESS:
-        r = IYUV_Decompress(transform, (ICDECOMPRESS *)param1);
+        r = IYUV_Decompress(inst, (ICDECOMPRESS *)param1);
         break;
 
     case ICM_DECOMPRESS_BEGIN:
-        r = IYUV_DecompressBegin(transform, (BITMAPINFOHEADER *)param1, (BITMAPINFOHEADER *)param2);
+        r = IYUV_DecompressBegin(inst, (BITMAPINFOHEADER *)param1, (BITMAPINFOHEADER *)param2);
         break;
 
     case ICM_DECOMPRESS_END:
+        if (inst)
+            winedmo_video_converter_destroy(&inst->converter);
         r = ICERR_OK;
         break;
 

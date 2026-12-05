@@ -34,8 +34,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(dmo);
 static HRESULT WINAPI h264_encoder_factory_CreateInstance(IClassFactory *iface, IUnknown *outer,
         REFIID riid, void **out)
 {
-    static const GUID CLSID_wg_h264_encoder = {0x6c34de69,0x4670,0x46cd,{0x8c,0xb4,0x1f,0x2f,0xa1,0xdf,0xfb,0x65}};
-    return CoCreateInstance(&CLSID_wg_h264_encoder, outer, CLSCTX_INPROC_SERVER, riid, out);
+    FIXME("H.264 encoder MFT not implemented.\n");
+    *out = NULL;
+    return CLASS_E_CLASSNOTAVAILABLE;
 }
 
 static HRESULT WINAPI class_factory_QueryInterface(IClassFactory *iface, REFIID riid, void **out)

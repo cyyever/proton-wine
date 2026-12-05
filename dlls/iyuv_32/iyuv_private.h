@@ -20,12 +20,7 @@
 #define __IYUV_PRIVATE_H
 
 #include "windef.h"
-
-#define COBJMACROS
-#include "mfapi.h"
-#include "mftransform.h"
-
-HRESULT WINAPI winegstreamer_create_color_converter(IMFTransform **out);
+#include "wine/winedmo.h"
 
 #define IDS_NAME        100
 #define IDS_DESCRIPTION 101
