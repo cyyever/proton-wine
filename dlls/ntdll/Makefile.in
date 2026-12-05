@@ -53,6 +53,10 @@ SOURCES = \
 	unix/fsync.c \
 	unix/loader.c \
 	unix/loadorder.c \
+	unix/msync_obj.c \
+	unix/msync_select.c \
+	unix/msync_shm.c \
+	unix/msync_wait.c \
 	unix/process.c \
 	unix/registry.c \
 	unix/security.c \

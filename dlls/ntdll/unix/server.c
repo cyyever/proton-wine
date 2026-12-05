@@ -82,6 +82,7 @@
 #include "ddk/wdm.h"
 
 #include "fsync.h"
+#include "msync.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(server);
 WINE_DECLARE_DEBUG_CHANNEL(syscall);
@@ -1703,7 +1704,11 @@ size_t server_init_process(void)
             if (reply->inproc_device == FSYNC_USED_BY_SERVER)
             {
                 inproc_device_fd = FSYNC_USED_BY_SERVER;
+#ifdef __APPLE__
+                msync_init();
+#else
                 fsync_init( pid );
+#endif
             }
             else if (reply->inproc_device)
             {
