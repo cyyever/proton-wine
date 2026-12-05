@@ -704,7 +704,7 @@ static NTSTATUS unix_getaddrinfo( void *args )
     struct addrinfo *unix_info, *src;
     struct WS_addrinfo *dst, *prev = NULL;
     unsigned int needed_size = 0;
-    int ret;
+    int ret, force_v4 = 0;
 
     /* servname tweak required by OSX and BSD kernels */
     if (service && !service[0]) service = "0";
@@ -751,7 +751,27 @@ static NTSTATUS unix_getaddrinfo( void *args )
         }
     }
 
-    ret = getaddrinfo( params->node, service, hints ? &unix_hints : NULL, &unix_info );
+    /* IPv4-only resolution unless WINE_DISABLE_IPV6=0. On a network with no
+     * working IPv6, Steam resolves its CM/directory hosts (api.steampowered.com,
+     * *.steamserver.net) to dead IPv6 addresses, connects, and hangs at login
+     * (STATUS_HOST_UNREACHABLE 0xc000023d). Pinning ai_family to AF_INET makes
+     * getaddrinfo return only A records, so steamclient takes the IPv4 path.
+     *
+     * Only when the caller expressed no preference. An app that asks for
+     * AF_INET6 has said something specific, and answering with A records would
+     * be a wrong answer rather than a narrowed one -- it would get addresses it
+     * cannot use, or EAI_* for an IPv6 literal, with no way to tell why. This is
+     * a default for the ambiguous case, not an override of an explicit one. */
+    {
+        const char *no_v6 = getenv( "WINE_DISABLE_IPV6" );
+        if ((!no_v6 || no_v6[0] != '0') && unix_hints.ai_family == AF_UNSPEC)
+        {
+            unix_hints.ai_family = AF_INET;
+            force_v4 = 1;
+        }
+    }
+
+    ret = getaddrinfo( params->node, service, (hints || force_v4) ? &unix_hints : NULL, &unix_info );
     if (ret)
         return addrinfo_err_from_unix( ret );
 
