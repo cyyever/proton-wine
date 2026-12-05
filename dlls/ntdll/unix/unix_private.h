@@ -295,6 +295,11 @@ extern NTSTATUS get_thread_context( HANDLE handle, void *context, BOOL *self, US
 extern unsigned int alloc_object_attributes( const OBJECT_ATTRIBUTES *attr, struct object_attributes **ret,
                                              data_size_t *ret_len );
 extern NTSTATUS system_time_precise( void *args );
+extern NTSTATUS query_performance_counter( void *args );
+#if defined(__APPLE__) && defined(__x86_64__)
+extern BOOL init_fast_qpc(void);
+extern void __wine_unix_call_dispatcher_qpc(void);
+#endif
 
 extern void *steamclient_handle_fault( LPCVOID addr, DWORD err );
 extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );

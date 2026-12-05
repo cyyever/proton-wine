@@ -179,6 +179,8 @@ __ASM_GLOBAL_FUNC( syscall_32to64,
                    ".seh_pushreg %rdi\n\t"
                    ".seh_stackalloc 0x28\n\t"
                    ".seh_endprologue\n\t"
+                   "movl cs32_sel(%rip),%edx\n\t"
+                   "movl %edx,0xbc(%r13)\n\t"   /* context->SegCs */
                    "xchgq %r14,%rsp\n\t"
                    "movl %edi,0x9c(%r13)\n\t"   /* context->Edi */
                    "movl %esi,0xa0(%r13)\n\t"   /* context->Esi */
@@ -186,8 +188,6 @@ __ASM_GLOBAL_FUNC( syscall_32to64,
                    "movl %ebp,0xb4(%r13)\n\t"   /* context->Ebp */
                    "movl (%r14),%edx\n\t"
                    "movl %edx,0xb8(%r13)\n\t"   /* context->Eip */
-                   "movl cs32_sel(%rip),%edx\n\t"
-                   "movl %edx,0xbc(%r13)\n\t"   /* context->SegCs */
                    "pushfq\n\t"
                    "popq %rdx\n\t"
                    "movl %edx,0xc0(%r13)\n\t"   /* context->EFlags */
@@ -204,14 +204,21 @@ __ASM_GLOBAL_FUNC( syscall_32to64,
                    "movl 0xa4(%r13),%ebx\n\t"   /* context->Ebx */
                    "movl 0xb4(%r13),%ebp\n\t"   /* context->Ebp */
                    "btrl $0,-4(%r13)\n\t"       /* cpu->Flags & WOW64_CPURESERVED_FLAG_RESET_STATE */
-                   "jc .Lsyscall_32to64_return\n\t"
-                   "movl 0xb8(%r13),%edx\n\t"   /* context->Eip */
-                   "movl %edx,(%rsp)\n\t"
+                   "jc .Lsyscall_32to64_return\n"
+                   ".Lsyscall_32to64_fast_return:\n\t"
+                   "movq %rsp,%r14\n\t"
+                   "movl 0xc8(%r13),%edx\n\t"   /* context->SegSs */
+                   "movq %rdx,0x20(%rsp)\n\t"
+                   "movl 0xc4(%r13),%edx\n\t"   /* context->Esp */
+                   "movq %rdx,0x18(%rsp)\n\t"
+                   "pushfq\n\t"
+                   "popq %rdx\n\t"
+                   "movq %rdx,0x10(%rsp)\n\t"
                    "movl 0xbc(%r13),%edx\n\t"   /* context->SegCs */
-                   "movl %edx,4(%rsp)\n\t"
-                   "movl 0xc4(%r13),%r14d\n\t"  /* context->Esp */
-                   "xchgq %r14,%rsp\n\t"
-                   "ljmp *(%r14)\n"
+                   "movq %rdx,0x8(%rsp)\n\t"
+                   "movl 0xb8(%r13),%edx\n\t"   /* context->Eip */
+                   "movq %rdx,(%rsp)\n\t"
+                   "iretq\n"
                    ".Lsyscall_32to64_return:\n\t"
                    "movq %rsp,%r14\n\t"
                    "movl 0xa8(%r13),%edx\n\t"   /* context->Edx */
@@ -247,6 +254,8 @@ __ASM_GLOBAL_FUNC( unix_call_32to64,
                    ".seh_pushreg %rdi\n\t"
                    ".seh_stackalloc 0x28\n\t"
                    ".seh_endprologue\n\t"
+                   "movl cs32_sel(%rip),%edx\n\t"
+                   "movl %edx,0xbc(%r13)\n\t"   /* context->SegCs */
                    "xchgq %r14,%rsp\n\t"
                    "movl %edi,0x9c(%r13)\n\t"   /* context->Edi */
                    "movl %esi,0xa0(%r13)\n\t"   /* context->Esi */
@@ -254,8 +263,6 @@ __ASM_GLOBAL_FUNC( unix_call_32to64,
                    "movl %ebp,0xb4(%r13)\n\t"   /* context->Ebp */
                    "movl (%r14),%edx\n\t"
                    "movl %edx,0xb8(%r13)\n\t"   /* context->Eip */
-                   "movl cs32_sel(%rip),%edx\n\t"
-                   "movl %edx,0xbc(%r13)\n\t"   /* context->SegCs */
                    "leaq 20(%r14),%rdx\n\t"
                    "movl %edx,0xc4(%r13)\n\t"   /* context->Esp */
                    "movq 4(%r14),%rcx\n\t"      /* handle */
@@ -265,13 +272,7 @@ __ASM_GLOBAL_FUNC( unix_call_32to64,
                    "movl %eax,0xb0(%r13)\n\t"   /* context->Eax */
                    "btrl $0,-4(%r13)\n\t"       /* cpu->Flags & WOW64_CPURESERVED_FLAG_RESET_STATE */
                    "jc .Lsyscall_32to64_return\n\t"
-                   "movl 0xb8(%r13),%edx\n\t"   /* context->Eip */
-                   "movl %edx,(%rsp)\n\t"
-                   "movl 0xbc(%r13),%edx\n\t"   /* context->SegCs */
-                   "movl %edx,4(%rsp)\n\t"
-                   "movl 0xc4(%r13),%r14d\n\t"  /* context->Esp */
-                   "xchgq %r14,%rsp\n\t"
-                   "ljmp *(%r14)" )
+                   "jmp .Lsyscall_32to64_fast_return" )
 
 
 /**********************************************************************

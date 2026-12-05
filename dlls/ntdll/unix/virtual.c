@@ -4895,7 +4895,7 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
     if (err == EXCEPTION_READ_FAULT && (get_unix_prot( vprot ) & PROT_READ))
     {
         WARN( "treating read fault in a readable page as a write fault, addr %p\n", addr );
-        err = EXCEPTION_WRITE_FAULT;
+        err = rec->ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;
     }
 #endif
 

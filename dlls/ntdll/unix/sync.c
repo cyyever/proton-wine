@@ -112,6 +112,40 @@ static inline ULONGLONG monotonic_counter(void)
     return ticks_from_time_t( now.tv_sec ) + now.tv_usec * 10 - server_start_time;
 }
 
+NTSTATUS query_performance_counter( void *args )
+{
+    LARGE_INTEGER *counter = args;
+
+    counter->QuadPart = monotonic_counter();
+    return STATUS_SUCCESS;
+}
+
+#if defined(__APPLE__) && defined(__x86_64__)
+/* The Darwin x86 clock routines use only integer
+ * arithmetic and shared clock data. They must be bound before calling them
+ * with the Windows TEB in GS. Other timebases retain the syscall path. */
+BOOL init_fast_qpc(void)
+{
+    mach_timebase_info_data_t timebase;
+
+    if (mach_timebase_info( &timebase ) || timebase.numer != 1 || timebase.denom != 1)
+        return FALSE;
+    mach_continuous_time();  /* resolve lazy bindings with native TLS */
+    return TRUE;
+}
+
+/* Explicit Windows ABI: retain all Windows nonvolatile registers across the
+ * Darwin call. args points to a local in RtlQueryPerformanceCounter, so no
+ * application-supplied pointer is dereferenced in the native leaf. */
+NTSTATUS __attribute__((ms_abi)) query_performance_counter_fast( void *args )
+{
+    LARGE_INTEGER *counter = args;
+
+    counter->QuadPart = mach_continuous_time() / 100;
+    return STATUS_SUCCESS;
+}
+#endif
+
 #ifdef __linux__
 
 #define USE_FUTEX
