@@ -22,6 +22,7 @@
 #define _FILE_OFFSET_BITS 64
 
 #include <string.h>
+#include <pthread.h>
 #include <utime.h>
 #include <stdarg.h>
 #include <stdbool.h>
