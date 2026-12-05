@@ -32,10 +32,11 @@
 #include <errno.h>
 #include <sys/types.h>
 #include <dlfcn.h>
-#ifdef SONAME_LIBGNUTLS
+#if defined(SONAME_LIBGNUTLS) || defined(HAVE_STATIC_GNUTLS)
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
 #include <gnutls/abstract.h>
+#include <gnutls/dtls.h>
 #endif
 
 #include "ntstatus.h"
@@ -49,7 +50,7 @@
 #include "wine/unixlib.h"
 #include "wine/debug.h"
 
-#if defined(SONAME_LIBGNUTLS)
+#if defined(SONAME_LIBGNUTLS) || defined(HAVE_STATIC_GNUTLS)
 
 WINE_DEFAULT_DEBUG_CHANNEL(secur32);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
@@ -171,6 +172,7 @@ struct schan_transport
     struct schan_buffers out;
 };
 
+#ifndef HAVE_STATIC_GNUTLS
 static int compat_cipher_get_block_size(gnutls_cipher_algorithm_t cipher)
 {
     switch(cipher) {
@@ -239,6 +241,7 @@ static void compat_gnutls_dtls_set_timeouts(gnutls_session_t session, unsigned i
 {
     FIXME("\n");
 }
+#endif
 
 static void init_schan_buffers(struct schan_buffers *s, const PSecBufferDesc desc)
 {
@@ -1476,6 +1479,10 @@ static NTSTATUS process_attach( void *args )
         setenv("GNUTLS_SYSTEM_PRIORITY_FILE", "/dev/null", 0);
     }
 
+#ifdef HAVE_STATIC_GNUTLS
+    libgnutls_handle = (void *)1;
+#define LOAD_FUNCPTR(f) p##f = f;
+#else
     libgnutls_handle = dlopen(SONAME_LIBGNUTLS, RTLD_NOW);
     if (!libgnutls_handle)
     {
@@ -1489,6 +1496,7 @@ static NTSTATUS process_attach( void *args )
         ERR("Failed to load %s\n", #f); \
         goto fail; \
     }
+#endif
 
     LOAD_FUNCPTR(gnutls_alert_get)
     LOAD_FUNCPTR(gnutls_alert_get_name)
@@ -1532,6 +1540,16 @@ static NTSTATUS process_attach( void *args )
     LOAD_FUNCPTR(gnutls_x509_privkey_deinit)
 #undef LOAD_FUNCPTR
 
+#ifdef HAVE_STATIC_GNUTLS
+    pgnutls_cipher_get_block_size = (typeof(pgnutls_cipher_get_block_size))(void *)gnutls_cipher_get_block_size;
+    pgnutls_transport_set_pull_timeout_function = (typeof(pgnutls_transport_set_pull_timeout_function))(void *)gnutls_transport_set_pull_timeout_function;
+    pgnutls_alpn_set_protocols = (typeof(pgnutls_alpn_set_protocols))(void *)gnutls_alpn_set_protocols;
+    pgnutls_alpn_get_selected_protocol = (typeof(pgnutls_alpn_get_selected_protocol))(void *)gnutls_alpn_get_selected_protocol;
+    pgnutls_dtls_set_mtu = (typeof(pgnutls_dtls_set_mtu))(void *)gnutls_dtls_set_mtu;
+    pgnutls_dtls_set_timeouts = (typeof(pgnutls_dtls_set_timeouts))(void *)gnutls_dtls_set_timeouts;
+    pgnutls_privkey_export_x509 = (typeof(pgnutls_privkey_export_x509))(void *)gnutls_privkey_export_x509;
+    pgnutls_privkey_import_rsa_raw = (typeof(pgnutls_privkey_import_rsa_raw))(void *)gnutls_privkey_import_rsa_raw;
+#else
     if (!(pgnutls_cipher_get_block_size = dlsym(libgnutls_handle, "gnutls_cipher_get_block_size")))
     {
         WARN("gnutls_cipher_get_block_size not found\n");
@@ -1572,6 +1590,7 @@ static NTSTATUS process_attach( void *args )
         WARN("gnutls_privkey_import_rsa_raw not found\n");
         pgnutls_privkey_import_rsa_raw = compat_gnutls_privkey_import_rsa_raw;
     }
+#endif
 
     ret = pgnutls_global_init();
     if (ret != GNUTLS_E_SUCCESS)
@@ -1593,7 +1612,9 @@ static NTSTATUS process_attach( void *args )
     return STATUS_SUCCESS;
 
 fail:
+#ifndef HAVE_STATIC_GNUTLS
     dlclose(libgnutls_handle);
+#endif
     libgnutls_handle = NULL;
     return STATUS_DLL_NOT_FOUND;
 }
@@ -1605,7 +1626,9 @@ static NTSTATUS process_detach( void *args )
         if (TRACE_ON(secur32))
             pgnutls_global_set_log_function(NULL);
         pgnutls_global_deinit();
+#ifndef HAVE_STATIC_GNUTLS
         dlclose(libgnutls_handle);
+#endif
         libgnutls_handle = NULL;
     }
     return STATUS_SUCCESS;

@@ -44,11 +44,13 @@
 
 #include "dwrite_private.h"
 
-#ifdef SONAME_LIBFREETYPE
+#if defined(SONAME_LIBFREETYPE) || defined(HAVE_STATIC_FREETYPE)
 
 WINE_DEFAULT_DEBUG_CHANNEL(dwrite);
 
+#ifndef HAVE_STATIC_FREETYPE
 static void *ft_handle = NULL;
+#endif
 static FT_Library library = 0;
 typedef struct
 {
@@ -116,6 +118,9 @@ static NTSTATUS process_attach(void *args)
 {
     FT_Version_t FT_Version;
 
+#ifdef HAVE_STATIC_FREETYPE
+#define LOAD_FUNCPTR(f) p##f = f;
+#else
     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
     if (!ft_handle)
     {
@@ -124,6 +129,7 @@ static NTSTATUS process_attach(void *args)
     }
 
 #define LOAD_FUNCPTR(f) if((p##f = dlsym(ft_handle, #f)) == NULL){WARN("Can't find symbol %s\n", #f); goto sym_not_found;}
+#endif
     LOAD_FUNCPTR(FT_Activate_Size)
     LOAD_FUNCPTR(FT_Done_Face)
     LOAD_FUNCPTR(FT_Done_FreeType)
@@ -157,8 +163,10 @@ static NTSTATUS process_attach(void *args)
     if (pFT_Init_FreeType(&library) != 0)
     {
         ERR("Can't init FreeType library\n");
+#ifndef HAVE_STATIC_FREETYPE
         dlclose(ft_handle);
         ft_handle = NULL;
+#endif
         return STATUS_UNSUCCESSFUL;
     }
     pFT_Library_Version(library, &FT_Version.major, &FT_Version.minor, &FT_Version.patch);
@@ -166,11 +174,13 @@ static NTSTATUS process_attach(void *args)
     TRACE("FreeType version is %d.%d.%d\n", FT_Version.major, FT_Version.minor, FT_Version.patch);
     return STATUS_SUCCESS;
 
+#ifndef HAVE_STATIC_FREETYPE
 sym_not_found:
     WINE_MESSAGE("Wine cannot find certain functions that it needs from FreeType library.\n");
     dlclose(ft_handle);
     ft_handle = NULL;
     return STATUS_UNSUCCESSFUL;
+#endif
 }
 
 static NTSTATUS process_detach(void *args)

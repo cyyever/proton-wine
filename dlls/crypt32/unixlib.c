@@ -32,7 +32,7 @@
 #ifdef __APPLE__
 #include <Security/Security.h>
 #endif
-#ifdef SONAME_LIBGNUTLS
+#if defined(SONAME_LIBGNUTLS) || defined(HAVE_STATIC_GNUTLS)
 #include <gnutls/pkcs12.h>
 #endif
 
@@ -47,7 +47,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(crypt);
 
-#ifdef SONAME_LIBGNUTLS
+#if defined(SONAME_LIBGNUTLS) || defined(HAVE_STATIC_GNUTLS)
 
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
@@ -95,6 +95,10 @@ static NTSTATUS process_attach( void *args )
         setenv("GNUTLS_SYSTEM_PRIORITY_FILE", "/dev/null", 0);
     }
 
+#ifdef HAVE_STATIC_GNUTLS
+    libgnutls_handle = (void *)1;
+#define LOAD_FUNCPTR(f) p##f = f;
+#else
     if (!(libgnutls_handle = dlopen( SONAME_LIBGNUTLS, RTLD_NOW )))
     {
         ERR_(winediag)( "failed to load libgnutls, no support for pfx import/export\n" );
@@ -107,6 +111,7 @@ static NTSTATUS process_attach( void *args )
         ERR( "failed to load %s\n", #f ); \
         goto fail; \
     }
+#endif
 
     LOAD_FUNCPTR(gnutls_global_deinit)
     LOAD_FUNCPTR(gnutls_global_init)
@@ -139,7 +144,9 @@ static NTSTATUS process_attach( void *args )
     return TRUE;
 
 fail:
+#ifndef HAVE_STATIC_GNUTLS
     dlclose( libgnutls_handle );
+#endif
     libgnutls_handle = NULL;
     return STATUS_DLL_INIT_FAILED;
 }
@@ -151,7 +158,9 @@ static NTSTATUS process_detach( void *args )
         if (TRACE_ON( crypt ))
             pgnutls_global_set_log_function( NULL );
         pgnutls_global_deinit();
+#ifndef HAVE_STATIC_GNUTLS
         dlclose( libgnutls_handle );
+#endif
         libgnutls_handle = NULL;
     }
     return STATUS_SUCCESS;

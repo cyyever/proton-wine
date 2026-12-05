@@ -1507,18 +1507,30 @@ case $host_os in
 esac
 
 dnl **** Check for libgnutls ****
+AC_SUBST(STATIC_GNUTLS_LIBS,"")
 if test "x$with_gnutls" != "xno"
 then
     WINE_PACKAGE_FLAGS(GNUTLS,[gnutls],[-lgnutls],,,
         [AC_CHECK_HEADER(gnutls/gnutls.h,
             [AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>]], [[static typeof(gnutls_mac_get_key_size) *func; if (func) return 0;]])],
-                [WINE_CHECK_SONAME(gnutls,gnutls_global_init,,[GNUTLS_CFLAGS=""],[$GNUTLS_LIBS],[[libgnutls\\(-deb0\\)\\{0,1\\}]])
+                [WINE_CHECK_SONAME(gnutls,gnutls_global_init,,
+                    [ac_save_LIBS=$LIBS
+                     LIBS="$GNUTLS_LIBS $LIBS"
+                     AC_LINK_IFELSE([AC_LANG_CALL([], [gnutls_global_init])],
+                         [AC_DEFINE(HAVE_STATIC_GNUTLS, 1, [Define if libgnutls is linked statically])
+                          case $host_os in
+                            darwin*) STATIC_GNUTLS_LIBS=`echo " $GNUTLS_LIBS " | sed -E 's/ -l(gnutls|hogweed|nettle|gmp|tasn1) / -Wl,-hidden-l\1 /g; s/ -l(gnutls|hogweed|nettle|gmp|tasn1) / -Wl,-hidden-l\1 /g'` ;;
+                            *)       STATIC_GNUTLS_LIBS="$GNUTLS_LIBS" ;;
+                          esac],
+                         [GNUTLS_CFLAGS=""])
+                     LIBS=$ac_save_LIBS],
+                    [$GNUTLS_LIBS],[[libgnutls\\(-deb0\\)\\{0,1\\}]])
                  WINE_CHECK_LIB_FUNCS(gnutls_cipher_init,[$GNUTLS_LIBS],,
                                       [WINE_NOTICE([libgnutls ${notice_platform}development files too old, bcrypt encryption won't be supported.])])])],
             [GNUTLS_CFLAGS=""])])
 fi
-WINE_WARNING_WITH(gnutls,[test "x$ac_cv_lib_soname_gnutls" = "x"],
+WINE_WARNING_WITH(gnutls,[test "x$ac_cv_lib_soname_gnutls" = "x" -a "x$STATIC_GNUTLS_LIBS" = "x"],
                  [libgnutls ${notice_platform}development files not found, no schannel support.])
 
 dnl **** Check for hwloc ***
@@ -1549,11 +1561,23 @@ WINE_PACKAGE_FLAGS(DRMAMDGPU,[libdrm_amdgpu],,,,
         [WINE_CHECK_SONAME(drm_amdgpu,amdgpu_query_info,,,[$DRMAMDGPU_LIBS])])])
 
 dnl **** Check for libgmp ****
+AC_SUBST(STATIC_GMP_LIBS,"")
 if test "x$with_gnutls" != "xno"
 then
     WINE_PACKAGE_FLAGS(GMP,[gmp],[-lgmp],,,
         [AC_CHECK_HEADERS([gmp.h],
-            [WINE_CHECK_SONAME(gmp,__gmpz_init,,[GMP_CFLAGS=""],[$GMP_LIBS],[[libgmp-*]])])])
+            [WINE_CHECK_SONAME(gmp,__gmpz_init,,
+                [ac_save_LIBS=$LIBS
+                 LIBS="$GMP_LIBS $LIBS"
+                 AC_LINK_IFELSE([AC_LANG_CALL([], [__gmpz_init])],
+                     [AC_DEFINE(HAVE_STATIC_GMP, 1, [Define if libgmp is linked statically])
+                      case $host_os in
+                        darwin*) STATIC_GMP_LIBS=`echo " $GMP_LIBS " | sed -E 's/ -lgmp / -Wl,-hidden-lgmp /g'` ;;
+                        *)       STATIC_GMP_LIBS="$GMP_LIBS" ;;
+                      esac],
+                     [GMP_CFLAGS=""])
+                 LIBS=$ac_save_LIBS],
+                [$GMP_LIBS],[[libgmp-*]])])])
 fi
 
 dnl **** Check for SANE ****
@@ -1653,6 +1677,7 @@ then
 fi
 
 dnl **** Check for FreeType 2 ****
+AC_SUBST(STATIC_FREETYPE_LIBS,"")
 if test "x$with_freetype" != "xno"
 then
     WINE_PACKAGE_FLAGS(FREETYPE,[freetype2],[-lfreetype],
@@ -1661,13 +1686,24 @@ then
         [AC_CHECK_HEADERS([ft2build.h])
         if test "$ac_cv_header_ft2build_h" = "yes"
         then
-            WINE_CHECK_SONAME(freetype,FT_Init_FreeType,,[FREETYPE_LIBS=""],[$FREETYPE_LIBS])
+            WINE_CHECK_SONAME(freetype,FT_Init_FreeType,,
+                [ac_save_LIBS=$LIBS
+                 LIBS="$FREETYPE_LIBS $LIBS"
+                 AC_LINK_IFELSE([AC_LANG_CALL([], [FT_Init_FreeType])],
+                     [AC_DEFINE(HAVE_STATIC_FREETYPE, 1, [Define if FreeType is linked statically])
+                      case $host_os in
+                        darwin*) STATIC_FREETYPE_LIBS=`echo " $FREETYPE_LIBS " | sed -E 's/ -lfreetype / -Wl,-hidden-lfreetype /g'` ;;
+                        *)       STATIC_FREETYPE_LIBS="$FREETYPE_LIBS" ;;
+                      esac],
+                     [FREETYPE_LIBS=""])
+                 LIBS=$ac_save_LIBS],
+                [$FREETYPE_LIBS])
         else
             FREETYPE_CFLAGS=""
             FREETYPE_LIBS=""
         fi])
 fi
-WINE_ERROR_WITH(freetype,[test "x$ac_cv_lib_soname_freetype" = x],
+WINE_ERROR_WITH(freetype,[test "x$ac_cv_lib_soname_freetype" = x -a "x$STATIC_FREETYPE_LIBS" = x],
                 [FreeType ${notice_platform}development files not found. Fonts will not be built.],
                 [enable_fonts])
 
@@ -1715,7 +1751,10 @@ then
                 [AC_CHECK_LIB(avcodec,avcodec_get_name,
                   [AC_CHECK_LIB(swscale,sws_getContext,
                     [AC_CHECK_LIB(swresample,swr_alloc_set_opts2,
-                      [AC_DEFINE(HAVE_FFMPEG, 1, [Define to 1 if you have the FFmpeg libraries.])],
+                      [AC_DEFINE(HAVE_FFMPEG, 1, [Define to 1 if you have the FFmpeg libraries.])
+                       case $host_os in
+                         darwin*) FFMPEG_LIBS=`echo " $FFMPEG_LIBS " | sed -E 's/ -l(avformat|avcodec|swscale|swresample|avutil) / -Wl,-hidden-l\1 /g; s/ -l(avformat|avcodec|swscale|swresample|avutil) / -Wl,-hidden-l\1 /g'` ;;
+                       esac],
                       [FFMPEG_LIBS=""],[$FFMPEG_LIBS])],
                     [FFMPEG_LIBS=""],[$FFMPEG_LIBS])],
                   [FFMPEG_LIBS=""],[$FFMPEG_LIBS])],
@@ -1832,13 +1871,25 @@ then
 fi
 
 dnl **** Check for libSDL2 ****
+AC_SUBST(STATIC_SDL2_LIBS,"")
 if test "x$with_sdl" != "xno"
 then
     WINE_PACKAGE_FLAGS(SDL2,[sdl2],[-lSDL2],,,
         [AC_CHECK_HEADERS([SDL.h],
-            [WINE_CHECK_SONAME(SDL2,SDL_Init,,,[$SDL2_LIBS],[[libSDL2-2.0*]])])])
+            [WINE_CHECK_SONAME(SDL2,SDL_Init,,
+                [ac_save_LIBS=$LIBS
+                 LIBS="$SDL2_LIBS $LIBS"
+                 AC_LINK_IFELSE([AC_LANG_CALL([], [SDL_Init])],
+                     [AC_DEFINE(HAVE_STATIC_SDL2, 1, [Define if libSDL2 is linked statically])
+                      case $host_os in
+                        darwin*) STATIC_SDL2_LIBS=`echo " $SDL2_LIBS " | sed -E 's/ -lSDL2 / -Wl,-hidden-lSDL2 /g'` ;;
+                        *)       STATIC_SDL2_LIBS="$SDL2_LIBS" ;;
+                      esac],
+                     [])
+                 LIBS=$ac_save_LIBS],
+                [$SDL2_LIBS],[[libSDL2-2.0*]])])])
 fi
-WINE_NOTICE_WITH(sdl,[test "x$ac_cv_lib_soname_SDL2" = "x"],
+WINE_NOTICE_WITH(sdl,[test "x$ac_cv_lib_soname_SDL2" = "x" -a "x$STATIC_SDL2_LIBS" = "x"],
                  [libSDL2 ${notice_platform}development files not found, SDL2 won't be supported.])
 
 dnl **** Check for capi4linux ****
