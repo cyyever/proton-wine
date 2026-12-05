@@ -1709,6 +1709,7 @@ static void update_wineprefix( BOOL force )
         update_user_profile();
         update_win_version();
         update_root_certs();
+        RegDeleteTreeW( HKEY_CURRENT_USER, L"Software\\Wine\\Fonts\\Cache" );
 
         TRACE( "wine: configuration in %s has been updated.\n", debugstr_w(prettyprint_configdir()) );
     }
