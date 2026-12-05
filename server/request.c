@@ -46,6 +46,7 @@
 #include <poll.h>
 #ifdef __APPLE__
 # include <mach/mach_time.h>
+# include <os/os_sync_wait_on_address.h>
 #endif
 
 #include "ntstatus.h"
@@ -61,6 +62,7 @@
 #include "security.h"
 #include "handle.h"
 #include "request_handlers.h"
+#include "shm_rpc.h"
 
 /* Some versions of glibc don't define this */
 #ifndef SCM_RIGHTS
@@ -320,6 +322,66 @@ static void call_req_handler( struct thread *thread )
     }
     current = NULL;
 }
+
+#ifdef __APPLE__
+WINE_RPC_STATIC_ASSERT( sizeof(union generic_request) == WINE_RPC_HDR_BYTES, "generic_request size" );
+WINE_RPC_STATIC_ASSERT( sizeof(union generic_reply) == WINE_RPC_HDR_BYTES, "generic_reply size" );
+
+void handle_shm_request( struct thread *thread, struct wine_rpc_slot *slot )
+{
+    union generic_reply reply;
+    enum request req;
+    data_size_t req_size;
+
+    if (slot->owner_tid != thread->id) return;
+
+    memcpy( &thread->req, slot->req_buf, sizeof(thread->req) );
+    req = thread->req.request_header.req;
+    req_size = thread->req.request_header.request_size;
+    if (req_size > WINE_RPC_PAYLOAD_MAX || thread->req.request_header.reply_size > WINE_RPC_PAYLOAD_MAX)
+    {
+        fatal_protocol_error( thread, "invalid shm request sizes %u/%u\n",
+                              req_size, thread->req.request_header.reply_size );
+        return;
+    }
+
+    current = thread;
+    current->req_data = req_size ? slot->payload : NULL;
+    current->reply_size = 0;
+    clear_error();
+    memset( &reply, 0, sizeof(reply) );
+
+    if (debug_level) trace_request();
+
+    dispatch_req_handler( req, &current->req, &reply );
+
+    if (current)
+    {
+        current->req_data = NULL;
+        reply.reply_header.error = current->error;
+        reply.reply_header.reply_size = current->reply_size;
+        if (debug_level) trace_reply( req, &reply );
+        if (current->reply_size && current->reply_data)
+        {
+            memcpy( slot->payload, current->reply_data, current->reply_size );
+            free( current->reply_data );
+            current->reply_data = NULL;
+        }
+        slot->rep_size = current->reply_size;
+        memcpy( slot->rep_buf, &reply, sizeof(reply) );
+        atomic_store_explicit( &slot->state, WINE_RPC_SLOT_REPLY_READY, memory_order_seq_cst );
+        if (atomic_load_explicit( &slot->cli_sleeping, memory_order_seq_cst ))
+            os_sync_wake_by_address_any( &slot->state, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
+    }
+    else
+    {
+        atomic_store_explicit( &slot->state, WINE_RPC_SLOT_CLOSED, memory_order_seq_cst );
+        if (atomic_load_explicit( &slot->cli_sleeping, memory_order_seq_cst ))
+            os_sync_wake_by_address_any( &slot->state, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
+    }
+    current = NULL;
+}
+#endif
 
 /* read a request from a thread */
 void read_request( struct thread *thread )

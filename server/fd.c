@@ -101,6 +101,7 @@
 #include "handle.h"
 #include "process.h"
 #include "request.h"
+#include "shm_rpc.h"
 
 #include "winternl.h"
 #include "winioctl.h"
@@ -744,19 +745,55 @@ static inline void main_loop_epoll(void)
 
     if (kqueue_fd == -1) return;
 
+#ifdef __APPLE__
+    if (shm_rpc_is_ready())
+    {
+        struct kevent ev;
+        EV_SET( &ev, shm_rpc_get_doorbell_pset(), EVFILT_MACHPORT, EV_ADD | EV_ENABLE, 0, 0, (void *)(long)-1 );
+        if (kevent( kqueue_fd, &ev, 1, NULL, 0, NULL ) == -1)
+            fprintf( stderr, "wineserver: failed to add shm_rpc doorbell to kqueue: %s\n", strerror( errno ));
+    }
+#endif
+
     while (active_users)
     {
         int nchanges;
+        int shm_busy = 0;
 
-        timeout = get_next_timeout( &ts );
+        if (shm_rpc_drain_and_spin())
+        {
+            if (!active_users) break;
+            shm_busy = 1;
+        }
 
-        if (!active_users) break;  /* last user removed by a timeout */
-        if (kqueue_fd == -1) break;  /* an error occurred with kqueue */
+        if (shm_busy)
+        {
+            ts.tv_sec = 0;
+            ts.tv_nsec = 0;
+            timeout = 0;
+        }
+        else
+        {
+            timeout = get_next_timeout( &ts );
+
+            if (!active_users) break;  /* last user removed by a timeout */
+            if (kqueue_fd == -1) break;  /* an error occurred with kqueue */
+
+            shm_rpc_enter_sleep();
+            if (shm_rpc_has_pending())
+            {
+                shm_rpc_leave_sleep();
+                continue;
+            }
+        }
+
+        if (kqueue_fd == -1) break;
 
         nchanges = kq_nchanges;
         kq_nchanges = 0;
         ret = kevent( kqueue_fd, nchanges ? kq_changes : NULL, nchanges,
                       events, ARRAY_SIZE( events ), timeout == -1 ? NULL : &ts );
+        if (!shm_busy) shm_rpc_leave_sleep();
 
         set_current_time();
 
@@ -777,6 +814,13 @@ static inline void main_loop_epoll(void)
                              (long)events[i].data, (unsigned long)events[i].ident );
                 continue;
             }
+#ifdef __APPLE__
+            if (events[i].filter == EVFILT_MACHPORT)
+            {
+                shm_rpc_drain_doorbell();
+                continue;
+            }
+#endif
             user = (long)events[i].udata;
             pollfd[user].revents = 0;
         }
@@ -785,6 +829,9 @@ static inline void main_loop_epoll(void)
         {
             long user;
             if (events[i].flags & EV_ERROR) continue;
+#ifdef __APPLE__
+            if (events[i].filter == EVFILT_MACHPORT) continue;
+#endif
             user = (long)events[i].udata;
             if (events[i].filter == EVFILT_READ) pollfd[user].revents |= POLLIN;
             else if (events[i].filter == EVFILT_WRITE) pollfd[user].revents |= POLLOUT;
@@ -796,6 +843,9 @@ static inline void main_loop_epoll(void)
         {
             long user;
             if (events[i].flags & EV_ERROR) continue;
+#ifdef __APPLE__
+            if (events[i].filter == EVFILT_MACHPORT) continue;
+#endif
             user = (long)events[i].udata;
             if (pollfd[user].revents) fd_poll_event( poll_users[user], pollfd[user].revents );
             pollfd[user].revents = 0;

@@ -65,7 +65,15 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <poll.h>
 #include <spawn.h>
+#include <time.h>
+#include <mach/mach_init.h>
+#include <mach/mach_port.h>
+#include <mach/message.h>
+#include <mach/task.h>
+#include <os/os_sync_wait_on_address.h>
+#include <servers/bootstrap.h>
 #ifndef _POSIX_SPAWN_DISABLE_ASLR
 #define _POSIX_SPAWN_DISABLE_ASLR 0x0100
 #endif
@@ -83,6 +91,9 @@
 
 #include "fsync.h"
 #include "msync.h"
+#ifdef __APPLE__
+#include "wine/shm_rpc_abi.h"
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(server);
 WINE_DECLARE_DEBUG_CHANNEL(syscall);
@@ -287,6 +298,212 @@ static inline unsigned int wait_reply( struct __server_request_info *req )
 }
 
 
+#ifdef __APPLE__
+WINE_RPC_STATIC_ASSERT( sizeof(union generic_request) == WINE_RPC_HDR_BYTES, "generic_request size" );
+WINE_RPC_STATIC_ASSERT( sizeof(union generic_reply) == WINE_RPC_HDR_BYTES, "generic_reply size" );
+
+static struct wine_rpc_shm_header *shm_rpc_hdr;
+static mach_port_t shm_rpc_doorbell_port = MACH_PORT_NULL;
+static _Thread_local struct wine_rpc_slot *tls_rpc_slot;
+static _Thread_local int tls_rpc_slot_id = -1;
+
+static void shm_rpc_attach_current_thread( unsigned int tid )
+{
+    uint32_t tid_idx;
+    uint16_t entry;
+    uint32_t slot_id;
+    struct wine_rpc_slot *slot;
+
+    tls_rpc_slot = NULL;
+    tls_rpc_slot_id = -1;
+    if (!shm_rpc_hdr || shm_rpc_doorbell_port == MACH_PORT_NULL) return;
+
+    tid_idx = tid >> 2;
+    if (tid_idx >= WINE_RPC_TID_TABLE_SIZE) return;
+
+    entry = atomic_load_explicit( &shm_rpc_hdr->tid_to_slot[tid_idx], memory_order_acquire );
+    if (!entry) return;
+
+    slot_id = (uint32_t)(entry - 1u);
+    if (slot_id >= WINE_RPC_MAX_SLOTS) return;
+
+    slot = shm_rpc_slot_ptr( shm_rpc_hdr, slot_id );
+    if (slot->owner_tid != tid) return;
+
+    tls_rpc_slot = slot;
+    tls_rpc_slot_id = (int)slot_id;
+}
+
+static void shm_rpc_client_init( unsigned int tid )
+{
+    const char *env = getenv( "WINESHMRPC" );
+    char shm_name[WINE_RPC_SHM_NAME_LEN];
+    struct stat st;
+    struct wine_rpc_shm_header *hdr;
+    mach_port_t bp = MACH_PORT_NULL;
+    mach_port_t port = MACH_PORT_NULL;
+    void *mapped;
+    int fd;
+
+    if (env && !atoi( env )) return;
+    if (stat( config_dir, &st ) == -1) return;
+
+    shm_rpc_shm_name( shm_name, st.st_ino );
+    fd = shm_open( shm_name, O_RDWR, 0600 );
+    if (fd == -1) return;
+    fcntl( fd, F_SETFD, FD_CLOEXEC );
+
+    mapped = mmap( NULL, WINE_RPC_SHM_TOTAL_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+    close( fd );
+    if (mapped == MAP_FAILED) return;
+
+    hdr = (struct wine_rpc_shm_header *)mapped;
+    if (atomic_load_explicit( &hdr->magic, memory_order_acquire ) != WINE_RPC_SHM_MAGIC ||
+        atomic_load_explicit( &hdr->version, memory_order_relaxed ) != WINE_RPC_SHM_VERSION)
+    {
+        munmap( mapped, WINE_RPC_SHM_TOTAL_SIZE );
+        return;
+    }
+
+    if (task_get_special_port( mach_task_self(), TASK_BOOTSTRAP_PORT, &bp ) != KERN_SUCCESS)
+    {
+        munmap( mapped, WINE_RPC_SHM_TOTAL_SIZE );
+        return;
+    }
+    if (bootstrap_look_up( bp, (char *)shm_rpc_bootstrap_name( shm_name ), &port ) != KERN_SUCCESS)
+    {
+        mach_port_deallocate( mach_task_self(), bp );
+        munmap( mapped, WINE_RPC_SHM_TOTAL_SIZE );
+        return;
+    }
+    mach_port_deallocate( mach_task_self(), bp );
+
+    shm_rpc_doorbell_port = port;
+    shm_rpc_hdr = hdr;
+    shm_rpc_attach_current_thread( tid );
+}
+
+static inline void shm_rpc_ring_doorbell( void )
+{
+    mach_msg_header_t nudge = {
+        .msgh_bits = MACH_MSGH_BITS( MACH_MSG_TYPE_COPY_SEND, 0 ),
+        .msgh_size = sizeof(nudge),
+        .msgh_remote_port = shm_rpc_doorbell_port,
+        .msgh_local_port = MACH_PORT_NULL,
+        .msgh_id = 1,
+    };
+    (void)mach_msg( &nudge, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(nudge), 0,
+                    MACH_PORT_NULL, 0, MACH_PORT_NULL );
+}
+
+static int shm_rpc_try_call( struct __server_request_info *req, unsigned int *ret_out )
+{
+    struct wine_rpc_slot *slot = tls_rpc_slot;
+    int slot_id = tls_rpc_slot_id;
+    data_size_t req_size, max_reply_size;
+    uint32_t word, state;
+    uint64_t bit;
+
+    if (!slot || slot_id < 0) return 0;
+
+    req_size = req->u.req.request_header.request_size;
+    max_reply_size = req->u.req.request_header.reply_size;
+    if (req_size > WINE_RPC_PAYLOAD_MAX || max_reply_size > WINE_RPC_PAYLOAD_MAX)
+        return 0;
+
+    if (req_size)
+    {
+        unsigned char *dst = slot->payload;
+        size_t copied = 0;
+        for (unsigned int i = 0; i < req->data_count; i++)
+        {
+            if (req->data[i].size)
+            {
+                if (!req->data[i].ptr || copied + req->data[i].size > WINE_RPC_PAYLOAD_MAX) return 0;
+                memcpy( dst, req->data[i].ptr, req->data[i].size );
+                dst += req->data[i].size;
+                copied += req->data[i].size;
+            }
+        }
+    }
+
+    slot->req_size = req_size;
+    slot->max_reply_size = max_reply_size;
+    memcpy( slot->req_buf, &req->u.req, sizeof(req->u.req) );
+
+    atomic_store_explicit( &slot->state, WINE_RPC_SLOT_REQ_READY, memory_order_release );
+
+    word = (uint32_t)slot_id >> 6;
+    bit = 1ULL << ((uint32_t)slot_id & 63u);
+    atomic_fetch_or_explicit( &shm_rpc_hdr->pending_bitmap[word], bit, memory_order_seq_cst );
+    if (atomic_load_explicit( &shm_rpc_hdr->srv_sleeping, memory_order_seq_cst ))
+        shm_rpc_ring_doorbell();
+
+    /* Fast spin (up to 15 us) catches both hot replies (~1 us) and cold kevent wakeups (~5 us)
+     * in userspace without paying os_sync_wait/wake syscalls. */
+    for (int spin = 0; spin < 64; spin++)
+    {
+        state = atomic_load_explicit( &slot->state, memory_order_acquire );
+        if (state != WINE_RPC_SLOT_REQ_READY) goto done;
+        shm_rpc_cpu_relax();
+    }
+    {
+        uint64_t deadline = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) + 15000ULL;
+        for (;;)
+        {
+            for (int spin = 0; spin < 32; spin++)
+            {
+                state = atomic_load_explicit( &slot->state, memory_order_acquire );
+                if (state != WINE_RPC_SLOT_REQ_READY) goto done;
+                shm_rpc_cpu_relax();
+            }
+            if (clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) >= deadline) break;
+        }
+    }
+
+    for (;;)
+    {
+        int wret;
+        atomic_store_explicit( &slot->cli_sleeping, 1u, memory_order_seq_cst );
+        state = atomic_load_explicit( &slot->state, memory_order_seq_cst );
+        if (state != WINE_RPC_SLOT_REQ_READY)
+        {
+            atomic_store_explicit( &slot->cli_sleeping, 0u, memory_order_relaxed );
+            break;
+        }
+        wret = os_sync_wait_on_address_with_timeout(
+            &slot->state, WINE_RPC_SLOT_REQ_READY, sizeof(uint32_t),
+            OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, 50000000ULL );
+        atomic_store_explicit( &slot->cli_sleeping, 0u, memory_order_relaxed );
+        if (wret == -1 && errno == ETIMEDOUT)
+        {
+            struct pollfd pfd = { .fd = ntdll_get_thread_data()->reply_fd, .events = POLLIN };
+            if (atomic_load_explicit( &shm_rpc_hdr->srv_dead, memory_order_acquire ))
+                abort_thread( 0 );
+            if (poll( &pfd, 1, 0 ) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)))
+                abort_thread( 0 );
+        }
+    }
+
+done:
+    {
+        data_size_t rep_size;
+        if (state == WINE_RPC_SLOT_CLOSED)
+            abort_thread( 0 );
+
+        memcpy( &req->u.reply, slot->rep_buf, sizeof(req->u.reply) );
+        rep_size = req->u.reply.reply_header.reply_size;
+        if (rep_size && req->reply_data && rep_size <= max_reply_size)
+            memcpy( req->reply_data, slot->payload, rep_size );
+    }
+
+    atomic_store_explicit( &slot->state, WINE_RPC_SLOT_IDLE, memory_order_relaxed );
+    *ret_out = req->u.reply.reply_header.error;
+    return 1;
+}
+#endif
+
+
 /***********************************************************************
  *           server_call_unlocked
  */
@@ -296,7 +513,10 @@ unsigned int server_call_unlocked( void *req_ptr )
     unsigned int ret;
 
     FTRACE_BLOCK_START("req %s", req->name)
-    TRACE_(client)("%s start\n", req->name); \
+    TRACE_(client)("%s start\n", req->name);
+#ifdef __APPLE__
+    if (!shm_rpc_try_call( req, &ret ))
+#endif
     if (!(ret = send_request( req )))
         ret = wait_reply( req );
     TRACE_(client)("%s end\n", req->name);
@@ -1729,6 +1949,9 @@ size_t server_init_process(void)
     SERVER_END_REQ;
 
     if (ret) server_protocol_error( "init_first_thread failed with status %x\n", ret );
+#ifdef __APPLE__
+    shm_rpc_client_init( tid );
+#endif
 
     if (!supported_machines_count)
         fatal_error( "'%s' is a 64-bit installation, it cannot be used with a 32-bit wineserver.\n",
@@ -1845,6 +2068,9 @@ void server_init_thread( void *entry_point, BOOL *suspend )
         *suspend = reply->suspend;
     }
     SERVER_END_REQ;
+#ifdef __APPLE__
+    shm_rpc_attach_current_thread( GetCurrentThreadId() );
+#endif
 }
 
 NTSTATUS WINAPI NtAllocateReserveObject( HANDLE *handle, const OBJECT_ATTRIBUTES *attr,

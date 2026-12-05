@@ -44,6 +44,7 @@
 
 #include "fsync.h"
 #include "msync.h"
+#include "shm_rpc.h"
 
 /* command-line options */
 int debug_level = 0;
@@ -270,6 +271,8 @@ int main( int argc, char *argv[] )
 #ifdef __APPLE__
     else
         fprintf( stderr, "wineserver: using server-side synchronization.\n" );
+    if (do_shm_rpc())
+        shm_rpc_init();
 #endif
 
     if (debug_level) fprintf( stderr, "wineserver: starting (pid=%ld)\n", (long) getpid() );
