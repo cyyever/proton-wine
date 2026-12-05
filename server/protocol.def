@@ -1775,6 +1775,7 @@ enum server_fd_type
     obj_handle_t event;         /* event to reset */
 @REPLY
     unsigned int flags;         /* event mask */
+    unsigned int options;       /* device open options */
     VARARG(status,uints);       /* array of status codes */
 @END
 

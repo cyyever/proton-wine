@@ -429,8 +429,13 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
                     }
 #endif /* IP_PKTINFO */
 
+#if defined(IP_TOS) || defined(IP_RECVTOS)
 #if defined(IP_TOS)
                     case IP_TOS:
+#endif
+#if defined(IP_RECVTOS) && (!defined(IP_TOS) || IP_RECVTOS != IP_TOS)
+                    case IP_RECVTOS:
+#endif
                     {
                         INT tos = *(unsigned char *)CMSG_DATA(cmsg_unix);
                         ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_TOS, ptr, &ctlsize,
@@ -438,17 +443,27 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
                         if (!ptr) goto error;
                         break;
                     }
-#endif /* IP_TOS */
+#endif /* IP_TOS || IP_RECVTOS */
 
+#if defined(IP_TTL) || defined(IP_RECVTTL)
 #if defined(IP_TTL)
                     case IP_TTL:
+#endif
+#if defined(IP_RECVTTL) && (!defined(IP_TTL) || IP_RECVTTL != IP_TTL)
+                    case IP_RECVTTL:
+#endif
                     {
+                        INT ttl;
+                        if (cmsg_unix->cmsg_len >= CMSG_LEN(sizeof(INT)))
+                            memcpy( &ttl, CMSG_DATA(cmsg_unix), sizeof(INT) );
+                        else
+                            ttl = *(unsigned char *)CMSG_DATA(cmsg_unix);
                         ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_TTL, ptr, &ctlsize,
-                                                    CMSG_DATA(cmsg_unix), sizeof(INT) );
+                                                    &ttl, sizeof(INT) );
                         if (!ptr) goto error;
                         break;
                     }
-#endif /* IP_TTL */
+#endif /* IP_TTL || IP_RECVTTL */
 
                     default:
                         FIXME("Unhandled IPPROTO_IP message header type %d\n", cmsg_unix->cmsg_type);
@@ -1045,7 +1060,7 @@ static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
     union unix_sockaddr unix_addr;
     struct msghdr hdr;
     int attempt = 0;
-    int sock_type;
+    int sock_type = 0;
     socklen_t len = sizeof(sock_type);
     ssize_t ret;
 
@@ -1111,6 +1126,15 @@ static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
                 ++attempt;
                 continue;
             }
+
+#ifdef __APPLE__
+            /* macOS XNU can return EPROTOTYPE from sendmsg()/write() on a TCP
+             * stream socket whose peer closed while teardown is in progress.
+             * sock_errno_to_status() maps EPROTOTYPE to STATUS_NOT_SUPPORTED
+             * (WSAEOPNOTSUPP 10045); report STATUS_CONNECTION_RESET instead. */
+            if (errno == EPROTOTYPE && sock_type == SOCK_STREAM)
+                return STATUS_CONNECTION_RESET;
+#endif
 
             return sock_errno_to_status( errno );
         }
@@ -1595,6 +1619,79 @@ static NTSTATUS do_getsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS do_getsockopt_bool( HANDLE handle, IO_STATUS_BLOCK *io, int level,
+                                    int option, void *out_buffer, ULONG out_size )
+{
+    int fd, needs_close = FALSE;
+    int val = 0;
+    socklen_t len = sizeof(val);
+    NTSTATUS status;
+    int ret;
+
+    if (!out_size) return STATUS_BUFFER_TOO_SMALL;
+    if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+        return status;
+
+    ret = getsockopt( fd, level, option, &val, &len );
+    if (needs_close) close( fd );
+    if (ret) return sock_errno_to_status( errno );
+
+    /* macOS/BSD returns kernel bitmasks (e.g. SO_BROADCAST=0x20, SO_OOBINLINE=0x100,
+     * SO_KEEPALIVE=0x8, TCP_NODELAY=0x4) instead of 0/1. Normalize to boolean so
+     * callers comparing == 1 or reading 1-byte buffers (where 0x100 truncates to 0)
+     * match Windows/Linux semantics. */
+    val = !!val;
+    len = min( out_size, (ULONG)sizeof(val) );
+    memcpy( out_buffer, &val, len );
+    if (io)
+    {
+        io->Status = STATUS_SUCCESS;
+        io->Information = len;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS do_getsockopt_byte_or_int( HANDLE handle, IO_STATUS_BLOCK *io, int level,
+                                           int option, void *out_buffer, ULONG out_size,
+                                           BOOL unix_is_uchar, BOOL is_bool )
+{
+    int fd, needs_close = FALSE;
+    int val = 0;
+    NTSTATUS status;
+    int ret;
+
+    if (!out_size) return STATUS_BUFFER_TOO_SMALL;
+    if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+        return status;
+
+    if (unix_is_uchar)
+    {
+        unsigned char uc = 0;
+        socklen_t len = sizeof(uc);
+        ret = getsockopt( fd, level, option, &uc, &len );
+        val = uc;
+    }
+    else
+    {
+        socklen_t len = sizeof(val);
+        ret = getsockopt( fd, level, option, &val, &len );
+    }
+    if (needs_close) close( fd );
+    if (ret) return sock_errno_to_status( errno );
+
+    if (is_bool) val = !!val;
+    {
+        ULONG out_len = (out_size >= sizeof(int)) ? (ULONG)sizeof(int) : 1;
+        memcpy( out_buffer, &val, out_len );
+        if (io)
+        {
+            io->Status = STATUS_SUCCESS;
+            io->Information = out_len;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 
 static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
                                int option, const void *optval, socklen_t optlen )
@@ -1611,6 +1708,25 @@ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
     if (ret) return sock_errno_to_status( errno );
     if (io) io->Status = STATUS_SUCCESS;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS do_setsockopt_int_flex( HANDLE handle, IO_STATUS_BLOCK *io, int level,
+                                        int option, const void *in_buffer, ULONG in_size,
+                                        BOOL is_bool, unsigned int max_val )
+{
+    unsigned int val = 0;
+    int v;
+
+    if (!in_size) return STATUS_BUFFER_TOO_SMALL;
+    memcpy( &val, in_buffer, min( in_size, (ULONG)sizeof(val) ) );
+    if (is_bool)
+        v = !!val;
+    else
+    {
+        if (max_val && val > max_val) return STATUS_INVALID_PARAMETER;
+        v = (int)val;
+    }
+    return do_setsockopt( handle, io, level, option, &v, sizeof(v) );
 }
 
 
@@ -1693,21 +1809,21 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                 break;
             }
 
-            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, &options )))
-                return status;
-            if (needs_close) close( fd );
-
             SERVER_START_REQ( socket_get_events )
             {
                 req->handle = wine_server_obj_handle( handle );
                 req->event = wine_server_obj_handle( reset_event );
                 wine_server_set_reply( req, params->status, sizeof(params->status) );
                 if (!(status = wine_server_call( req )))
+                {
                     params->flags = reply->flags;
+                    options = reply->options;
+                }
             }
             SERVER_END_REQ;
 
-            file_complete_async( handle, options, event, apc, apc_user, io, status, 0 );
+            if (!status)
+                file_complete_async( handle, options, event, apc, apc_user, io, status, 0 );
             return status;
         }
 
@@ -2058,6 +2174,14 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                     status = STATUS_INVALID_PARAMETER;
                     break;
                 }
+#elif defined(TCP_KEEPALIVE)
+                int idle = max( 1, (k->keepalivetime + 500) / 1000 );
+
+                if (setsockopt( fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(int) ) < 0)
+                {
+                    status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
 #else
                 FIXME("ignoring keepalive timeout\n");
 #endif
@@ -2087,13 +2211,13 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             break;
 
         case IOCTL_AFD_WINE_GET_SO_BROADCAST:
-            return do_getsockopt( handle, io, SOL_SOCKET, SO_BROADCAST, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, SOL_SOCKET, SO_BROADCAST, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_SO_BROADCAST:
             return do_setsockopt( handle, io, SOL_SOCKET, SO_BROADCAST, in_buffer, in_size );
 
         case IOCTL_AFD_WINE_GET_SO_KEEPALIVE:
-            return do_getsockopt( handle, io, SOL_SOCKET, SO_KEEPALIVE, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, SOL_SOCKET, SO_KEEPALIVE, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_SO_KEEPALIVE:
             return do_setsockopt( handle, io, SOL_SOCKET, SO_KEEPALIVE, in_buffer, in_size );
@@ -2133,7 +2257,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         }
 
         case IOCTL_AFD_WINE_GET_SO_OOBINLINE:
-            return do_getsockopt( handle, io, SOL_SOCKET, SO_OOBINLINE, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, SOL_SOCKET, SO_OOBINLINE, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_SO_OOBINLINE:
             return do_setsockopt( handle, io, SOL_SOCKET, SO_OOBINLINE, in_buffer, in_size );
@@ -2246,28 +2370,59 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+#ifdef __APPLE__
+            return do_getsockopt_byte_or_int( handle, io, IPPROTO_IP, IP_MULTICAST_LOOP, out_buffer, out_size, TRUE, TRUE );
+#else
             return do_getsockopt( handle, io, IPPROTO_IP, IP_MULTICAST_LOOP, out_buffer, out_size );
+#endif
         }
 
         case IOCTL_AFD_WINE_SET_IP_MULTICAST_LOOP:
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+#ifdef __APPLE__
+            {
+                unsigned int val = 0;
+                unsigned char v;
+                if (!in_size) return STATUS_BUFFER_TOO_SMALL;
+                memcpy( &val, in_buffer, min( in_size, (ULONG)sizeof(val) ) );
+                v = !!val;
+                return do_setsockopt( handle, io, IPPROTO_IP, IP_MULTICAST_LOOP, &v, sizeof(v) );
+            }
+#else
             return do_setsockopt( handle, io, IPPROTO_IP, IP_MULTICAST_LOOP, in_buffer, in_size );
+#endif
         }
 
         case IOCTL_AFD_WINE_GET_IP_MULTICAST_TTL:
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+#ifdef __APPLE__
+            return do_getsockopt_byte_or_int( handle, io, IPPROTO_IP, IP_MULTICAST_TTL, out_buffer, out_size, TRUE, FALSE );
+#else
             return do_getsockopt( handle, io, IPPROTO_IP, IP_MULTICAST_TTL, out_buffer, out_size );
+#endif
         }
 
         case IOCTL_AFD_WINE_SET_IP_MULTICAST_TTL:
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+#ifdef __APPLE__
+            {
+                unsigned int val = 0;
+                unsigned char v;
+                if (!in_size) return STATUS_BUFFER_TOO_SMALL;
+                memcpy( &val, in_buffer, min( in_size, (ULONG)sizeof(val) ) );
+                if (val > 255) return STATUS_INVALID_PARAMETER;
+                v = (unsigned char)val;
+                return do_setsockopt( handle, io, IPPROTO_IP, IP_MULTICAST_TTL, &v, sizeof(v) );
+            }
+#else
             return do_setsockopt( handle, io, IPPROTO_IP, IP_MULTICAST_TTL, in_buffer, in_size );
+#endif
         }
 
         case IOCTL_AFD_WINE_GET_IP_OPTIONS:
@@ -2281,7 +2436,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_getsockopt( handle, io, IPPROTO_IP, IP_PKTINFO, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, IPPROTO_IP, IP_PKTINFO, out_buffer, out_size );
         }
 
         case IOCTL_AFD_WINE_SET_IP_PKTINFO:
@@ -2295,7 +2450,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_getsockopt( handle, io, IPPROTO_IP, IP_RECVDSTADDR, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, IPPROTO_IP, IP_RECVDSTADDR, out_buffer, out_size );
         }
 
         case IOCTL_AFD_WINE_SET_IP_PKTINFO:
@@ -2311,7 +2466,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_getsockopt( handle, io, IPPROTO_IP, IP_RECVTOS, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, IPPROTO_IP, IP_RECVTOS, out_buffer, out_size );
         }
 
         case IOCTL_AFD_WINE_SET_IP_RECVTOS:
@@ -2327,7 +2482,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_getsockopt( handle, io, IPPROTO_IP, IP_RECVTTL, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, IPPROTO_IP, IP_RECVTTL, out_buffer, out_size );
         }
 
         case IOCTL_AFD_WINE_SET_IP_RECVTTL:
@@ -2339,16 +2494,32 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 #endif
 
         case IOCTL_AFD_WINE_GET_IP_TOS:
+#ifdef __APPLE__
+            return do_getsockopt_byte_or_int( handle, io, IPPROTO_IP, IP_TOS, out_buffer, out_size, FALSE, FALSE );
+#else
             return do_getsockopt( handle, io, IPPROTO_IP, IP_TOS, out_buffer, out_size );
+#endif
 
         case IOCTL_AFD_WINE_SET_IP_TOS:
+#ifdef __APPLE__
+            return do_setsockopt_int_flex( handle, io, IPPROTO_IP, IP_TOS, in_buffer, in_size, FALSE, 255 );
+#else
             return do_setsockopt( handle, io, IPPROTO_IP, IP_TOS, in_buffer, in_size );
+#endif
 
         case IOCTL_AFD_WINE_GET_IP_TTL:
+#ifdef __APPLE__
+            return do_getsockopt_byte_or_int( handle, io, IPPROTO_IP, IP_TTL, out_buffer, out_size, FALSE, FALSE );
+#else
             return do_getsockopt( handle, io, IPPROTO_IP, IP_TTL, out_buffer, out_size );
+#endif
 
         case IOCTL_AFD_WINE_SET_IP_TTL:
+#ifdef __APPLE__
+            return do_setsockopt_int_flex( handle, io, IPPROTO_IP, IP_TTL, in_buffer, in_size, FALSE, 255 );
+#else
             return do_setsockopt( handle, io, IPPROTO_IP, IP_TTL, in_buffer, in_size );
+#endif
 
 #ifdef IP_UNBLOCK_SOURCE
         case IOCTL_AFD_WINE_SET_IP_UNBLOCK_SOURCE:
@@ -2463,7 +2634,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, out_buffer, out_size );
         }
 
         case IOCTL_AFD_WINE_SET_IPV6_MULTICAST_LOOP:
@@ -2478,14 +2649,18 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, out_buffer, out_size );
         }
 
         case IOCTL_AFD_WINE_SET_IPV6_RECVHOPLIMIT:
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+#ifdef __APPLE__
+            return do_setsockopt_int_flex( handle, io, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, in_buffer, in_size, TRUE, 0 );
+#else
             return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, in_buffer, in_size );
+#endif
         }
 #endif
 
@@ -2494,14 +2669,18 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_RECVPKTINFO, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, IPPROTO_IPV6, IPV6_RECVPKTINFO, out_buffer, out_size );
         }
 
         case IOCTL_AFD_WINE_SET_IPV6_RECVPKTINFO:
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+#ifdef __APPLE__
+            return do_setsockopt_int_flex( handle, io, IPPROTO_IPV6, IPV6_RECVPKTINFO, in_buffer, in_size, TRUE, 0 );
+#else
             return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_RECVPKTINFO, in_buffer, in_size );
+#endif
         }
 #endif
 
@@ -2510,14 +2689,18 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_RECVTCLASS, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, IPPROTO_IPV6, IPV6_RECVTCLASS, out_buffer, out_size );
         }
 
         case IOCTL_AFD_WINE_SET_IPV6_RECVTCLASS:
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+#ifdef __APPLE__
+            return do_setsockopt_int_flex( handle, io, IPPROTO_IPV6, IPV6_RECVTCLASS, in_buffer, in_size, TRUE, 0 );
+#else
             return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_RECVTCLASS, in_buffer, in_size );
+#endif
         }
 #endif
 
@@ -2536,7 +2719,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 #endif
 
         case IOCTL_AFD_WINE_GET_IPV6_V6ONLY:
-            return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_V6ONLY, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, IPPROTO_IPV6, IPV6_V6ONLY, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_IPV6_V6ONLY:
         {
@@ -2645,7 +2828,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 #endif
 
         case IOCTL_AFD_WINE_GET_TCP_NODELAY:
-            return do_getsockopt( handle, io, IPPROTO_TCP, TCP_NODELAY, out_buffer, out_size );
+            return do_getsockopt_bool( handle, io, IPPROTO_TCP, TCP_NODELAY, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_TCP_NODELAY:
             return do_setsockopt( handle, io, IPPROTO_TCP, TCP_NODELAY, in_buffer, in_size );
@@ -2676,7 +2859,11 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             return do_getsockopt( handle, io, IPPROTO_TCP, TCP_KEEPCNT, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_TCP_KEEPCNT:
+#ifdef __APPLE__
+            return do_setsockopt_int_flex( handle, io, IPPROTO_TCP, TCP_KEEPCNT, in_buffer, in_size, FALSE, 255 );
+#else
             return do_setsockopt( handle, io, IPPROTO_TCP, TCP_KEEPCNT, in_buffer, in_size );
+#endif
 
         default:
         {

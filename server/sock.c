@@ -2743,6 +2743,11 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
             set_error( STATUS_INVALID_ADDRESS );
             return;
         }
+        if (sock->state == SOCK_UNCONNECTED) /* clear events */
+        {
+            sock->pending_events &= ~AFD_POLL_CONNECT_ERR;
+            sock->reported_events &= ~AFD_POLL_CONNECT_ERR;
+        }
         if (unix_addr.addr.sa_family == AF_INET && !memcmp( &unix_addr.in.sin_addr, magic_loopback_addr, 4 ))
             unix_addr.in.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
 
@@ -2777,6 +2782,18 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
                 errno = saved_errno;
             }
         }
+
+#ifdef __APPLE__
+        /* On macOS, disconnecting a UDP socket via connect() with AF_UNSPEC
+         * disconnects the socket in the kernel and then returns -1 with
+         * errno == EAFNOSUPPORT. Treat it as success so ws2_32 returns 0
+         * instead of WSAEOPNOTSUPP (10045). */
+        if (ret < 0 && errno == EAFNOSUPPORT &&
+            sock->state == SOCK_CONNECTIONLESS && unix_addr.addr.sa_family == AF_UNSPEC)
+        {
+            ret = 0;
+        }
+#endif
 
         if (ret < 0 && errno != EINPROGRESS)
         {
@@ -4055,9 +4072,11 @@ static void send_socket_completion_callback( void *private )
     struct iosb *iosb = send_req->iosb;
     struct sock *sock = send_req->sock;
 
-    if (iosb->status != STATUS_SUCCESS)
+    if (iosb->status == STATUS_DEVICE_NOT_READY)
     {
-        /* send() calls only clear and reselect events if unsuccessful. */
+        /* Per Winsock2 / AFD semantics, FD_WRITE is only re-armed after a send
+         * fails with WSAEWOULDBLOCK (STATUS_DEVICE_NOT_READY), not on hard
+         * errors like ENETUNREACH or EMSGSIZE. */
         sock->pending_events &= ~AFD_POLL_WRITE;
         sock->reported_events &= ~AFD_POLL_WRITE;
         sock_reselect( sock );
@@ -4199,11 +4218,11 @@ DECL_HANDLER(socket_get_events)
     }
 
     reply->flags = sock->pending_events & sock->mask;
+    reply->options = get_fd_options( sock->fd );
     for (i = 0; i < ARRAY_SIZE( status ); ++i)
         status[i] = sock_get_ntstatus( sock->errors[i] );
 
     sock->pending_events &= ~sock->mask;
-    sock_reselect( sock );
 
     if (event)
     {

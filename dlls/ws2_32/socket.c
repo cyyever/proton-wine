@@ -2208,6 +2208,7 @@ static const char *debugstr_wsaioctl(DWORD code)
         /* IOCTL_NAME(SIO_ACQUIRE_PORT_RESERVATION); */
         IOCTL_NAME(SIO_ADDRESS_LIST_CHANGE);
         IOCTL_NAME(SIO_ADDRESS_LIST_QUERY);
+        IOCTL_NAME(SIO_ADDRESS_LIST_SORT);
         IOCTL_NAME(SIO_ASSOCIATE_HANDLE);
         /* IOCTL_NAME(SIO_ASSOCIATE_PORT_RESERVATION);
         IOCTL_NAME(SIO_BASE_HANDLE);
@@ -2674,6 +2675,51 @@ INT WINAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in_buff, DWORD in_size, LPVOID 
 
         ret = server_ioctl_sock( s, IOCTL_AFD_WINE_ADDRESS_LIST_CHANGE, &force_async, sizeof(force_async),
                                  out_buff, out_size, ret_size, overlapped, completion );
+        SetLastError( ret );
+        return ret ? -1 : 0;
+    }
+
+    case SIO_ADDRESS_LIST_SORT:
+    {
+        const SOCKET_ADDRESS_LIST *in_list = in_buff;
+        SOCKET_ADDRESS_LIST *out_list = out_buff;
+        NTSTATUS status = STATUS_SUCCESS;
+        DWORD ret;
+        int i;
+
+        if (!in_buff || !out_buff || in_size < FIELD_OFFSET(SOCKET_ADDRESS_LIST, Address[0]))
+        {
+            SetLastError( WSAEFAULT );
+            return -1;
+        }
+        if (in_list->iAddressCount < 0 ||
+            (DWORD)in_list->iAddressCount > (in_size - FIELD_OFFSET(SOCKET_ADDRESS_LIST, Address[0])) / sizeof(SOCKET_ADDRESS))
+        {
+            SetLastError( WSAEFAULT );
+            return -1;
+        }
+        if (out_size < in_size)
+        {
+            *ret_size = in_size;
+            SetLastError( WSAEFAULT );
+            return -1;
+        }
+        if (out_buff != in_buff)
+        {
+            uintptr_t in_start = (uintptr_t)in_buff;
+
+            memmove( out_buff, in_buff, in_size );
+            for (i = 0; i < out_list->iAddressCount; i++)
+            {
+                uintptr_t ptr = (uintptr_t)out_list->Address[i].lpSockaddr;
+                if (ptr >= in_start && ptr - in_start < in_size)
+                    out_list->Address[i].lpSockaddr = (LPSOCKADDR)((char *)out_buff + (ptr - in_start));
+            }
+        }
+
+        ret = server_ioctl_sock( s, IOCTL_AFD_WINE_COMPLETE_ASYNC, &status, sizeof(status),
+                                 NULL, 0, ret_size, overlapped, completion );
+        if (!ret) *ret_size = in_size;
         SetLastError( ret );
         return ret ? -1 : 0;
     }
