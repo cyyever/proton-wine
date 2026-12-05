@@ -3048,9 +3048,12 @@ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORM
 
     if (!count) return STATUS_INVALID_PARAMETER;
 
-    if (timeout && !timeout->QuadPart && inproc_device_fd >= 0)
+    /* Only short-circuit zero-timeout polling when non-alertable: NtWaitForSingleObject
+     * delivers pending user APCs before remove_completion can check whether this thread
+     * is already associated with the port (in which case a queued completion wins). */
+    if (!alertable && timeout && !timeout->QuadPart && inproc_device_fd >= 0)
     {
-        status = NtWaitForSingleObject( handle, alertable, timeout );
+        status = NtWaitForSingleObject( handle, FALSE, timeout );
         if (status != WAIT_OBJECT_0) goto done;
     }
 

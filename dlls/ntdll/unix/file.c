@@ -3423,6 +3423,7 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     {
         unix_name[pos + ret] = 0;
         if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
+        if (errno == ENOTDIR) return STATUS_OBJECT_PATH_NOT_FOUND;
     }
     if (check_case) goto not_found;  /* we want an exact match */
 
@@ -5307,6 +5308,83 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
 }
 
 
+#ifdef __APPLE__
+/* Build <config_dir>/dosdevices/<drive>:/<path> purely in memory (zero client
+ * VFS syscalls) for simple \??\<drive>:\<subpath> names on FILE_OPEN/FILE_OVERWRITE.
+ * Any missing file, 8.3 short name, Wine '?' reparse point, or case-sensitive
+ * mismatch returns ENOENT from wineserver and falls back to get_nt_and_unix_names(). */
+static BOOL try_fast_dos_open_path( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
+                                    char *fast_buf, size_t fast_buf_size )
+{
+    static const WCHAR invalid_charsW[] = { INVALID_NT_CHARS, '/', 0 };
+    const WCHAR *buf, *name, *ptr, *end;
+    unsigned int lenW, name_len;
+    size_t cfg_len, pos;
+    WCHAR drive;
+    int ret;
+    char *p;
+
+    nt_name->Buffer = NULL;
+    if (attr->RootDirectory) return FALSE;
+
+#ifndef _WIN64
+    get_redirect( attr, nt_name );
+#else
+    /* CW-Bug-Id: #23185 Emulate Steam Input native hooks for native SDL */
+    replace_steam_input_path( attr, nt_name );
+#endif
+
+    buf = attr->ObjectName->Buffer;
+    lenW = attr->ObjectName->Length / sizeof(WCHAR);
+
+    /* Require exact \??\<A-Za-z>:\<non-empty-subpath> with no trailing backslash */
+    if (!buf || lenW <= 7) return FALSE;
+    if (buf[0] != '\\' || buf[1] != '?' || buf[2] != '?' || buf[3] != '\\') return FALSE;
+    drive = buf[4];
+    if (drive >= 'A' && drive <= 'Z') drive += 'a' - 'A';
+    else if (drive < 'a' || drive > 'z') return FALSE;
+    if (buf[5] != ':' || buf[6] != '\\') return FALSE;
+    if (buf[lenW - 1] == '\\') return FALSE;
+
+    name = buf + 7;
+    name_len = lenW - 7;
+
+    for (ptr = name, end = name + name_len; ptr < end; ptr++)
+    {
+        if (*ptr == '\\') return FALSE;  /* duplicate backslash */
+        if (*ptr == '.')
+        {
+            if (ptr + 1 == end || ptr[1] == '\\') return FALSE;  /* "." */
+            if (ptr[1] == '.' && (ptr + 2 == end || ptr[2] == '\\')) return FALSE;  /* ".." */
+        }
+        for ( ; ptr < end && *ptr != '\\'; ptr++)
+        {
+            if (!*ptr || *ptr < 32 || wcschr( invalid_charsW, *ptr )) return FALSE;
+        }
+    }
+
+    cfg_len = strlen( config_dir );
+    pos = cfg_len + sizeof("/dosdevices/c:/") - 1;
+    if (pos + 1 >= fast_buf_size) return FALSE;
+
+    memcpy( fast_buf, config_dir, cfg_len );
+    memcpy( fast_buf + cfg_len, "/dosdevices/", sizeof("/dosdevices/") - 1 );
+    fast_buf[cfg_len + sizeof("/dosdevices/") - 1] = (char)drive;
+    fast_buf[cfg_len + sizeof("/dosdevices/")] = ':';
+    fast_buf[cfg_len + sizeof("/dosdevices/") + 1] = '/';
+
+    ret = ntdll_wcstoumbs( name, name_len, fast_buf + pos, fast_buf_size - pos - 1, TRUE );
+    if (ret <= 0 || (size_t)ret >= fast_buf_size - pos - 1) return FALSE;
+    fast_buf[pos + ret] = 0;
+
+    for (p = fast_buf + pos; *p; p++)
+        if (*p == '\\') *p = '/';
+
+    return TRUE;
+}
+#endif
+
+
 /******************************************************************************
  *              NtCreateFile   (NTDLL.@)
  */
@@ -5334,6 +5412,27 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     if (alloc_size) FIXME( "alloc_size not supported\n" );
 
     new_attr = *attr;
+#ifdef __APPLE__
+    if (!(options & (FILE_OPEN_BY_FILE_ID | FILE_OPEN_REPARSE_POINT)) &&
+        (disposition == FILE_OPEN || disposition == FILE_OVERWRITE))
+    {
+        char fast_unix[PATH_MAX];
+        if (try_fast_dos_open_path( &new_attr, &nt_name, fast_unix, sizeof(fast_unix) ))
+        {
+            status = open_unix_file( handle, fast_unix, access, &new_attr, attributes,
+                                     sharing, disposition, options, ea_buffer, ea_length );
+            if (status != STATUS_NO_SUCH_FILE &&
+                status != STATUS_OBJECT_NAME_NOT_FOUND &&
+                status != STATUS_OBJECT_PATH_NOT_FOUND &&
+                status != STATUS_NOT_A_DIRECTORY &&
+                status != STATUS_REPARSE_POINT_NOT_RESOLVED)
+                goto open_done;
+        }
+        free( nt_name.Buffer );
+        nt_name.Buffer = NULL;
+        new_attr = *attr;
+    }
+#endif
     if (options & FILE_OPEN_BY_FILE_ID)
     {
         status = file_id_to_unix_file_name( &new_attr, &unix_name, &nt_name );
@@ -5363,6 +5462,9 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
 
+#ifdef __APPLE__
+ open_done:
+#endif
     if (status == STATUS_SUCCESS)
     {
         if (created) io->Information = FILE_CREATED;
