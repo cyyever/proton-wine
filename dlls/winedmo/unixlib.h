@@ -153,6 +153,155 @@ struct demuxer_stream_type_params
 };
 
 
+struct video_converter_create_params
+{
+    struct winedmo_video_format input;
+    struct winedmo_video_format output;
+    struct winedmo_video_converter converter;
+};
+
+struct video_converter_destroy_params
+{
+    struct winedmo_video_converter converter;
+};
+
+struct video_converter_convert_params
+{
+    struct winedmo_video_converter converter;
+    UINT64 src;
+    UINT64 dst;
+    UINT32 src_size;
+    UINT32 dst_size;
+};
+
+struct audio_resampler_create_params
+{
+    struct winedmo_audio_format input;
+    struct winedmo_audio_format output;
+    struct winedmo_audio_resampler resampler;
+};
+
+struct audio_resampler_destroy_params
+{
+    struct winedmo_audio_resampler resampler;
+};
+
+struct audio_resampler_push_params
+{
+    struct winedmo_audio_resampler resampler;
+    UINT64 src;
+    UINT32 src_size;
+    UINT32 pad;
+};
+
+struct audio_resampler_pull_params
+{
+    struct winedmo_audio_resampler resampler;
+    UINT64 dst;
+    UINT32 dst_capacity;
+    UINT32 dst_size;
+    UINT32 remaining;
+    UINT32 pad;
+};
+
+struct audio_resampler_op_params
+{
+    struct winedmo_audio_resampler resampler;
+};
+
+struct audio_decoder_check_params
+{
+    GUID subtype;
+};
+
+struct audio_decoder_create_params
+{
+    struct winedmo_audio_decoder_config cfg;
+    UINT64 extradata;
+    UINT32 extradata_size;
+    UINT32 pad;
+    struct winedmo_decoder decoder;
+};
+
+struct audio_decoder_destroy_params
+{
+    struct winedmo_decoder decoder;
+};
+
+struct audio_decoder_input_params
+{
+    struct winedmo_decoder decoder;
+    UINT64 data;
+    UINT32 size;
+    UINT32 flags;
+    INT64 pts;
+    INT64 duration;
+};
+
+struct audio_decoder_output_params
+{
+    struct winedmo_decoder decoder;
+    UINT64 dst;
+    UINT32 dst_capacity;
+    UINT32 pad;
+    struct winedmo_decoder_output_info info;
+};
+
+struct audio_decoder_op_params
+{
+    struct winedmo_decoder decoder;
+};
+
+struct video_decoder_check_params
+{
+    GUID subtype;
+};
+
+struct video_decoder_create_params
+{
+    struct winedmo_video_decoder_config cfg;
+    UINT64 extradata;
+    UINT32 extradata_size;
+    UINT32 pad;
+    struct winedmo_decoder decoder;
+};
+
+struct video_decoder_set_output_format_params
+{
+    struct winedmo_decoder decoder;
+    struct winedmo_video_format output;
+};
+
+struct video_decoder_destroy_params
+{
+    struct winedmo_decoder decoder;
+};
+
+struct video_decoder_input_params
+{
+    struct winedmo_decoder decoder;
+    UINT64 data;
+    UINT32 size;
+    UINT32 flags;
+    INT64 pts;
+    INT64 duration;
+};
+
+struct video_decoder_output_params
+{
+    struct winedmo_decoder decoder;
+    UINT64 dst;
+    UINT32 dst_capacity;
+    INT32 dst_stride;
+    struct winedmo_decoder_output_info info;
+};
+
+struct video_decoder_op_params
+{
+    struct winedmo_decoder decoder;
+};
+
+
 enum unix_funcs
 {
     unix_process_attach,
@@ -165,6 +314,34 @@ enum unix_funcs
     unix_demuxer_stream_lang,
     unix_demuxer_stream_name,
     unix_demuxer_stream_type,
+
+    unix_video_converter_create,
+    unix_video_converter_destroy,
+    unix_video_converter_convert,
+
+    unix_audio_resampler_create,
+    unix_audio_resampler_destroy,
+    unix_audio_resampler_push,
+    unix_audio_resampler_pull,
+    unix_audio_resampler_drain,
+    unix_audio_resampler_flush,
+
+    unix_audio_decoder_check,
+    unix_audio_decoder_create,
+    unix_audio_decoder_destroy,
+    unix_audio_decoder_process_input,
+    unix_audio_decoder_process_output,
+    unix_audio_decoder_drain,
+    unix_audio_decoder_flush,
+
+    unix_video_decoder_check,
+    unix_video_decoder_create,
+    unix_video_decoder_set_output_format,
+    unix_video_decoder_destroy,
+    unix_video_decoder_process_input,
+    unix_video_decoder_process_output,
+    unix_video_decoder_drain,
+    unix_video_decoder_flush,
 
     unix_funcs_count,
 };

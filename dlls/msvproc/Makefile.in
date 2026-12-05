@@ -1,5 +1,5 @@
 MODULE    = msvproc.dll
-IMPORTS   = combase mfplat mfuuid dmoguids dxguid strmiids wmcodecdspuuid uuid
+IMPORTS   = combase mfplat mfuuid dmoguids dxguid strmiids wmcodecdspuuid uuid winedmo
 
 SOURCES = \
 	msvproc.c \
