@@ -213,7 +213,7 @@ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
 struct d3d12_fence_timeline
 {
     pthread_mutex_t mutex;
-    UINT64 virtual_value, physical_value;
+    uint64_t virtual_value, physical_value;
     uint64_t last_reset_physical;
     uint64_t last_dropped_reset_physical;
     struct
@@ -447,7 +447,7 @@ static void d3d12_semaphore_unlock( struct semaphore *semaphore )
     if (semaphore->info.t) pthread_mutex_unlock( &semaphore->info.t->mutex );
 }
 
-static void signal_timeline_sem( struct vulkan_device *device, VkSemaphore sem, UINT64 *value )
+static void signal_timeline_sem( struct vulkan_device *device, VkSemaphore sem, uint64_t *value )
 {
     /* May be called from native thread. */
     struct VkSemaphoreSignalInfo info = { 0 };
@@ -642,11 +642,28 @@ signal_op_complete:
     return add_sem_wait( wait_info, wait_alloc_count, sem->shared_sem, global_sem_wait_value );
 }
 
+/* gettid(2) is Linux-only. The id is used to label debug output, so the pthread
+ * id truncated to int is as good here, and this keeps the one call site common. */
+#ifdef __APPLE__
+static int get_unix_tid(void)
+{
+    uint64_t tid = 0;
+
+    pthread_threadid_np( NULL, &tid );
+    return (int)tid;
+}
+#else
+static int get_unix_tid(void)
+{
+    return gettid();
+}
+#endif
+
 #define SIGNALLER_INITIAL_WAIT_COUNT 256
 
 static void *signaller_worker( void *arg )
 {
-    int unix_tid = gettid();
+    int unix_tid = get_unix_tid();
     struct vulkan_device *device = arg;
     struct semaphore *sem;
     VkSemaphoreWaitInfo wait_info = { 0 };
@@ -836,7 +853,7 @@ static void add_sem_signal_op( struct vulkan_device *device, struct semaphore *s
 {
     struct vulkan_instance *instance = device->physical_device->instance;
     struct pending_d3d12_fence_op *op;
-    UINT64 value;
+    uint64_t value;
 
     pthread_mutex_lock( &device->signaller_mutex );
     if ((op = get_free_fence_op( device )))
@@ -3055,8 +3072,15 @@ fail:
 
 static BOOL surface_get_fshack_dpi( struct surface *surface )
 {
+#ifdef __APPLE__
+    /* On macOS, winemac.drv scales the CAMetalLayer's contentsScale by dpi/raw so
+     * Apple's display compositor scales DPI-unaware swapchains in hardware at zero
+     * GPU cost without Proton's X11 compute-shader fshack double-blit. */
+    return 0;
+#else
     UINT dpi = NtUserGetDpiForWindow( surface->hwnd ), raw = NtUserGetWinMonitorDpi( surface->hwnd, MDT_RAW_DPI );
     return fshack_enabled && dpi != raw ? raw : 0;
+#endif
 }
 
 static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
@@ -3090,24 +3114,12 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     create_info_host.imageExtent.width = max( create_info_host.imageExtent.width, capabilities.minImageExtent.width );
     create_info_host.imageExtent.height = max( create_info_host.imageExtent.height, capabilities.minImageExtent.height );
 
-    /* If the swapchain image size is not equal to the presentation size (e.g. because of DPI virtualization or
-     * display mode change emulation), MoltenVK's vkQueuePresentKHR returns VK_SUBOPTIMAL_KHR.
-     * Create the swapchain with VkSwapchainPresentScalingCreateInfoEXT to avoid this.
-     */
-    if (get_surface_rect( surface->hwnd, &client_rect, NtUserGetWinMonitorDpi( surface->hwnd, MDT_WINE_RAW_DPI ) ) &&
-        !extents_equals( &create_info_host.imageExtent, &client_rect ) &&
-        instance->extensions.has_VK_EXT_surface_maintenance1 &&
-        physical_device->extensions.has_VK_KHR_swapchain_maintenance1)
-    {
-        scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
-        create_info_host.pNext = &scaling;
-    }
-
     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
     if ((swapchain->fshack_dpi = surface_get_fshack_dpi( surface )))
     {
         VkSurfaceCapabilitiesKHR caps = {0};
+        VkExtent2D host_extent;
 
         if ((res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device->host.physical_device,
                                                                           create_info_host.surface, &caps )))
@@ -3120,14 +3132,52 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT))
             FIXME( "Swapchain does not support required VK_IMAGE_USAGE_STORAGE_BIT\n" );
 
-        swapchain->host_extents = capabilities.minImageExtent;
-        create_info_host.imageExtent = capabilities.minImageExtent;
+        /* Host WSI backends such as Metal (KosmicKrisp) report minImageExtent = {1, 1}
+         * and expose the actual surface size in currentExtent, whereas X11 sets
+         * minImageExtent == currentExtent. Use currentExtent when defined, falling back
+         * to the raw-DPI client rect if currentExtent is {UINT32_MAX, UINT32_MAX}, and
+         * clamp to [minImageExtent, maxImageExtent].
+         */
+        if (caps.currentExtent.width != ~0u && caps.currentExtent.height != ~0u &&
+            caps.currentExtent.width && caps.currentExtent.height)
+        {
+            host_extent = caps.currentExtent;
+        }
+        else if (get_surface_rect( surface->hwnd, &client_rect, NtUserGetWinMonitorDpi( surface->hwnd, MDT_WINE_RAW_DPI ) ))
+        {
+            host_extent.width = client_rect.right - client_rect.left;
+            host_extent.height = client_rect.bottom - client_rect.top;
+        }
+        else
+        {
+            host_extent = create_info_host.imageExtent;
+        }
+
+        host_extent.width = max( min( host_extent.width, caps.maxImageExtent.width ), caps.minImageExtent.width );
+        host_extent.height = max( min( host_extent.height, caps.maxImageExtent.height ), caps.minImageExtent.height );
+
+        swapchain->host_extents = host_extent;
+        create_info_host.imageExtent = host_extent;
         create_info_host.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
         create_info_host.imageUsage = VK_IMAGE_USAGE_STORAGE_BIT;
+        create_info_host.flags &= ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
 
         if (create_info->imageFormat != VK_FORMAT_B8G8R8A8_UNORM && create_info->imageFormat != VK_FORMAT_B8G8R8A8_SRGB)
             FIXME( "swapchain image format is not BGRA8 UNORM/SRGB. Things may go badly. %d\n",
                    create_info_host.imageFormat );
+    }
+    /* If the swapchain image size is not equal to the presentation size (e.g. because of DPI virtualization or
+     * display mode change emulation), MoltenVK's vkQueuePresentKHR returns VK_SUBOPTIMAL_KHR.
+     * Create the swapchain with VkSwapchainPresentScalingCreateInfoEXT to avoid this.
+     */
+    else if (get_surface_rect( surface->hwnd, &client_rect, NtUserGetWinMonitorDpi( surface->hwnd, MDT_WINE_RAW_DPI ) ) &&
+             !extents_equals( &create_info_host.imageExtent, &client_rect ) &&
+             instance->extensions.has_VK_EXT_surface_maintenance1 &&
+             physical_device->extensions.has_VK_KHR_swapchain_maintenance1)
+    {
+        scaling.pNext = create_info_host.pNext;
+        scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
+        create_info_host.pNext = &scaling;
     }
 
     if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))

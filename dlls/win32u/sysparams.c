@@ -4226,7 +4226,7 @@ static void trace_devmode( const DEVMODEW *devmode )
 
 static const DEVMODEW *find_display_mode( const DEVMODEW *modes, DEVMODEW *devmode )
 {
-    const DEVMODEW *mode;
+    const DEVMODEW *mode, *fallback = NULL;
 
     if (is_detached_mode( devmode )) return devmode;
 
@@ -4248,14 +4248,21 @@ static const DEVMODEW *find_display_mode( const DEVMODEW *modes, DEVMODEW *devmo
         if ((devmode->dmFields & DM_DISPLAYFLAGS) && (mode->dmFields & DM_DISPLAYFLAGS) &&
             (devmode->dmDisplayFlags & DM_INTERLACED) != (mode->dmDisplayFlags & DM_INTERLACED))
             continue;
-        if ((devmode->dmFields & DM_DISPLAYFIXEDOUTPUT) && (mode->dmFields & DM_DISPLAYFIXEDOUTPUT) &&
-            devmode->dmDisplayFixedOutput != mode->dmDisplayFixedOutput)
-            continue;
+        if (devmode->dmFields & DM_DISPLAYFIXEDOUTPUT)
+        {
+            if (!(mode->dmFields & DM_DISPLAYFIXEDOUTPUT))
+            {
+                if (!fallback) fallback = mode;
+                continue;
+            }
+            if (devmode->dmDisplayFixedOutput != mode->dmDisplayFixedOutput)
+                continue;
+        }
 
         return mode;
     }
 
-    return NULL;
+    return fallback;
 }
 
 static BOOL source_get_full_mode( const struct source *source, const DEVMODEW *devmode, DEVMODEW *full_mode )

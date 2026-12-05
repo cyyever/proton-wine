@@ -804,6 +804,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
     free_display_mode_descriptor(desc);
     CFRelease(display_modes);
     macdrv_reset_device_metrics();
+    check_retina_status();
 
     return ret;
 }
@@ -1050,6 +1051,8 @@ UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager
     struct macdrv_gpu *gpus, *gpu;
     INT gpu_count, adapter_count, monitor_count, mode_count;
     DEVMODEW *modes;
+
+    check_retina_status();
 
     /* Initialize GPUs */
     if (macdrv_get_gpus(&gpus, &gpu_count))

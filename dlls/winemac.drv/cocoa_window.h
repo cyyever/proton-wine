@@ -62,6 +62,7 @@
 
     void* himc;
     BOOL commandDone;
+    BOOL imeDidOutput;
 
     NSSize savedContentMinSize;
     NSSize savedContentMaxSize;
@@ -82,6 +83,7 @@
     BOOL ignore_windowDeminiaturize;
     BOOL ignore_windowResize;
     BOOL fakingClose;
+    BOOL lastOccluded;
 
     CAShapeLayer* contentViewMaskLayer;
 }

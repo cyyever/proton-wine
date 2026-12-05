@@ -1851,9 +1851,14 @@ static user_handle_t find_hardware_message_window( struct desktop *desktop, stru
     switch (get_hardware_msg_bit( msg->msg ))
     {
     case QS_POINTER:
-    case QS_RAWINPUT:
     case QS_HARDWARE:
         if (!(win = msg->win) && input) win = input_shm->focus;
+        break;
+    case QS_RAWINPUT:
+        if (!(win = msg->win) && input)
+        {
+            if (!(win = input_shm->focus)) win = input_shm->active;
+        }
         break;
     case QS_KEY:
         if (input && !(win = input_shm->focus))
