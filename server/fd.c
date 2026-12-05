@@ -2133,6 +2133,15 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             goto error;
         }
 
+#ifdef __APPLE__
+        if ((!root || root->unix_name) && (S_ISDIR(st.st_mode) || st.st_nlink <= 1))
+        {
+            char pathbuf[MAXPATHLEN];
+            if (fcntl( fd->unix_fd, F_GETPATH, pathbuf ) != -1)
+                fd->unix_name = strdup( pathbuf );
+        }
+        if (!fd->unix_name)
+#endif
         if ((path = dup_fd_name( root, name )))
         {
             fd->unix_name = realpath( path, NULL );
