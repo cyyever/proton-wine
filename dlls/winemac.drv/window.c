@@ -26,6 +26,8 @@
 #endif
 
 #include "config.h"
+#include <pthread.h>
+#include <stdatomic.h>
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #define GetCurrentThread Mac_GetCurrentThread
@@ -1106,17 +1108,43 @@ static void macdrv_client_surface_update(struct client_surface *client)
     struct macdrv_client_surface *surface = impl_from_client_surface(client);
     HWND hwnd = client->hwnd, toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
     struct macdrv_win_data *data;
+    UINT raw = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
     RECT rect;
 
     TRACE("%s\n", debugstr_client_surface(client));
 
-    NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
-    NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&rect, 2, NtUserGetWinMonitorDpi(toplevel, MDT_RAW_DPI));
+    NtUserGetClientRect(hwnd, &rect, raw);
+    NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&rect, 2,
+                          toplevel == hwnd ? raw : NtUserGetWinMonitorDpi(toplevel, MDT_RAW_DPI));
 
     if (!(data = get_win_data(toplevel))) return;
     OffsetRect(&rect, data->rects.client.left - data->rects.visible.left, data->rects.client.top - data->rects.visible.top);
-    macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(rect));
-    macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
+    {
+        macdrv_view superview = toplevel == hwnd ? NULL : data->client_view;
+        if (!surface->has_last_geom || !EqualRect(&rect, &surface->last_rect))
+        {
+            macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(rect));
+            surface->last_rect = rect;
+        }
+        if (!surface->has_last_geom || superview != surface->last_superview ||
+            data->cocoa_window != surface->last_cocoa_window)
+        {
+            macdrv_set_view_superview(surface->cocoa_view, superview, data->cocoa_window, NULL, NULL);
+            surface->last_superview = superview;
+            surface->last_cocoa_window = data->cocoa_window;
+        }
+        surface->has_last_geom = TRUE;
+    }
+    if (surface->metal_view)
+    {
+        UINT dpi = NtUserGetDpiForWindow(hwnd);
+        double ratio = (dpi && raw) ? (double)dpi / (double)raw : 1.0;
+        if (ratio != surface->metal_dpi_ratio)
+        {
+            surface->metal_dpi_ratio = ratio;
+            macdrv_metal_view_set_dpi_ratio(surface->metal_view, ratio);
+        }
+    }
     release_win_data(data);
 }
 
@@ -1637,7 +1665,13 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
 
     if (fullscreen || fullscreen != data->fullscreen)
     {
-        CGRect rect = (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible)) ? cgrect_from_rect(data->rects.window) : CGRectZero;
+        CGRect rect = CGRectZero;
+        if (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible))
+        {
+            RECT mask = data->rects.window;
+            OffsetRect(&mask, -data->rects.visible.left, -data->rects.visible.top);
+            rect = cgrect_from_rect(mask);
+        }
         macdrv_set_window_mask(data->cocoa_window, rect);
         data->fullscreen = fullscreen;
     }
@@ -1742,31 +1776,186 @@ void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event)
 
 
 /***********************************************************************
+ *              Unified focus / activation state machine
+ *
+ * All four Cocoa focus transitions (WINDOW_GOT_FOCUS, WINDOW_LOST_FOCUS,
+ * APP_ACTIVATED, APP_DEACTIVATED) share a single monotonic serial produced on
+ * the Cocoa main thread and serialize through one nonblocking owner here.
+ *
+ * focus_lock protects only the tiny pending-request struct and is NEVER held
+ * across Win32 calls (which may reenter or send messages to other GUI threads).
+ * deactivated_foreground is accessed exclusively by the current owner.
+ */
+enum macdrv_focus_op
+{
+    FOCUS_OP_NONE = 0,
+    FOCUS_OP_APP_ACTIVATE,
+    FOCUS_OP_APP_DEACTIVATE,
+    FOCUS_OP_WINDOW_GOT_FOCUS,
+    FOCUS_OP_WINDOW_LOST_FOCUS,
+};
+
+struct macdrv_focus_req
+{
+    uint64_t serial;
+    enum macdrv_focus_op op;
+    HWND hwnd;
+};
+
+static pthread_mutex_t focus_lock = PTHREAD_MUTEX_INITIALIZER;
+static BOOL focus_processing;
+static uint64_t focus_accepted_serial;
+static struct macdrv_focus_req focus_pending;
+static HWND deactivated_foreground;
+
+static void restore_app_foreground(void)
+{
+    HWND hwnd = deactivated_foreground;
+
+    TRACE("\n");
+    macdrv_UpdateClipboard();
+
+    if (!hwnd) return;
+    deactivated_foreground = NULL;
+
+    /* The window may have been destroyed, hidden or disabled while we were in
+     * the background; can_window_become_foreground() is the same gate every
+     * other path to the foreground goes through. */
+    if (!can_window_become_foreground(hwnd)) return;
+
+    /* And something else may already have taken the foreground -- a click that
+     * activates a different window arrives as its own focus event, which has
+     * already done the right thing. Only restore what we ourselves cleared. */
+    if (NtUserGetForegroundWindow() != NtUserGetDesktopWindow()) return;
+
+    TRACE("restoring foreground window %p\n", hwnd);
+    NtUserSetForegroundWindowInternal(hwnd);
+}
+
+static void clear_app_foreground(HWND lost_hwnd)
+{
+    HWND foreground = NtUserGetForegroundWindow();
+    DWORD pid = 0;
+
+    if (!lost_hwnd)
+        NtUserClipCursor(NULL);
+
+    /* For WINDOW_LOST_FOCUS, only drop foreground if that specific window still
+     * owns it (so an intra-process W1 -> W2 switch cannot clear W2). For
+     * APP_DEACTIVATED, drop any foreground window belonging to this process. */
+    if (lost_hwnd)
+    {
+        if (foreground != lost_hwnd) return;
+        send_message(lost_hwnd, WM_CANCELMODE, 0, 0);
+        if (NtUserGetForegroundWindow() != lost_hwnd) return;
+        deactivated_foreground = lost_hwnd;
+        TRACE("setting fg to desktop (lost %p)\n", lost_hwnd);
+        NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
+        return;
+    }
+
+    if (foreground && NtUserGetWindowThread(foreground, &pid) &&
+        pid == GetCurrentProcessId())
+    {
+        deactivated_foreground = foreground;
+        TRACE("setting fg to desktop\n");
+        NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
+    }
+}
+
+static BOOL apply_window_got_focus(HWND hwnd)
+{
+    unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+
+    if (can_window_become_foreground(hwnd) && !(style & WS_MINIMIZE))
+    {
+        deactivated_foreground = NULL;
+        TRACE("setting foreground window to %p\n", hwnd);
+        NtUserSetForegroundWindowInternal(hwnd);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL submit_focus_op(uint64_t serial, enum macdrv_focus_op op, HWND hwnd)
+{
+    struct macdrv_focus_req req;
+    BOOL applied_got_focus = TRUE;
+
+    pthread_mutex_lock(&focus_lock);
+    if (serial <= focus_accepted_serial)
+    {
+        pthread_mutex_unlock(&focus_lock);
+        return TRUE; /* stale event superseded by a newer focus transition */
+    }
+    focus_accepted_serial = serial;
+    focus_pending.serial = serial;
+    focus_pending.op = op;
+    focus_pending.hwnd = hwnd;
+    if (focus_processing)
+    {
+        pthread_mutex_unlock(&focus_lock);
+        return TRUE; /* current owner will apply our request */
+    }
+    focus_processing = TRUE;
+    req = focus_pending;
+    focus_pending.op = FOCUS_OP_NONE;
+    pthread_mutex_unlock(&focus_lock);
+
+    for (;;)
+    {
+        switch (req.op)
+        {
+        case FOCUS_OP_APP_ACTIVATE:
+            restore_app_foreground();
+            break;
+        case FOCUS_OP_APP_DEACTIVATE:
+            clear_app_foreground(NULL);
+            break;
+        case FOCUS_OP_WINDOW_LOST_FOCUS:
+            clear_app_foreground(req.hwnd);
+            break;
+        case FOCUS_OP_WINDOW_GOT_FOCUS:
+            if (!apply_window_got_focus(req.hwnd) && req.serial == serial)
+                applied_got_focus = FALSE;
+            break;
+        case FOCUS_OP_NONE:
+            break;
+        }
+
+        pthread_mutex_lock(&focus_lock);
+        if (focus_pending.op == FOCUS_OP_NONE)
+        {
+            focus_processing = FALSE;
+            pthread_mutex_unlock(&focus_lock);
+            return applied_got_focus;
+        }
+        req = focus_pending;
+        focus_pending.op = FOCUS_OP_NONE;
+        pthread_mutex_unlock(&focus_lock);
+    }
+}
+
+/***********************************************************************
  *              macdrv_window_got_focus
  *
  * Handler for WINDOW_GOT_FOCUS events.
  */
 void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
 {
-    unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
-
     if (!hwnd) return;
 
-    TRACE("win %p/%p serial %lu enabled %d visible %d style %08x focus %p active %p fg %p\n",
-          hwnd, event->window, event->window_got_focus.serial, NtUserIsWindowEnabled(hwnd),
-          NtUserIsWindowVisible(hwnd), style, get_focus(), get_active_window(), NtUserGetForegroundWindow());
+    TRACE("win %p/%p serial %lu focus_serial %llu fg %p\n",
+          hwnd, event->window, event->window_got_focus.serial,
+          (unsigned long long)event->window_got_focus.focus_serial,
+          NtUserGetForegroundWindow());
 
-    if (can_window_become_foreground(hwnd) && !(style & WS_MINIMIZE))
+    if (!submit_focus_op(event->window_got_focus.focus_serial, FOCUS_OP_WINDOW_GOT_FOCUS, hwnd))
     {
-        TRACE("setting foreground window to %p\n", hwnd);
-        NtUserSetForegroundWindowInternal(hwnd);
-        return;
+        TRACE("win %p/%p rejecting focus\n", hwnd, event->window);
+        macdrv_window_rejected_focus(event);
     }
-
-    TRACE("win %p/%p rejecting focus\n", hwnd, event->window);
-    macdrv_window_rejected_focus(event);
 }
-
 
 /***********************************************************************
  *              macdrv_window_lost_focus
@@ -1777,43 +1966,20 @@ void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event)
 {
     if (!hwnd) return;
 
-    TRACE("win %p/%p fg %p\n", hwnd, event->window, NtUserGetForegroundWindow());
+    TRACE("win %p/%p serial %llu fg %p\n", hwnd, event->window,
+          (unsigned long long)event->window_lost_focus.serial, NtUserGetForegroundWindow());
 
-    if (hwnd == NtUserGetForegroundWindow())
-    {
-        send_message(hwnd, WM_CANCELMODE, 0, 0);
-        if (hwnd == NtUserGetForegroundWindow())
-            NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
-    }
+    submit_focus_op(event->window_lost_focus.serial, FOCUS_OP_WINDOW_LOST_FOCUS, hwnd);
 }
 
-
-/***********************************************************************
- *              macdrv_app_activated
- *
- * Handler for APP_ACTIVATED events.
- */
-void macdrv_app_activated(void)
+void macdrv_app_activated(const macdrv_event *event)
 {
-    TRACE("\n");
-    macdrv_UpdateClipboard();
+    submit_focus_op(event->app_focus.serial, FOCUS_OP_APP_ACTIVATE, NULL);
 }
 
-
-/***********************************************************************
- *              macdrv_app_deactivated
- *
- * Handler for APP_DEACTIVATED events.
- */
-void macdrv_app_deactivated(void)
+void macdrv_app_deactivated(const macdrv_event *event)
 {
-    NtUserClipCursor(NULL);
-
-    if (get_active_window() == NtUserGetForegroundWindow())
-    {
-        TRACE("setting fg to desktop\n");
-        NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
-    }
+    submit_focus_op(event->app_focus.serial, FOCUS_OP_APP_DEACTIVATE, NULL);
 }
 
 
@@ -1885,6 +2051,29 @@ void macdrv_window_did_unminimize(HWND hwnd)
 
 done:
     release_win_data(data);
+}
+
+
+/***********************************************************************
+ *              macdrv_window_occlusion_changed
+ *
+ * Handler for WINDOW_OCCLUSION_CHANGED events.
+ */
+void macdrv_window_occlusion_changed(HWND hwnd, const macdrv_event *event)
+{
+    static const WCHAR occluded_propW[] =
+        {'_','_','w','i','n','e','_','m','a','c','_','o','c','c','l','u','d','e','d',0};
+    BOOL occluded = event->window_occlusion_changed.occluded;
+
+    TRACE("win %p occluded %d\n", hwnd, occluded);
+
+    if (occluded)
+        NtUserSetProp(hwnd, occluded_propW, (HANDLE)(INT_PTR)1);
+    else
+        NtUserRemoveProp(hwnd, occluded_propW);
+
+    NtUserNotifyWinEvent(occluded ? EVENT_OBJECT_CLOAKED : EVENT_OBJECT_UNCLOAKED,
+                         hwnd, OBJID_WINDOW, CHILDID_SELF);
 }
 
 

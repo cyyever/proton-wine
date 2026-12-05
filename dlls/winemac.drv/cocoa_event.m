@@ -21,7 +21,7 @@
 #include <sys/types.h>
 #include <sys/event.h>
 #include <sys/time.h>
-#include <libkern/OSAtomic.h>
+#include <stdatomic.h>
 
 #include "macdrv_cocoa.h"
 #import "cocoa_event.h"
@@ -201,17 +201,17 @@ static const OSType WineHotKeySignature = 'Wine';
         [eventsLock lock];
 
         indexes = [events indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL *stop){
-            return ((MacDrvEvent*)obj)->event->deliver <= 0;
+            return atomic_load_explicit(&((MacDrvEvent*)obj)->event->deliver, memory_order_relaxed) <= 0;
         }];
         [events removeObjectsAtIndexes:indexes];
 
         if ((event->event->type == MOUSE_MOVED_RELATIVE ||
              event->event->type == MOUSE_MOVED_ABSOLUTE) &&
-            event->event->deliver == INT_MAX &&
+            atomic_load_explicit(&event->event->deliver, memory_order_relaxed) == INT_MAX &&
             (lastEvent = [events lastObject]) &&
             (lastEvent->event->type == MOUSE_MOVED_RELATIVE ||
              lastEvent->event->type == MOUSE_MOVED_ABSOLUTE) &&
-            lastEvent->event->deliver == INT_MAX &&
+            atomic_load_explicit(&lastEvent->event->deliver, memory_order_relaxed) == INT_MAX &&
             lastEvent->event->window == event->event->window &&
             lastEvent->event->mouse_moved.drag == event->event->mouse_moved.drag)
         {
@@ -276,8 +276,11 @@ static const OSType WineHotKeySignature = 'Wine';
                 [[event retain] autorelease];
                 [events removeObjectAtIndex:index];
 
-                if (event->event->deliver == INT_MAX ||
-                    OSAtomicDecrement32Barrier(&event->event->deliver) >= 0)
+                /* The event can be shared by queues with different locks.
+                 * This counter only allocates deliveries; each queue's lock
+                 * publishes the event payload. INT_MAX means broadcast. */
+                if (atomic_load_explicit(&event->event->deliver, memory_order_relaxed) == INT_MAX ||
+                    atomic_fetch_sub_explicit(&event->event->deliver, 1, memory_order_relaxed) > 0)
                 {
                     ret = event;
                     break;
@@ -493,7 +496,7 @@ void OnMainThread(dispatch_block_t block)
     NSMutableDictionary* threadDict = [[NSThread currentThread] threadDictionary];
     WineEventQueue* queue = threadDict[WineEventQueueThreadDictionaryKey];
     dispatch_semaphore_t semaphore = NULL;
-    __block BOOL finished;
+    __block atomic_bool finished = false;
 
     if (!queue)
     {
@@ -501,10 +504,11 @@ void OnMainThread(dispatch_block_t block)
         dispatch_retain(semaphore);
     }
 
-    finished = FALSE;
     OnMainThreadAsync(^{
         block();
-        finished = TRUE;
+        /* Publish the block's results even when the caller observes completion
+         * before waiting on the event queue's pipe. */
+        atomic_store_explicit(&finished, true, memory_order_release);
         if (queue)
             [queue signalEventAvailable];
         else
@@ -516,20 +520,20 @@ void OnMainThread(dispatch_block_t block)
 
     if (queue)
     {
-        while (!finished)
+        while (!atomic_load_explicit(&finished, memory_order_acquire))
         {
             @autoreleasepool
             {
                 MacDrvEvent* macDrvEvent;
                 struct kevent kev;
 
-                while (!finished &&
+                while (!atomic_load_explicit(&finished, memory_order_acquire) &&
                        (macDrvEvent = [queue getEventMatchingMask:event_mask_for_type(QUERY_EVENT)]))
                 {
                     queue->event_handler(macDrvEvent->event);
                 }
 
-                if (!finished)
+                if (!atomic_load_explicit(&finished, memory_order_acquire))
                     kevent(queue->kq, NULL, 0, &kev, 1, NULL);
             }
         }
@@ -635,8 +639,8 @@ macdrv_event* macdrv_create_event(int type, WineWindow* window)
     macdrv_event *event;
 
     event = calloc(1, sizeof(*event));
-    event->refs = 1;
-    event->deliver = INT_MAX;
+    atomic_init(&event->refs, 1);
+    atomic_init(&event->deliver, INT_MAX);
     event->type = type;
     event->window = (macdrv_window)[window retain];
     return event;
@@ -647,7 +651,7 @@ macdrv_event* macdrv_create_event(int type, WineWindow* window)
  */
 macdrv_event* macdrv_retain_event(macdrv_event *event)
 {
-    OSAtomicIncrement32Barrier(&event->refs);
+    atomic_fetch_add_explicit(&event->refs, 1, memory_order_seq_cst);
     return event;
 }
 
@@ -662,7 +666,7 @@ void macdrv_release_event(macdrv_event *event)
 {
 @autoreleasepool
 {
-    if (OSAtomicDecrement32Barrier(&event->refs) <= 0)
+    if (atomic_fetch_sub_explicit(&event->refs, 1, memory_order_seq_cst) <= 1)
     {
         switch (event->type)
         {
@@ -697,7 +701,7 @@ macdrv_query* macdrv_create_query(void)
     macdrv_query *query;
 
     query = calloc(1, sizeof(*query));
-    query->refs = 1;
+    atomic_init(&query->refs, 1);
     return query;
 }
 
@@ -706,7 +710,7 @@ macdrv_query* macdrv_create_query(void)
  */
 macdrv_query* macdrv_retain_query(macdrv_query *query)
 {
-    OSAtomicIncrement32Barrier(&query->refs);
+    atomic_fetch_add_explicit(&query->refs, 1, memory_order_seq_cst);
     return query;
 }
 
@@ -715,7 +719,7 @@ macdrv_query* macdrv_retain_query(macdrv_query *query)
  */
 void macdrv_release_query(macdrv_query *query)
 {
-    if (OSAtomicDecrement32Barrier(&query->refs) <= 0)
+    if (atomic_fetch_sub_explicit(&query->refs, 1, memory_order_seq_cst) <= 1)
     {
         switch (query->type)
         {

@@ -574,19 +574,34 @@ static void update_teb32_context( TEB *teb )
 #endif
 }
 
-static int *memdup_attribs( const int *attribs )
+static BOOL memdup_attribs( const int *attribs, int **ret )
 {
     const int *attr;
     size_t size;
-    int *copy;
+    int *volatile copy = NULL;
 
-    if (!(attr = attribs)) return NULL;
-    while (*attr++) { /* nothing */ }
-
-    size = (attr - attribs) * sizeof(*attr);
-    if (!(copy = malloc( size ))) return NULL;
-    memcpy( copy, attribs, size );
-    return copy;
+    *ret = NULL;
+    if (!attribs) return TRUE;
+    __TRY
+    {
+        for (attr = attribs; *attr; attr += 2) { /* name/value pairs */ }
+        size = (attr - attribs + 1) * sizeof(*attr);
+        if ((copy = malloc( size ))) memcpy( copy, attribs, size );
+    }
+    __EXCEPT
+    {
+        free( copy );
+        RtlSetLastWin32Error( ERROR_NOACCESS );
+        return FALSE;
+    }
+    __ENDTRY
+    if (!copy)
+    {
+        RtlSetLastWin32Error( ERROR_NOT_ENOUGH_MEMORY );
+        return FALSE;
+    }
+    *ret = copy;
+    return TRUE;
 }
 
 /* check if the extension is present in the list */
@@ -1946,7 +1961,11 @@ HGLRC wrap_wglCreateContextAttribsARB( TEB *teb, HDC hdc, HGLRC share, const int
     {
         context->hdc = hdc;
         context->share = (HGLRC)-1; /* initial shared context */
-        context->attribs = memdup_attribs( attribs );
+        if (!memdup_attribs( attribs, &context->attribs ))
+        {
+            free( context );
+            return 0;
+        }
         if (is_win64 && is_wow64())
         {
             if (share_ctx)
@@ -1966,7 +1985,7 @@ HGLRC wrap_wglCreateContextAttribsARB( TEB *teb, HDC hdc, HGLRC share, const int
                 rb_init( &context->buffers->map, compare_buffer_name );
             }
         }
-        if (!(funcs->p_wgl_context_reset( &context->base, hdc, share_ctx ? &share_ctx->base : NULL, attribs ))) free_context( context );
+        if (!(funcs->p_wgl_context_reset( &context->base, hdc, share_ctx ? &share_ctx->base : NULL, context->attribs ))) free_context( context );
         else if (!(ret = alloc_handle( HANDLE_CONTEXT, funcs, context )))
         {
             funcs->p_wgl_context_reset( &context->base, NULL, NULL, NULL );

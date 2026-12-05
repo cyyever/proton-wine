@@ -55,6 +55,14 @@ static VkResult macdrv_vulkan_surface_create(HWND hwnd, BOOL raw, const struct v
     if (!(surface->metal_device = macdrv_create_metal_device())) goto err;
     if (!(surface->metal_view = macdrv_view_create_metal_view(surface->cocoa_view, surface->metal_device))) goto err;
 
+    {
+        UINT dpi = NtUserGetDpiForWindow(hwnd);
+        UINT raw = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
+        surface->metal_dpi_ratio = (dpi && raw) ? (double)dpi / (double)raw : 1.0;
+        if (surface->metal_dpi_ratio != 1.0)
+            macdrv_metal_view_set_dpi_ratio(surface->metal_view, surface->metal_dpi_ratio);
+    }
+
     if (instance->p_vkCreateMetalSurfaceEXT)
     {
         VkMetalSurfaceCreateInfoEXT create_info_host;
