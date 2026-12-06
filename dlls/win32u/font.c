@@ -4792,6 +4792,9 @@ static UINT init_font_options(void)
         }
     }
 
+#ifdef __APPLE__
+    if (!dpi) dpi = macos_default_dpi();
+#endif
     if (!dpi && (key = reg_open_key( NULL, fonts_config_keyW, sizeof(fonts_config_keyW) )))
     {
         if (get_key_value( key, "LogPixels", &val )) dpi = val;
