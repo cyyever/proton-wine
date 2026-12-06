@@ -1608,8 +1608,8 @@ static void update_user_profile(void)
 
 static void update_win_version(void)
 {
-    static const WCHAR win10_buildW[] = L"19045";
-    static const WCHAR win10_ntW[] = L"6.3";
+    static const WCHAR win11_buildW[] = L"22000";
+    static const WCHAR win11_ntW[] = L"6.3";
 
     HKEY cv_h;
     DWORD type, sz;
@@ -1622,9 +1622,9 @@ static void update_win_version(void)
         if(RegQueryValueExW(cv_h, L"CurrentVersion", NULL, &type, (BYTE *)current_version, &sz) == ERROR_SUCCESS &&
                 type == REG_SZ){
             if(!wcscmp(current_version, L"6.3") || !wcscmp(current_version, L"10.0")){
-                RegSetValueExW(cv_h, L"CurrentVersion", 0, REG_SZ, (const BYTE *)win10_ntW, sizeof(win10_ntW));
-                RegSetValueExW(cv_h, L"CurrentBuild", 0, REG_SZ, (const BYTE *)win10_buildW, sizeof(win10_buildW));
-                RegSetValueExW(cv_h, L"CurrentBuildNumber", 0, REG_SZ, (const BYTE *)win10_buildW, sizeof(win10_buildW));
+                RegSetValueExW(cv_h, L"CurrentVersion", 0, REG_SZ, (const BYTE *)win11_ntW, sizeof(win11_ntW));
+                RegSetValueExW(cv_h, L"CurrentBuild", 0, REG_SZ, (const BYTE *)win11_buildW, sizeof(win11_buildW));
+                RegSetValueExW(cv_h, L"CurrentBuildNumber", 0, REG_SZ, (const BYTE *)win11_buildW, sizeof(win11_buildW));
             }
         }
         RegCloseKey(cv_h);
@@ -1637,9 +1637,9 @@ static void update_win_version(void)
         if(RegQueryValueExW(cv_h, L"CurrentVersion", NULL, &type, (BYTE *)current_version, &sz) == ERROR_SUCCESS &&
                 type == REG_SZ){
             if(!wcscmp(current_version, L"6.3") || !wcscmp(current_version, L"10.0")){
-                RegSetValueExW(cv_h, L"CurrentVersion", 0, REG_SZ, (const BYTE *)win10_ntW, sizeof(win10_ntW));
-                RegSetValueExW(cv_h, L"CurrentBuild", 0, REG_SZ, (const BYTE *)win10_buildW, sizeof(win10_buildW));
-                RegSetValueExW(cv_h, L"CurrentBuildNumber", 0, REG_SZ, (const BYTE *)win10_buildW, sizeof(win10_buildW));
+                RegSetValueExW(cv_h, L"CurrentVersion", 0, REG_SZ, (const BYTE *)win11_ntW, sizeof(win11_ntW));
+                RegSetValueExW(cv_h, L"CurrentBuild", 0, REG_SZ, (const BYTE *)win11_buildW, sizeof(win11_buildW));
+                RegSetValueExW(cv_h, L"CurrentBuildNumber", 0, REG_SZ, (const BYTE *)win11_buildW, sizeof(win11_buildW));
             }
         }
         RegCloseKey(cv_h);

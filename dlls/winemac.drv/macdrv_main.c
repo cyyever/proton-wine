@@ -56,7 +56,7 @@ bool use_confinement_cursor_clipping = true;
 bool cursor_clipping_locks_windows = true;
 bool use_precise_scrolling = true;
 int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
-bool retina_enabled = false;
+bool retina_enabled = true;
 bool enable_app_nap = false;
 
 UINT64 app_icon_callback = 0;
