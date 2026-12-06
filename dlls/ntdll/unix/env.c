@@ -42,8 +42,10 @@
 # include <pwd.h>
 #endif
 #ifdef __APPLE__
+# include <CoreFoundation/CoreFoundation.h>
 # include <CoreFoundation/CFLocale.h>
 # include <CoreFoundation/CFString.h>
+# include <CFNetwork/CFProxySupport.h>
 # include <crt_externs.h>
 # define environ (*_NSGetEnviron())
 #else
@@ -874,6 +876,218 @@ static const char overrides_help_message[] =
     "Example:\n"
     "  WINEDLLOVERRIDES=\"comdlg32=n,b;shell32,shlwapi=b\"\n";
 
+#ifdef __APPLE__
+struct macos_pac_result
+{
+    CFArrayRef proxies;
+    CFRunLoopRef runloop;
+};
+
+static void macos_pac_callback( void *client, CFArrayRef proxy_list, CFErrorRef error )
+{
+    struct macos_pac_result *res = client;
+    if (!error && proxy_list)
+        res->proxies = (CFArrayRef)CFRetain( proxy_list );
+    CFRunLoopStop( res->runloop );
+}
+
+static CFArrayRef macos_execute_pac( CFURLRef script_url, CFURLRef target_url )
+{
+    struct macos_pac_result res = { NULL, CFRunLoopGetCurrent() };
+    CFStreamClientContext ctx = { 0, &res, NULL, NULL, NULL };
+    CFRunLoopSourceRef source;
+
+    source = CFNetworkExecuteProxyAutoConfigurationURL( script_url, target_url, macos_pac_callback, &ctx );
+    if (!source) return NULL;
+
+    CFRunLoopAddSource( res.runloop, source, kCFRunLoopDefaultMode );
+    CFRunLoopRunInMode( kCFRunLoopDefaultMode, 5.0, false );
+    CFRunLoopRemoveSource( res.runloop, source, kCFRunLoopDefaultMode );
+    CFRunLoopSourceInvalidate( source );
+    CFRelease( source );
+    return res.proxies;
+}
+
+static BOOL macos_extract_http_proxy_dict( CFDictionaryRef dict, char *out_url, size_t out_size )
+{
+    CFTypeRef type_val, host_val, port_val;
+    char host_buf[256];
+    const char *host;
+    int port = 0;
+
+    type_val = CFDictionaryGetValue( dict, kCFProxyTypeKey );
+    if (!type_val || CFGetTypeID( type_val ) != CFStringGetTypeID()) return FALSE;
+    if (!CFEqual( type_val, kCFProxyTypeHTTP ) && !CFEqual( type_val, kCFProxyTypeHTTPS )) return FALSE;
+
+    host_val = CFDictionaryGetValue( dict, kCFProxyHostNameKey );
+    if (!host_val || CFGetTypeID( host_val ) != CFStringGetTypeID()) return FALSE;
+    if (!CFStringGetCString( (CFStringRef)host_val, host_buf, sizeof(host_buf), kCFStringEncodingUTF8 ) || !host_buf[0])
+        return FALSE;
+
+    host = !strcmp( host_buf, "0.0.0.0" ) ? "127.0.0.1" : host_buf;
+
+    port_val = CFDictionaryGetValue( dict, kCFProxyPortNumberKey );
+    if (port_val && CFGetTypeID( port_val ) == CFNumberGetTypeID() &&
+        CFNumberGetValue( (CFNumberRef)port_val, kCFNumberIntType, &port ) && port > 0)
+        snprintf( out_url, out_size, "http://%s:%d", host, port );
+    else
+        snprintf( out_url, out_size, "http://%s", host );
+
+    return TRUE;
+}
+
+static BOOL macos_find_http_proxy( CFArrayRef proxies, CFURLRef target_url, BOOL allow_pac,
+                                   char *out_url, size_t out_size )
+{
+    CFIndex i, count;
+
+    if (!proxies) return FALSE;
+    count = CFArrayGetCount( proxies );
+    for (i = 0; i < count; i++)
+    {
+        CFTypeRef item = CFArrayGetValueAtIndex( proxies, i );
+        CFDictionaryRef dict;
+        CFTypeRef type_val;
+
+        if (!item || CFGetTypeID( item ) != CFDictionaryGetTypeID()) continue;
+        dict = (CFDictionaryRef)item;
+
+        type_val = CFDictionaryGetValue( dict, kCFProxyTypeKey );
+        if (allow_pac && type_val && CFGetTypeID( type_val ) == CFStringGetTypeID() &&
+            CFEqual( type_val, kCFProxyTypeAutoConfigurationURL ))
+        {
+            CFTypeRef pac_url = CFDictionaryGetValue( dict, kCFProxyAutoConfigurationURLKey );
+            if (pac_url && CFGetTypeID( pac_url ) == CFURLGetTypeID())
+            {
+                CFArrayRef pac_proxies = macos_execute_pac( (CFURLRef)pac_url, target_url );
+                if (pac_proxies)
+                {
+                    BOOL found = macos_find_http_proxy( pac_proxies, target_url, FALSE, out_url, out_size );
+                    CFRelease( pac_proxies );
+                    if (found) return TRUE;
+                }
+            }
+            continue;
+        }
+
+        if (macos_extract_http_proxy_dict( dict, out_url, out_size ))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void append_raw_env_var( WCHAR **env, SIZE_T *pos, SIZE_T *size, const char *name, const char *value )
+{
+    SIZE_T name_len = strlen( name );
+    SIZE_T val_len = strlen( value );
+    SIZE_T needed = name_len + 1 + val_len + 1;
+    WCHAR *p;
+
+    if (*pos + needed + 1 > *size)
+    {
+        *size = max( *size * 2, *pos + needed + 1 );
+        *env = realloc( *env, *size * sizeof(WCHAR) );
+    }
+    p = *env + *pos;
+    ascii_to_unicode( p, name, name_len );
+    p += name_len;
+    *p++ = '=';
+    p += ntdll_umbstowcs( value, val_len + 1, p, (*env + *size) - p );
+    *pos = p - *env;
+}
+
+static void add_macos_system_proxy( WCHAR **env, SIZE_T *pos, SIZE_T *size )
+{
+    const char *no_sys_proxy = getenv( "WINE_NO_SYSTEM_PROXY" );
+    CFDictionaryRef settings;
+    CFURLRef target_url;
+    CFArrayRef proxies;
+    char proxy_url[320];
+
+    if (no_sys_proxy && !strcmp( no_sys_proxy, "1" )) return;
+    if (getenv( "http_proxy" ) || getenv( "HTTP_PROXY" ) ||
+        getenv( "https_proxy" ) || getenv( "HTTPS_PROXY" ))
+        return;
+
+    settings = CFNetworkCopySystemProxySettings();
+    if (!settings) return;
+
+    target_url = CFURLCreateWithString( kCFAllocatorDefault, CFSTR("https://store.steampowered.com"), NULL );
+    if (target_url)
+    {
+        proxies = CFNetworkCopyProxiesForURL( target_url, settings );
+        if (proxies)
+        {
+            if (macos_find_http_proxy( proxies, target_url, TRUE, proxy_url, sizeof(proxy_url) ))
+            {
+                TRACE( "inheriting macOS system proxy %s\n", debugstr_a(proxy_url) );
+                append_raw_env_var( env, pos, size, "http_proxy", proxy_url );
+                append_raw_env_var( env, pos, size, "https_proxy", proxy_url );
+                append_raw_env_var( env, pos, size, "HTTP_PROXY", proxy_url );
+                append_raw_env_var( env, pos, size, "HTTPS_PROXY", proxy_url );
+            }
+            CFRelease( proxies );
+        }
+        CFRelease( target_url );
+    }
+
+    if (!getenv( "no_proxy" ) && !getenv( "NO_PROXY" ))
+    {
+        CFTypeRef exc = CFDictionaryGetValue( settings, kCFNetworkProxiesExceptionsList );
+        if (exc && CFGetTypeID( exc ) == CFArrayGetTypeID())
+        {
+            CFArrayRef list = (CFArrayRef)exc;
+            CFIndex i, count = CFArrayGetCount( list );
+            char *joined = NULL;
+            size_t joined_len = 0, joined_cap = 0;
+
+            for (i = 0; i < count; i++)
+            {
+                CFTypeRef elem = CFArrayGetValueAtIndex( list, i );
+                CFIndex max_len;
+                char *buf;
+                size_t len;
+
+                if (!elem || CFGetTypeID( elem ) != CFStringGetTypeID()) continue;
+                max_len = CFStringGetMaximumSizeForEncoding( CFStringGetLength( (CFStringRef)elem ),
+                                                             kCFStringEncodingUTF8 ) + 1;
+                if (!(buf = malloc( max_len ))) continue;
+                if (CFStringGetCString( (CFStringRef)elem, buf, max_len, kCFStringEncodingUTF8 ) && buf[0])
+                {
+                    len = strlen( buf );
+                    if (joined_len + (joined_len ? 1 : 0) + len + 1 > joined_cap)
+                    {
+                        size_t new_cap = max( joined_cap * 2, joined_len + len + 64 );
+                        char *tmp = realloc( joined, new_cap );
+                        if (!tmp)
+                        {
+                            free( buf );
+                            break;
+                        }
+                        joined = tmp;
+                        joined_cap = new_cap;
+                    }
+                    if (joined_len) joined[joined_len++] = ',';
+                    memcpy( joined + joined_len, buf, len );
+                    joined_len += len;
+                    joined[joined_len] = 0;
+                }
+                free( buf );
+            }
+
+            if (joined && joined_len)
+            {
+                append_raw_env_var( env, pos, size, "no_proxy", joined );
+                append_raw_env_var( env, pos, size, "NO_PROXY", joined );
+            }
+            free( joined );
+        }
+    }
+
+    CFRelease( settings );
+}
+#endif
+
 /*************************************************************************
  *		get_initial_environment
  *
@@ -917,6 +1131,9 @@ static WCHAR *get_initial_environment( SIZE_T *pos, SIZE_T *size )
         ptr += ntdll_umbstowcs( str, strlen(str) + 1, ptr, end - ptr );
     }
     *pos = ptr - env;
+#ifdef __APPLE__
+    add_macos_system_proxy( &env, pos, size );
+#endif
     return env;
 }
 
@@ -1869,7 +2086,7 @@ static void init_peb( RTL_USER_PROCESS_PARAMETERS *params, void *module )
     peb->ProcessParameters          = params;
     peb->OSMajorVersion             = 10;
     peb->OSMinorVersion             = 0;
-    peb->OSBuildNumber              = 19045;
+    peb->OSBuildNumber              = 22000;
     peb->OSPlatformId               = VER_PLATFORM_WIN32_NT;
     peb->ImageSubSystem             = main_image_info.SubSystemType;
     peb->ImageSubSystemMajorVersion = main_image_info.MajorSubsystemVersion;

@@ -26,6 +26,9 @@
 
 #include <pthread.h>
 #include <assert.h>
+#ifdef __APPLE__
+#include <CoreGraphics/CoreGraphics.h>
+#endif
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -6108,6 +6111,48 @@ static char *get_app_compat_flags( const WCHAR *appname )
     return compat_flags;
 }
 
+#ifdef __APPLE__
+UINT macos_default_dpi(void)
+{
+    HKEY hkey;
+    CGDisplayModeRef mode;
+    UINT dpi = USER_DEFAULT_SCREEN_DPI;
+
+    if ((hkey = reg_open_hkcu_key( "Software\\Wine\\Mac Driver" )))
+    {
+        WCHAR buffer[64];
+        if (!get_config_key( hkey, NULL, "RetinaMode", buffer, sizeof(buffer) ))
+        {
+            WCHAR ch = buffer[0];
+            if (ch == 'n' || ch == 'N' || ch == 'f' || ch == 'F' || ch == '0')
+            {
+                NtClose( hkey );
+                return USER_DEFAULT_SCREEN_DPI;
+            }
+        }
+        NtClose( hkey );
+    }
+
+    mode = CGDisplayCopyDisplayMode( CGMainDisplayID() );
+    if (mode)
+    {
+        size_t width = CGDisplayModeGetWidth( mode );
+        size_t pixel_width = CGDisplayModeGetPixelWidth( mode );
+        if (width > 0)
+        {
+            double scale = (double)pixel_width / (double)width;
+            long rounded = lround( 96.0 * scale );
+            if (rounded < 96) rounded = 96;
+            else if (rounded > 480) rounded = 480;
+            dpi = (UINT)rounded;
+        }
+        CGDisplayModeRelease( mode );
+    }
+
+    return dpi;
+}
+#endif
+
 void sysparams_init(void)
 {
     WCHAR buffer[MAX_PATH+16], *p, *appname;
@@ -6152,6 +6197,9 @@ void sysparams_init(void)
     config_key = reg_create_ascii_key( NULL, config_keyA, 0, NULL );
 
     get_dword_entry( (union sysparam_all_entry *)&entry_LOGPIXELS, 0, &system_dpi, 0 );
+#ifdef __APPLE__
+    if (!system_dpi) system_dpi = macos_default_dpi();
+#endif
     if (!system_dpi)  /* check fallback key */
     {
         if ((hkey = reg_open_ascii_key( config_key, "Software\\Fonts" )))
