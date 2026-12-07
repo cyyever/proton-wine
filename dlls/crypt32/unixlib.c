@@ -537,8 +537,8 @@ static void import_certs_from_file( int fd )
         else if (!strncmp(line, trailer, strlen(trailer)))
         {
             TRACE("end of certificate, adding cert\n");
+            if (in_cert && saved_cert.used && base64_to_cert( saved_cert.data )) num_certs++;
             in_cert = FALSE;
-            if (base64_to_cert( saved_cert.data )) num_certs++;
         }
         else if (in_cert) add_line_to_buffer(&saved_cert, line);
     }
