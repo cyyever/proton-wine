@@ -4163,13 +4163,10 @@ static void test_sync_reader_allocator(void)
     hr = IWMSyncReader2_GetStreamNumberForOutput(reader, 0, &stream_num);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
     hr = IWMSyncReader2_SetAllocateForStream(reader, stream_num, NULL);
-    todo_wine
     ok(hr == NS_E_INVALID_REQUEST, "Got hr %#lx.\n", hr);
     hr = IWMSyncReader2_SetAllocateForOutput(reader, 0, &callback.IWMReaderAllocatorEx_iface);
-    todo_wine
     ok(hr == NS_E_INVALID_REQUEST, "Got hr %#lx.\n", hr);
     hr = IWMSyncReader2_SetAllocateForOutput(reader, 1, NULL);
-    todo_wine
     ok(hr == NS_E_INVALID_REQUEST, "Got hr %#lx.\n", hr);
     hr = IWMSyncReader2_GetStreamNumberForOutput(reader, 0, &stream_num);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
@@ -4184,7 +4181,6 @@ static void test_sync_reader_allocator(void)
     hr = IWMSyncReader2_GetNextSample(reader, stream_num, &sample, &pts, &duration, &flags,
             &output_num, &stream_num);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
-    todo_wine
     ok(sample->lpVtbl == &buffer_vtbl, "Buffer vtbl didn't match.\n");
     INSSBuffer_Release(sample);
 
@@ -4193,7 +4189,6 @@ static void test_sync_reader_allocator(void)
     hr = IWMSyncReader2_GetNextSample(reader, stream_num, &sample, &pts, &duration, &flags,
             &output_num, &stream_num);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
-    todo_wine
     ok(sample->lpVtbl == &buffer_vtbl, "Unexpected buffer vtbl.\n");
     INSSBuffer_Release(sample);
 
