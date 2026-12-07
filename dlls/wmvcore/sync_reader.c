@@ -2255,8 +2255,11 @@ static void wm_stream_pull_video_frames(struct wm_stream *stream)
             QWORD pts = (info.flags & WINEDMO_DECODER_OUT_FLAG_HAS_PTS) && info.pts >= 0 ? (QWORD)info.pts : 0;
             QWORD dur = info.duration > 0 ? (QWORD)info.duration : default_dur;
             DWORD flags = wm_stream_take_flags(stream, (info.flags & WINEDMO_DECODER_OUT_FLAG_KEYFRAME) ? WM_SF_CLEANPOINT : 0);
-            flagon_wm_queue_push(stream->queue, buf, info.size, pts, dur, flags);
-            free(buf);
+            if (!flagon_wm_queue_push_owned(stream->queue, buf, info.size, pts, dur, flags))
+            {
+                free(buf);
+                break;
+            }
         }
     }
 }
@@ -2295,8 +2298,11 @@ static void wm_stream_pull_audio_frames(struct wm_stream *stream)
             int has_pts = (info.flags & WINEDMO_DECODER_OUT_FLAG_HAS_PTS) && info.pts >= 0;
             QWORD pts = has_pts ? (QWORD)info.pts : 0;
             DWORD flags = wm_stream_take_flags(stream, WM_SF_CLEANPOINT);
-            flagon_wm_queue_push_audio(stream->queue, buf, info.size, has_pts, pts, dur, flags);
-            free(buf);
+            if (!flagon_wm_queue_push_audio_owned(stream->queue, buf, info.size, has_pts, pts, dur, flags))
+            {
+                free(buf);
+                break;
+            }
         }
     }
 }
@@ -2328,8 +2334,11 @@ static void wm_stream_pull_resampler_frames(struct wm_stream *stream, QWORD base
         {
             QWORD dur = (QWORD)out_size * 10000000 / avg_bytes;
             DWORD flags = wm_stream_take_flags(stream, WM_SF_CLEANPOINT);
-            flagon_wm_queue_push(stream->queue, buf, out_size, cur_pts, dur, flags);
-            free(buf);
+            if (!flagon_wm_queue_push_owned(stream->queue, buf, out_size, cur_pts, dur, flags))
+            {
+                free(buf);
+                break;
+            }
             cur_pts += dur;
         }
         if (!remaining)
@@ -2363,9 +2372,10 @@ static void wm_stream_process_packet(struct wm_stream *stream, const BYTE *data,
                 BYTE *dst = malloc(dst_size ? dst_size : 1);
                 if (dst)
                 {
-                    if (!winedmo_video_converter_convert(stream->video_converter, data, size, dst, dst_size))
-                        flagon_wm_queue_push(stream->queue, dst, dst_size, qpts, qdur, wm_stream_take_flags(stream, flags));
-                    free(dst);
+                    if (winedmo_video_converter_convert(stream->video_converter, data, size, dst, dst_size) ||
+                        !flagon_wm_queue_push_owned(stream->queue, dst, dst_size, qpts, qdur,
+                            wm_stream_take_flags(stream, flags)))
+                        free(dst);
                 }
             }
             else
