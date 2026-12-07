@@ -445,12 +445,13 @@ static BOOL send_device(IMMDevice *device, GUID *guid,
 
 /* S_FALSE means the callback returned FALSE at some point
  * S_OK means the callback always returned TRUE */
-HRESULT enumerate_mmdevices(EDataFlow flow, GUID *guids,
+HRESULT enumerate_mmdevices(EDataFlow flow, GUID **ret_guids,
         LPDSENUMCALLBACKW cb, void *user)
 {
     IMMDeviceEnumerator *devenum;
     IMMDeviceCollection *coll;
     IMMDevice *defdev = NULL;
+    GUID *guids;
     UINT count, i, n;
     BOOL keep_going;
     HRESULT hr, init_hr;
@@ -475,11 +476,10 @@ HRESULT enumerate_mmdevices(EDataFlow flow, GUID *guids,
         return DS_OK;
     }
 
-    free(guids);
     if(count == 0){
         IMMDeviceCollection_Release(coll);
         release_mmdevenum(devenum, init_hr);
-        guids = NULL;
+        free(InterlockedExchangePointer((void **)ret_guids, NULL));
         return DS_OK;
     }
     guids = malloc((count + 1) * sizeof(GUID));
@@ -528,6 +528,9 @@ HRESULT enumerate_mmdevices(EDataFlow flow, GUID *guids,
 
     release_mmdevenum(devenum, init_hr);
 
+    /* Callbacks may enumerate recursively, so publish the array only after they finish. */
+    free(InterlockedExchangePointer((void **)ret_guids, guids));
+
     return keep_going ? S_OK : S_FALSE;
 }
 
@@ -559,7 +562,7 @@ HRESULT WINAPI DirectSoundEnumerateW(
 
     setup_dsound_options();
 
-    hr = enumerate_mmdevices(eRender, DSOUND_renderer_guids,
+    hr = enumerate_mmdevices(eRender, &DSOUND_renderer_guids,
             lpDSEnumCallback, lpContext);
     return SUCCEEDED(hr) ? DS_OK : hr;
 }
@@ -623,7 +626,7 @@ DirectSoundCaptureEnumerateW(
 
     setup_dsound_options();
 
-    hr = enumerate_mmdevices(eCapture, DSOUND_capture_guids,
+    hr = enumerate_mmdevices(eCapture, &DSOUND_capture_guids,
             lpDSEnumCallback, lpContext);
     return SUCCEEDED(hr) ? DS_OK : hr;
 }
