@@ -348,11 +348,14 @@ static inline void cleanup_tid_internal( int tid )
         auto next_group = group->active_next;
         if (group->tid == tid)
         {
-            while (group->nodes_head)
+            auto node = group->nodes_head;
+            while (node)
             {
-                auto node = group->nodes_head;
+                /* Removing the last node releases its group as well. */
+                auto next_node = node->group_next;
                 drop_regcount( (atomic_int *)get_valid_shm( node->shm_idx ) );
                 unlink_sem_node( node );
+                node = next_node;
             }
         }
         group = next_group;
