@@ -266,5 +266,5 @@ void setup_dsound_options(void);
 
 HRESULT get_mmdevice(EDataFlow flow, const GUID *tgt, IMMDevice **device);
 
-HRESULT enumerate_mmdevices(EDataFlow flow, GUID *guids,
+HRESULT enumerate_mmdevices(EDataFlow flow, GUID **ret_guids,
         LPDSENUMCALLBACKW cb, void *user);
