@@ -1078,10 +1078,9 @@ static HRESULT WINAPI stream_props_GetMediaType(IWMMediaProps *iface, WM_MEDIA_T
     TRACE("iface %p, mt %p, size %p.\n", iface, mt, size);
 
     EnterCriticalSection(&reader->cs);
-    if (stream->read_compressed)
-        ok = build_compressed_stream_mt(stream, &stream_mt);
-    else
-        ok = build_stream_output_mt(stream, &stream_mt);
+    /* Stream properties describe the file format, independently of the
+     * negotiated output format or whether samples are decoded. */
+    ok = build_compressed_stream_mt(stream, &stream_mt);
     LeaveCriticalSection(&reader->cs);
 
     if (!ok)
@@ -2566,6 +2565,7 @@ static HRESULT init_stream(struct wm_reader *reader)
         stream->index = count;
         stream->major_type = major;
         stream->selection = WMT_ON;
+        stream->discontinuity = TRUE;
         stream->codec_format = fmt;
         if (!(stream->queue = flagon_wm_queue_create()))
         {
@@ -3082,9 +3082,14 @@ static HRESULT WINAPI reader_GetNextSample(IWMSyncReader2 *iface,
             if (output_number) *output_number = stream_index;
             if (ret_stream_number) *ret_stream_number = stream_number;
         }
-        else if (ret_stream_number && stream_number)
+        else
         {
-            *ret_stream_number = stream_number;
+            /* WM readers report an unavailable sample, rather than exposing
+             * the allocator's HRESULT. The detached payload is released below. */
+            WARN("Failed to allocate sample of %u bytes, hr %#lx.\n", chunk.size, hr);
+            hr = NS_E_NO_MORE_SAMPLES;
+            if (ret_stream_number && stream_number)
+                *ret_stream_number = stream_number;
         }
 
         flagon_wm_chunk_free(&chunk);
