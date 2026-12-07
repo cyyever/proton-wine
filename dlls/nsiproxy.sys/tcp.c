@@ -386,6 +386,7 @@ static NTSTATUS tcp_conns_enumerate_all( UINT filter, struct nsi_tcp_conn_key *k
         }
     }
 
+    free( addr_scopes );
     free( connections );
     return STATUS_SUCCESS;
 }
