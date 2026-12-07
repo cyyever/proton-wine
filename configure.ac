@@ -943,7 +943,7 @@ case $host_os in
     AC_SUBST(APPLICATIONSERVICES_LIBS,"-framework ApplicationServices")
     AC_SUBST(CORESERVICES_LIBS,"-framework CoreServices")
     dnl Core Text descriptors require AppKit bridge initialization before use.
-    AC_SUBST(APPKIT_LIBS,"-Wl,-needed_framework,AppKit")
+    AC_SUBST(APPKIT_LIBS,["-Wl,-needed_framework,AppKit"])
     AC_SUBST(SECURITY_LIBS,"-framework Security -framework CoreFoundation")
     AC_SUBST(SYSTEMCONFIGURATION_LIBS,"-framework SystemConfiguration")
 
