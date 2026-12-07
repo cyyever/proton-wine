@@ -692,11 +692,6 @@ void msync_init(void)
     /* Generous default queue limit prevents sender-side mach_msg() stalls
      * under multi-threaded burst signaling while remaining bounded. */
     limits.mpl_qlimit = 1024;
-    if (getenv( "WINEMSYNC_QLIMIT" ))
-    {
-        int q = atoi( getenv( "WINEMSYNC_QLIMIT" ) );
-        if (q > 0) limits.mpl_qlimit = q;
-    }
 
     MACH_CHECK_ERROR( mach_port_set_attributes( mach_task_self(), receive_port, MACH_PORT_LIMITS_INFO,
                                                 (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT ),

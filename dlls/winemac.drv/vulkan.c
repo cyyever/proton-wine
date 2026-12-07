@@ -142,7 +142,11 @@ UINT macdrv_VulkanInit(UINT version, void *vulkan_handle, const struct vulkan_dr
         return STATUS_INVALID_PARAMETER;
     }
 
+#ifdef HAVE_STATIC_VULKAN
+    use_VK_EXT_metal_surface = TRUE;
+#else
     use_VK_EXT_metal_surface = !!dlsym(vulkan_handle, "vkCreateMetalSurfaceEXT");
+#endif
 
     *driver_funcs = &macdrv_vulkan_driver_funcs;
     return STATUS_SUCCESS;

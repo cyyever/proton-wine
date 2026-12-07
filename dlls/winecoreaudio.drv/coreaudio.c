@@ -247,19 +247,14 @@ static NTSTATUS unix_main_loop(void *args)
     return STATUS_SUCCESS;
 }
 
-/* Hide virtual audio devices (Steam Streaming, Teams, loopback, ...) from apps
- * by default. Some games hang forever enumerating them. Physical
- * (built-in/USB/Bluetooth) and aggregate devices are left untouched; set
- * FLAGON_HIDE_VIRTUAL_AUDIO=0 to disable. */
+/* Hide virtual audio devices (Steam Streaming, Teams, loopback, ...) from apps.
+ * Some games hang forever enumerating them; physical (built-in/USB/Bluetooth)
+ * and aggregate devices are left untouched. */
 static BOOL device_is_hidden_virtual(AudioDeviceID device)
 {
-    static int hide = -1;
     AudioObjectPropertyAddress addr;
     UInt32 transport, size;
     OSStatus sc;
-
-    if(hide == -1) { const char *e = getenv("FLAGON_HIDE_VIRTUAL_AUDIO"); hide = (!e || strcmp(e, "0") != 0) ? 1 : 0; }
-    if(!hide) return FALSE;
 
     addr.mSelector = kAudioDevicePropertyTransportType;
     addr.mScope = kAudioObjectPropertyScopeGlobal;

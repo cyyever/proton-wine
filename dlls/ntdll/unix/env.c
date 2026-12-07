@@ -998,13 +998,11 @@ static void append_raw_env_var( WCHAR **env, SIZE_T *pos, SIZE_T *size, const ch
 
 static void add_macos_system_proxy( WCHAR **env, SIZE_T *pos, SIZE_T *size )
 {
-    const char *no_sys_proxy = getenv( "WINE_NO_SYSTEM_PROXY" );
     CFDictionaryRef settings;
     CFURLRef target_url;
     CFArrayRef proxies;
     char proxy_url[320];
 
-    if (no_sys_proxy && !strcmp( no_sys_proxy, "1" )) return;
     if (getenv( "http_proxy" ) || getenv( "HTTP_PROXY" ) ||
         getenv( "https_proxy" ) || getenv( "HTTPS_PROXY" ))
         return;
