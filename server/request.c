@@ -364,9 +364,10 @@ void handle_shm_request( struct thread *thread, struct wine_rpc_slot *slot )
         if (current->reply_size && current->reply_data)
         {
             memcpy( slot->payload, current->reply_data, current->reply_size );
-            free( current->reply_data );
-            current->reply_data = NULL;
         }
+        /* A zero-length reply can still own an allocated buffer. */
+        free( current->reply_data );
+        current->reply_data = NULL;
         slot->rep_size = current->reply_size;
         memcpy( slot->rep_buf, &reply, sizeof(reply) );
         atomic_store_explicit( &slot->state, WINE_RPC_SLOT_REPLY_READY, memory_order_seq_cst );
