@@ -1433,7 +1433,7 @@ static void test_sync_reader_streaming(void)
     ok(!ref, "Got outstanding refcount %ld.\n", ref);
 
     ok(stream.refcount == 1, "Got outstanding refcount %ld.\n", stream.refcount);
-    todo_wine ok(stream.input_tid_changes == 1, "Changed thread %ld times.\n", stream.input_tid_changes);
+    ok(stream.input_tid_changes == 1, "Changed thread %ld times.\n", stream.input_tid_changes);
     CloseHandle(stream.file);
     ret = DeleteFileW(filename);
     ok(ret, "Failed to delete %s, error %lu.\n", debugstr_w(filename), GetLastError());
@@ -2035,12 +2035,12 @@ static void test_sync_reader_compressed_output(void)
         {
             ok(stream_num == 2, "Got %lu\n", (DWORD)stream_num);
             ok(sample_time == next_audio_time, "Expected %lu, got %lu\n", next_audio_time, (DWORD)sample_time);
-            todo_wine ok(sample_duration == 460000, "Got %lu\n", (DWORD)sample_duration);
+            ok(sample_duration == 460000, "Got %lu\n", (DWORD)sample_duration);
 
             if (audio_idx == 0)
-                todo_wine ok(flags == (WM_SF_CLEANPOINT|WM_SF_DISCONTINUITY), "Got %lu\n", flags);
+                ok(flags == (WM_SF_CLEANPOINT|WM_SF_DISCONTINUITY), "Got %lu\n", flags);
             else
-                todo_wine ok(flags == WM_SF_CLEANPOINT, "Got %lu\n", flags);
+                ok(flags == WM_SF_CLEANPOINT, "Got %lu\n", flags);
             ok(bytes_count == 743, "Got %lu\n", bytes_count);
 
             audio_idx++;
