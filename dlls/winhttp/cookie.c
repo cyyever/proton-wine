@@ -265,7 +265,7 @@ BOOL set_cookies( struct request *request, const WCHAR *cookies )
     BOOL ret = FALSE;
     WCHAR *buffer, *p;
     WCHAR *cookie_domain = NULL, *cookie_path = NULL;
-    struct attr *attr, *domain = NULL, *path = NULL;
+    struct attr *attr;
     struct session *session = request->connect->session;
     struct cookie *cookie;
     int len, used;
@@ -287,19 +287,21 @@ BOOL set_cookies( struct request *request, const WCHAR *cookies )
     {
         if (!wcsicmp( attr->name, L"domain" ))
         {
-            domain = attr;
+            free( cookie_domain );
             cookie_domain = attr->value;
+            attr->value = NULL;
         }
         else if (!wcsicmp( attr->name, L"path" ))
         {
-            path = attr;
+            free( cookie_path );
             cookie_path = attr->value;
+            attr->value = NULL;
         }
         else
         {
             FIXME( "unhandled attribute %s\n", debugstr_w(attr->name) );
-            free_attr( attr );
         }
+        free_attr( attr );
         len -= used;
         p += used;
     }
@@ -311,10 +313,8 @@ BOOL set_cookies( struct request *request, const WCHAR *cookies )
 
 end:
     if (!ret) free_cookie( cookie );
-    if (domain) free_attr( domain );
-    else free( cookie_domain );
-    if (path) free_attr( path );
-    else free( cookie_path );
+    free( cookie_domain );
+    free( cookie_path );
     free( buffer );
     return ret;
 }
