@@ -277,7 +277,7 @@ static inline enum loadorder get_env_load_order( const WCHAR *module )
  * lookup. Returns LO_INVALID when `basename` is not in `names`, so the caller
  * falls through to the normal resolution.
  *
- * A bottle's DllOverrides outlive whatever wrote them -- an old Whisky that
+ * A bottle's DllOverrides outlive whatever wrote them -- an older launcher that
  * dropped DXVK into a game directory as *native*, winetricks, a game's own
  * installer -- so for the modules this fork ships or must keep out, the
  * registry cannot be allowed the last word. WINEDLLOVERRIDES still wins: it is
@@ -619,7 +619,7 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name )
     }
 
     /* The fork's D3D/Vulkan builtins, resolved before any registry lookup. A
-     * bottle's DllOverrides outlive whatever wrote them — an old Whisky that
+     * bottle's DllOverrides outlive whatever wrote them — an older launcher that
      * dropped DXVK into a game directory as *native*, winetricks, a game's own
      * installer — and this tree ships those same modules as builtins, carrying
      * the "Wine builtin DLL" signature. A stale "d3d9"="native" therefore does

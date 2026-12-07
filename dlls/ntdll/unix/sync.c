@@ -2547,14 +2547,14 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
             static int mach_sleep_mode = -1;
             if (mach_sleep_mode == -1)
             {
-                const char *no_mach = getenv( "WHISKY_NO_MACH_SLEEP" );
-                const char *do_yield = getenv( "WHISKY_MACH_SLEEP_YIELD" );
-                const char *dbg = getenv( "WHISKY_SCHED_DEBUG" );
+                const char *no_mach = getenv( "FLAGON_NO_MACH_SLEEP" );
+                const char *do_yield = getenv( "FLAGON_MACH_SLEEP_YIELD" );
+                const char *dbg = getenv( "FLAGON_SCHED_DEBUG" );
                 if (no_mach && atoi( no_mach )) mach_sleep_mode = 1;
                 else if (do_yield && atoi( do_yield )) mach_sleep_mode = 2;
                 else mach_sleep_mode = 0;
                 if (dbg && atoi( dbg ))
-                    fprintf( stderr, "[whisky-sched] NtDelayExecution mode=%s\n",
+                    fprintf( stderr, "[flagon-sched] NtDelayExecution mode=%s\n",
                              mach_sleep_mode == 1 ? "select+yield" :
                              mach_sleep_mode == 2 ? "mach+yield" : "mach" );
             }
