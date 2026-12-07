@@ -287,6 +287,7 @@ struct wm_stream
     BOOL eos;
     BOOL draining;
     BOOL discontinuity;
+    BOOL allocation_started;
 
     /* Compressed / container stream info */
     union winedmo_format *codec_format;
@@ -3046,8 +3047,14 @@ static HRESULT WINAPI reader_GetNextSample(IWMSyncReader2 *iface,
         }
 
         detach_res = flagon_wm_queue_detach_head(ready->queue, max_chunk, block_align, &chunk);
-        if (detach_res == 1 && allocator)
-            IWMReaderAllocatorEx_AddRef(allocator);
+        if (detach_res == 1)
+        {
+            /* Freeze allocator selection before the unlocked callback can
+             * reenter the reader. A new Open creates fresh stream state. */
+            ready->allocation_started = TRUE;
+            if (allocator)
+                IWMReaderAllocatorEx_AddRef(allocator);
+        }
         LeaveCriticalSection(&reader->cs);
 
         if (detach_res != 1)
@@ -3763,6 +3770,12 @@ static HRESULT WINAPI reader_SetAllocateForOutput(IWMSyncReader2 *iface, DWORD o
         return E_INVALIDARG;
     }
 
+    if (stream->allocation_started)
+    {
+        LeaveCriticalSection(&reader->cs);
+        return NS_E_INVALID_REQUEST;
+    }
+
     if (stream->output_allocator)
         IWMReaderAllocatorEx_Release(stream->output_allocator);
     if ((stream->output_allocator = allocator))
@@ -3810,6 +3823,12 @@ static HRESULT WINAPI reader_SetAllocateForStream(IWMSyncReader2 *iface, DWORD s
     {
         LeaveCriticalSection(&reader->cs);
         return E_INVALIDARG;
+    }
+
+    if (stream->allocation_started)
+    {
+        LeaveCriticalSection(&reader->cs);
+        return NS_E_INVALID_REQUEST;
     }
 
     if (stream->stream_allocator)
