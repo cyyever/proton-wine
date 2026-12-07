@@ -1147,6 +1147,7 @@ BOOL WINAPI CredReadA(LPCSTR TargetName, DWORD Type, DWORD Flags, PCREDENTIALA *
     *Credential = malloc(len);
     if (!*Credential)
     {
+        CredFree(CredentialW);
         SetLastError(ERROR_OUTOFMEMORY);
         return FALSE;
     }
@@ -1304,6 +1305,7 @@ BOOL WINAPI CredReadW(LPCWSTR TargetName, DWORD Type, DWORD Flags, PCREDENTIALW 
     if (ret != ERROR_SUCCESS)
     {
         TRACE("credentials for target name %s not found\n", debugstr_w(TargetName));
+        RegCloseKey(hkeyMgr);
         SetLastError(ERROR_NOT_FOUND);
         return FALSE;
     }
@@ -1318,6 +1320,7 @@ BOOL WINAPI CredReadW(LPCWSTR TargetName, DWORD Type, DWORD Flags, PCREDENTIALW 
             len = sizeof(**Credential);
             ret = registry_read_credential(hkeyCred, *Credential, key_data,
                                            (char *)(*Credential + 1), &len);
+            if (ret != ERROR_SUCCESS) free(*Credential);
         }
         else
             ret = ERROR_OUTOFMEMORY;
