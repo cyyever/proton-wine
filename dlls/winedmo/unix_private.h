@@ -42,11 +42,6 @@ typedef struct AVRational AVRational;
 #include "unixlib.h"
 #include "wine/debug.h"
 
-/* media-converter/demuxer.c */
-extern void mediaconv_demuxer_init(void);
-extern void mediaconv_demuxer_exit(void);
-extern int mediaconv_demuxer_open( AVFormatContext **ctx, struct stream_context *context );
-
 /* libavcodec/pcm_byte_order_reverse_bsf.c */
 #ifdef HAVE_FFMPEG
 extern enum AVCodecID pcm_byte_order_reverse_codec_id( enum AVCodecID codec_id );
