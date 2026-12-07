@@ -43,18 +43,23 @@ WINE_DEFAULT_DEBUG_CHANNEL(setupapi);
 #ifdef __i386__
 static const WCHAR pe_dir[] = L"\\i386-windows";
 static const char current_arch[] = "x86";
+static const WORD current_machine = IMAGE_FILE_MACHINE_I386;
 #elif defined __x86_64__
 static const WCHAR pe_dir[] = L"\\x86_64-windows";
 static const char current_arch[] = "amd64";
+static const WORD current_machine = IMAGE_FILE_MACHINE_AMD64;
 #elif defined __arm__
 static const WCHAR pe_dir[] = L"\\arm-windows";
 static const char current_arch[] = "arm";
+static const WORD current_machine = IMAGE_FILE_MACHINE_ARMNT;
 #elif defined __aarch64__
 static const WCHAR pe_dir[] = L"\\aarch64-windows";
 static const char current_arch[] = "arm64";
+static const WORD current_machine = IMAGE_FILE_MACHINE_ARM64;
 #else
 static const WCHAR pe_dir[] = L"";
 static const char current_arch[] = "none";
+static const WORD current_machine = IMAGE_FILE_MACHINE_UNKNOWN;
 #endif
 
 static const char builtin_signature[] = "Wine builtin DLL";
@@ -203,6 +208,26 @@ static void extract_16bit_image( IMAGE_NT_HEADERS *nt, void **data, SIZE_T *size
     }
 }
 
+/* Install the bundled shader compiler without changing its native PE bytes. */
+static BOOL is_native_runtime_dll( const WCHAR *name )
+{
+    const WCHAR *path = _wgetenv( L"WINEDLLDIR0" );
+    SIZE_T len;
+
+    if (!path || _wgetenv( L"WINEBUILDDIR" )) return FALSE;
+    /* Wildcard enumeration uses the Win32 spelling of the same NT path. */
+    if (!wcsncmp( name, L"\\\\?\\", 4 ) && !wcsncmp( path, L"\\??\\", 4 ))
+    {
+        name += 4;
+        path += 4;
+    }
+    len = wcslen( path );
+    if (wcsnicmp( name, path, len )) return FALSE;
+    name += len;
+    if (wcsnicmp( name, pe_dir, ARRAY_SIZE(pe_dir) - 1 )) return FALSE;
+    return !wcsicmp( name + ARRAY_SIZE(pe_dir) - 1, L"\\d3dcompiler_47.dll" );
+}
+
 /* read in the contents of a file into the global file buffer */
 /* return 1 on success, 0 on nonexistent file, -1 on other error */
 static int read_file( const WCHAR *name, void **data, SIZE_T *size )
@@ -212,6 +237,7 @@ static int read_file( const WCHAR *name, void **data, SIZE_T *size )
     size_t header_size;
     IMAGE_DOS_HEADER *dos;
     IMAGE_NT_HEADERS *nt;
+    BOOL native;
     const size_t min_size = sizeof(*dos) + 32 +
         FIELD_OFFSET( IMAGE_NT_HEADERS, OptionalHeader.MajorLinkerVersion );
 
@@ -234,12 +260,18 @@ static int read_file( const WCHAR *name, void **data, SIZE_T *size )
     if (read( fd, file_buffer, header_size ) != header_size) goto done;
     dos = file_buffer;
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) goto done;
-    if (dos->e_lfanew < sizeof(*dos) + 32) goto done;
-    if (memcmp( dos + 1, builtin_signature, strlen(builtin_signature) + 1 ) &&
-        memcmp( dos + 1, fakedll_signature, strlen(fakedll_signature) + 1 )) goto done;
-    if (dos->e_lfanew + FIELD_OFFSET(IMAGE_NT_HEADERS,OptionalHeader.MajorLinkerVersion) > header_size)
+    if (dos->e_lfanew < (LONG)sizeof(*dos) + 32) goto done;
+    native = memcmp( dos + 1, builtin_signature, strlen(builtin_signature) + 1 ) &&
+             memcmp( dos + 1, fakedll_signature, strlen(fakedll_signature) + 1 );
+    if (native && !is_native_runtime_dll( name )) goto done;
+    if ((SIZE_T)dos->e_lfanew > header_size - FIELD_OFFSET(IMAGE_NT_HEADERS,OptionalHeader.MajorLinkerVersion))
         goto done;
     nt = (IMAGE_NT_HEADERS *)((char *)file_buffer + dos->e_lfanew);
+    if (native && (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != current_machine))
+    {
+        ret = 0;
+        goto done;
+    }
     if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC)
     {
         /* wrong 32/64 type, pretend it doesn't exist */
