@@ -4651,7 +4651,7 @@ struct x87jit_module_stats_abi
 
 static void maybe_accelerate_x87_main_module( void *image_base )
 {
-    static const WCHAR dll_suffix[] = L"\\whisky_x87jit.dll";
+    static const WCHAR dll_suffix[] = L"\\flagon_x87jit.dll";
     ANSI_STRING proc_name = RTL_CONSTANT_STRING( "x87jit_accelerate_module" );
     int (CDECL *accelerate)( void *, const void *, struct x87jit_module_stats_abi * );
     struct x87jit_module_stats_abi stats = { 0 };
@@ -4661,7 +4661,7 @@ static void maybe_accelerate_x87_main_module( void *image_base )
     void *proc = NULL;
     DWORD i;
 
-    if (get_env( L"WHISKY_X87_JIT", env_str, sizeof(env_str) ) && env_str[0] == L'0') return;
+    if (get_env( L"FLAGON_X87_JIT", env_str, sizeof(env_str) ) && env_str[0] == L'0') return;
     for (i = 0; !mod; i++)
     {
         swprintf( var_name, ARRAY_SIZE(var_name), L"WINEDLLDIR%u", i );

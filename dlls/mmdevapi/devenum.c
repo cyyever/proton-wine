@@ -788,7 +788,7 @@ HRESULT load_devices_from_reg(void)
 
     /* Keep the property-store keys initialized even when cached devices are
      * hidden. Live devices still need these keys for their properties. */
-    const char *hide_virtual = getenv("WHISKY_HIDE_VIRTUAL_AUDIO");
+    const char *hide_virtual = getenv("FLAGON_HIDE_VIRTUAL_AUDIO");
     if (!hide_virtual || strcmp(hide_virtual, "0") != 0)
         return S_OK;
 
