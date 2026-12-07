@@ -313,7 +313,11 @@ static NTSTATUS fill_credential( SecKeychainItemRef item, BOOL require_password,
     }
 
     if (cred) cred->blob_offset = cred->blob_size = 0;
-    str = cred_umbstowcs( cred_blob, cred_blob_len, &len );
+    if (!(str = cred_umbstowcs( cred_blob, cred_blob_len, &len )))
+    {
+        SecKeychainItemFreeAttributesAndData( attr_list, cred_blob );
+        return STATUS_NO_MEMORY;
+    }
     size = len * sizeof(WCHAR);
     if (cred && *retlen + size <= buflen)
     {

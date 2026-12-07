@@ -1127,7 +1127,7 @@ NTSTATUS WINAPI NtGdiDdDDICreateAllocation2( D3DKMT_CREATEALLOCATION *params )
     D3DKMT_CREATESTANDARDALLOCATION *standard;
     struct d3dkmt_resource *resource = NULL;
     D3DDDI_ALLOCATIONINFO *alloc_info;
-    struct d3dkmt_object *allocation;
+    struct d3dkmt_object *allocation = NULL;
     struct d3dkmt_device *device;
     NTSTATUS status;
 
@@ -1181,6 +1181,7 @@ NTSTATUS WINAPI NtGdiDdDDICreateAllocation2( D3DKMT_CREATEALLOCATION *params )
     return STATUS_SUCCESS;
 
 failed:
+    if (allocation) d3dkmt_object_free( allocation );
     if (resource) d3dkmt_object_free( &resource->obj );
     return status;
 }
@@ -1254,7 +1255,7 @@ NTSTATUS WINAPI NtGdiDdDDIDestroyAllocation( const D3DKMT_DESTROYALLOCATION *par
  */
 NTSTATUS WINAPI NtGdiDdDDIOpenResource( D3DKMT_OPENRESOURCE *params )
 {
-    struct d3dkmt_object *device, *allocation;
+    struct d3dkmt_object *device, *allocation = NULL;
     D3DDDI_OPENALLOCATIONINFO *alloc_info;
     struct d3dkmt_resource *resource;
     UINT runtime_size;
@@ -1288,6 +1289,7 @@ NTSTATUS WINAPI NtGdiDdDDIOpenResource( D3DKMT_OPENRESOURCE *params )
     return STATUS_SUCCESS;
 
 failed:
+    if (allocation) d3dkmt_object_free( allocation );
     d3dkmt_object_free( &resource->obj );
     return status;
 }
@@ -1297,7 +1299,7 @@ failed:
  */
 NTSTATUS WINAPI NtGdiDdDDIOpenResource2( D3DKMT_OPENRESOURCE *params )
 {
-    struct d3dkmt_object *device, *allocation;
+    struct d3dkmt_object *device, *allocation = NULL;
     D3DDDI_OPENALLOCATIONINFO2 *alloc_info;
     struct d3dkmt_resource *resource;
     UINT runtime_size;
@@ -1331,6 +1333,7 @@ NTSTATUS WINAPI NtGdiDdDDIOpenResource2( D3DKMT_OPENRESOURCE *params )
     return STATUS_SUCCESS;
 
 failed:
+    if (allocation) d3dkmt_object_free( allocation );
     d3dkmt_object_free( &resource->obj );
     return status;
 }
