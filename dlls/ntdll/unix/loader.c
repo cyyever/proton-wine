@@ -121,6 +121,7 @@ static void fatal_error( const char *err, ... ) __attribute__((noreturn, format(
 static const char *bin_dir;
 static const char *dll_dir;
 static const char *ntdll_dir;
+static const char *bundle_contents;
 static const char *alt_build_dir;
 static SIZE_T dll_path_maxlen;
 
@@ -441,8 +442,24 @@ static void init_paths(void)
         wineloader = build_path( build_dir, "loader/wine" );
         alt_build_dir = realpath_dirname( build_path( build_dir, "loader-wow64" ));
     }
+#ifdef __APPLE__
+    else if ((bundle_contents = remove_tail( ntdll_dir, "/Frameworks" )) &&
+             strlen( bundle_contents ) >= sizeof("/Contents") - 1 &&
+             !strcmp( bundle_contents + strlen(bundle_contents) - (sizeof("/Contents") - 1), "/Contents" ))
+    {
+        dll_dir = build_path( bundle_contents, "Resources/Wine" );
+        bin_dir = build_path( bundle_contents, "Helpers" );
+        data_dir = build_path( dll_dir, "share/wine" );
+        wineloader = build_path( bundle_contents, "MacOS/wine" );
+        /* Do not load stale user/system ICDs alongside the bundled driver.
+         * Explicit Vulkan driver overrides remain available for diagnostics. */
+        setenv( "VK_LOADER_SEARCH_ONLY_IN_BUNDLE", "1", 0 );
+    }
+#endif
     else
     {
+        free( (char *)bundle_contents );
+        bundle_contents = NULL;
         if (!(dll_dir = remove_tail( ntdll_dir, get_so_dir(current_machine) ))) dll_dir = ntdll_dir;
         bin_dir = build_relative_path( dll_dir, LIBDIR "/wine", BINDIR );
         data_dir = build_relative_path( dll_dir, LIBDIR "/wine", DATADIR "/wine" );
@@ -477,6 +494,9 @@ char *get_alternate_wineloader( WORD machine )
     const char *arch;
     BOOL force_wow64 = (arch = getenv( "WINEARCH" )) && !strcmp( arch, "wow64" );
     char *ret = NULL;
+
+    /* The bundle has one native loader; it also hosts the WoW64 PE modules. */
+    if (bundle_contents) return NULL;
 
     if (is_win64)
     {
@@ -1552,6 +1572,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
             pe_build_dir = alt_build_dir;
         maxlen = max( strlen(build_dir), strlen(pe_build_dir) ) + sizeof("/programs/") + len;
     }
+    if (bundle_contents) maxlen = max( maxlen, strlen(ntdll_dir) + 1 );
     maxlen = max( maxlen, dll_path_maxlen + 1 ) + len + sizeof("/aarch64-windows") + sizeof(".so");
 
     if (!(file = malloc( maxlen ))) return STATUS_NO_MEMORY;
@@ -1610,8 +1631,13 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
                                        load_machine, prefer_native, offset );
         /* use so dir for unix lib */
         ptr = file + pos;
-        ptr = prepend( ptr, so_dir, strlen(so_dir) );
-        ptr = prepend( ptr, dll_paths[i], strlen(dll_paths[i]) );
+        if (bundle_contents && dll_paths[i] == dll_dir)
+            ptr = prepend( ptr, ntdll_dir, strlen(ntdll_dir) );
+        else
+        {
+            ptr = prepend( ptr, so_dir, strlen(so_dir) );
+            ptr = prepend( ptr, dll_paths[i], strlen(dll_paths[i]) );
+        }
         if (status != STATUS_DLL_NOT_FOUND) goto done;
         status = open_builtin_so_file( ptr, &attr, module, image_info,
                                        search_machine, load_machine, prefer_native );
@@ -1723,6 +1749,7 @@ NTSTATUS load_unixlib_by_name( const UNICODE_STRING *nt_name, void **handle_ret 
     }
 
     if (build_dir) maxlen = strlen(build_dir) + sizeof("/dlls/") + len;
+    if (bundle_contents) maxlen = max( maxlen, strlen(ntdll_dir) + 1 );
     maxlen = max( maxlen, dll_path_maxlen + 1 ) + len + sizeof("/aarch64-unix") + sizeof(".so");
 
     if (!(file = malloc( maxlen ))) return STATUS_NO_MEMORY;
@@ -1748,6 +1775,11 @@ NTSTATUS load_unixlib_by_name( const UNICODE_STRING *nt_name, void **handle_ret 
     }
 
     strcpy( ext, ".so" );
+    if (bundle_contents)
+    {
+        ptr = prepend( file + pos, ntdll_dir, strlen(ntdll_dir) );
+        if ((handle = dlopen( ptr, RTLD_NOW ))) goto done;
+    }
     for (i = 0; dll_paths[i]; i++)
     {
         ptr = prepend( file + pos, so_dir, strlen(so_dir) );

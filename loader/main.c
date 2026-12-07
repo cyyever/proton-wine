@@ -174,7 +174,21 @@ static void *try_dlopen( const char *argv0 )
 #ifdef __APPLE__
     else if ((p = remove_tail( dir, "/Contents/MacOS" )))
     {
-        char *slash = strrchr( p, '/' );
+        char *slash;
+
+        /* A self-contained runtime keeps native code in the bundle's Frameworks. */
+        path = build_path( p, "Contents/Frameworks/ntdll.so" );
+        if ((handle = dlopen( path, RTLD_NOW )))
+        {
+            free( p );
+            free( dir );
+            free( path );
+            return handle;
+        }
+        free( path );
+
+        /* Keep the older Game.app wrapper around a normal Wine install working. */
+        slash = strrchr( p, '/' );
         if (slash && slash != p)
         {
             *slash = 0;
