@@ -405,6 +405,7 @@ static void set_home_dir(void)
     }
     if ((p = strrchr( name, '/' ))) name = p + 1;
     if ((p = strrchr( name, '\\' ))) name = p + 1;
+    if (!home) fatal_error( "could not determine your home directory\n" );
     home_dir = strdup( home );
     user_name = strdup( name );
 }
