@@ -271,13 +271,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
             if (!enable_app_nap)
             {
-                const char *no_lc = getenv("FLAGON_NO_LATENCY_CRITICAL");
-                const char *dbg = getenv("FLAGON_SCHED_DEBUG");
-                NSActivityOptions opts = NSActivityUserInitiatedAllowingIdleSystemSleep;
-                if (!(no_lc && atoi(no_lc)))
-                    opts |= NSActivityLatencyCritical;
-                if (dbg && atoi(dbg))
-                    fprintf(stderr, "[flagon-sched] NSActivityOptions=0x%llx\n", (unsigned long long)opts);
+                NSActivityOptions opts = NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
                 [[[NSProcessInfo processInfo] beginActivityWithOptions:opts
                                                                 reason:@"Running Windows program"] retain]; // intentional leak
             }

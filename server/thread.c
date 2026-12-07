@@ -383,19 +383,6 @@ static void apply_thread_priority( struct thread *thread )
                            THREAD_TIME_CONSTRAINT_POLICY_COUNT );
     }
     mach_port_deallocate( mach_task_self(), thread_port );
-    {
-        static int sched_dbg = -1;
-        if (sched_dbg == -1)
-        {
-            const char *e = getenv( "FLAGON_SCHED_DEBUG" );
-            sched_dbg = (e && atoi( e )) ? 1 : 0;
-        }
-        if (sched_dbg)
-            fprintf( stderr, "[flagon-sched-srv] tid=%04x unix_pid=%d unix_tid=%d base=%d prio=%d eff=%d tqos=%d lqos=%d imp=%d ts=%d\n",
-                     thread->id, thread->unix_pid, thread->unix_tid, thread->base_priority, thread->priority,
-                     effective_priority, throughput_qos, latency_qos, thread_precedence_policy.importance,
-                     thread_extended_policy.timeshare );
-    }
 }
 
 #else

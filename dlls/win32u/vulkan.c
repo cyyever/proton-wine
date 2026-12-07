@@ -4873,12 +4873,15 @@ static void vulkan_init_once(void)
     const char *env = getenv( "WINE_DISABLE_FULLSCREEN_HACK" );
     fshack_enabled = !env || !atoi( env );
 
-#ifdef SONAME_LIBVULKAN
+#ifdef HAVE_STATIC_VULKAN
+    extern PFN_vkVoidFunction vkGetInstanceProcAddr( VkInstance, const char * );
+    extern PFN_vkVoidFunction vkGetDeviceProcAddr( VkDevice, const char * );
+    vulkan_handle = (void *)1;
+    p_vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+    p_vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+#elif defined(SONAME_LIBVULKAN)
     vulkan_handle = dlopen( SONAME_LIBVULKAN, RTLD_NOW );
     if (!vulkan_handle) ERR( "Failed to load %s\n", SONAME_LIBVULKAN );
-#else
-    ERR( "Wine was built without Vulkan support.\n" );
-#endif
     if (!vulkan_handle) return;
 
 #define LOAD_FUNCPTR( f )                                                                          \
@@ -4893,6 +4896,10 @@ static void vulkan_init_once(void)
     LOAD_FUNCPTR( vkGetDeviceProcAddr );
     LOAD_FUNCPTR( vkGetInstanceProcAddr );
 #undef LOAD_FUNCPTR
+#else
+    ERR( "Wine was built without Vulkan support.\n" );
+    return;
+#endif
 
     driver_funcs = &lazydrv_funcs;
     vulkan_funcs.p_vkGetInstanceProcAddr = p_vkGetInstanceProcAddr;

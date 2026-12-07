@@ -2009,6 +2009,7 @@ WINE_NOTICE_WITH(vosk,[test x$ac_cv_lib_soname_vosk = x],
                  [libvosk ${notice_platform}development files not found, speech recognition won't be supported.])
 
 dnl *** Check for Vulkan ***
+AC_SUBST(STATIC_VULKAN_LIBS,"")
 if test "x$with_vulkan" != "xno"
 then
     WINE_CHECK_SONAME(vulkan, vkGetInstanceProcAddr)
@@ -2016,8 +2017,18 @@ then
     then
         WINE_CHECK_SONAME(MoltenVK, vkGetInstanceProcAddr, [AC_DEFINE_UNQUOTED(SONAME_LIBVULKAN,["$ac_cv_lib_soname_MoltenVK"])])
     fi
+    if test "x$ac_cv_lib_soname_vulkan" = "x" -a "x$ac_cv_lib_soname_MoltenVK" = "x"
+    then
+        ac_save_LIBS=$LIBS
+        LIBS="-lvulkan -framework CoreFoundation $LIBS"
+        AC_LINK_IFELSE([AC_LANG_CALL([], [vkGetInstanceProcAddr])],
+            [AC_DEFINE(HAVE_STATIC_VULKAN, 1, [Define if libvulkan is linked statically])
+             STATIC_VULKAN_LIBS="-Wl,-hidden-lvulkan -framework CoreFoundation"],
+            [])
+        LIBS=$ac_save_LIBS
+    fi
 fi
-WINE_NOTICE_WITH(vulkan,[test "x$ac_cv_lib_soname_vulkan" = "x" -a "x$ac_cv_lib_soname_MoltenVK" = "x"],
+WINE_NOTICE_WITH(vulkan,[test "x$ac_cv_lib_soname_vulkan" = "x" -a "x$ac_cv_lib_soname_MoltenVK" = "x" -a "x$STATIC_VULKAN_LIBS" = "x"],
                  [libvulkan and libMoltenVK ${notice_platform}development files not found, Vulkan won't be supported.])
 
 dnl **** Check for gcrypt ****

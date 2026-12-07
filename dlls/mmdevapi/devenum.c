@@ -763,10 +763,8 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
 
 HRESULT load_devices_from_reg(void)
 {
-    DWORD i = 0;
-    HKEY root, cur;
+    HKEY root;
     LONG ret;
-    DWORD curflow;
 
     ret = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
             L"Software\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio", 0, NULL, 0,
@@ -776,8 +774,6 @@ HRESULT load_devices_from_reg(void)
     if (ret == ERROR_SUCCESS)
         ret = RegCreateKeyExW(root, L"Render", 0, NULL, 0, KEY_READ|KEY_WRITE|KEY_WOW64_64KEY, NULL, &key_render, NULL);
     RegCloseKey(root);
-    cur = key_capture;
-    curflow = eCapture;
     if (ret != ERROR_SUCCESS)
     {
         RegCloseKey(key_capture);
@@ -786,66 +782,7 @@ HRESULT load_devices_from_reg(void)
         return E_FAIL;
     }
 
-    /* Keep the property-store keys initialized even when cached devices are
-     * hidden. Live devices still need these keys for their properties. */
-    const char *hide_virtual = getenv("FLAGON_HIDE_VIRTUAL_AUDIO");
-    if (!hide_virtual || strcmp(hide_virtual, "0") != 0)
-        return S_OK;
-
-    do {
-        WCHAR guidvalue[39];
-        GUID guid;
-        DWORD len;
-        PROPVARIANT pv = { VT_EMPTY };
-
-        len = ARRAY_SIZE(guidvalue);
-        ret = RegEnumKeyExW(cur, i++, guidvalue, &len, NULL, NULL, NULL, NULL);
-        if (ret == ERROR_NO_MORE_ITEMS)
-        {
-            if (cur == key_capture)
-            {
-                cur = key_render;
-                curflow = eRender;
-                i = 0;
-                continue;
-            }
-            break;
-        }
-        if (ret != ERROR_SUCCESS)
-            continue;
-        if (SUCCEEDED(CLSIDFromString(guidvalue, &guid)))
-        {
-            WCHAR *driver_id = NULL;
-            DWORD size = 0;
-
-            /* MMDevice_Create derives the friendly name from the driver id as
-             * "Speakers (%s)". Seeding it from that name instead fed the
-             * derivation its own output, so every enumeration of a device that
-             * is no longer present wrapped the stored name in another layer --
-             * unboundedly, and persisted. Prefer the id kept for this purpose;
-             * fall back to the interface friendly name, which is the id
-             * undecorated, for keys written before it existed. Doing so also
-             * writes DriverId, so a bottle converges after one enumeration. */
-            if (!RegGetValueW(cur, guidvalue, L"DriverId", RRF_RT_REG_SZ, NULL, NULL, &size)
-                && (driver_id = malloc(size))
-                && !RegGetValueW(cur, guidvalue, L"DriverId", RRF_RT_REG_SZ, NULL,
-                                 driver_id, &size))
-            {
-                MMDevice_Create(driver_id, &guid, curflow,
-                        DEVICE_STATE_NOTPRESENT, FALSE);
-            }
-            else if (SUCCEEDED(MMDevice_GetPropValue(&guid, curflow,
-                        (const PROPERTYKEY*)&DEVPKEY_DeviceInterface_FriendlyName, &pv))
-                     && pv.vt == VT_LPWSTR)
-            {
-                MMDevice_Create(pv.pwszVal, &guid, curflow,
-                        DEVICE_STATE_NOTPRESENT, FALSE);
-                CoTaskMemFree(pv.pwszVal);
-            }
-            free(driver_id);
-        }
-    } while (1);
-
+    /* Keep the property-store keys initialized; cached NOTPRESENT devices are skipped. */
     return S_OK;
 }
 
