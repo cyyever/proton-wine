@@ -4649,41 +4649,93 @@ struct x87jit_module_stats_abi
     SIZE_T code_bytes_used;
 };
 
+extern int CDECL x87jit_accelerate_module( void *module_base, const void *opts,
+                                           struct x87jit_module_stats_abi *stats );
+
+void * CDECL x87jit_os_malloc( SIZE_T n )
+{
+    return RtlAllocateHeap( GetProcessHeap(), 0, n );
+}
+
+void * CDECL x87jit_os_calloc( SIZE_T count, SIZE_T size )
+{
+    if (size && count > ~(SIZE_T)0 / size) return NULL;
+    return RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, count * size );
+}
+
+void CDECL x87jit_os_free( void *p )
+{
+    if (p) RtlFreeHeap( GetProcessHeap(), 0, p );
+}
+
+void * CDECL x87jit_os_vm_alloc( SIZE_T size )
+{
+    void *base = NULL;
+    SIZE_T region = size;
+    if (NtAllocateVirtualMemory( NtCurrentProcess(), &base, 0, &region,
+                                 MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE ) != STATUS_SUCCESS)
+        return NULL;
+    return base;
+}
+
+void CDECL x87jit_os_vm_free( void *ptr )
+{
+    void *base = ptr;
+    SIZE_T region = 0;
+    if (base) NtFreeVirtualMemory( NtCurrentProcess(), &base, &region, MEM_RELEASE );
+}
+
+BOOL CDECL x87jit_os_vm_protect( void *ptr, SIZE_T size, ULONG prot, ULONG *old_prot )
+{
+    void *base = ptr;
+    SIZE_T region = size;
+    ULONG old = 0;
+    NTSTATUS st = NtProtectVirtualMemory( NtCurrentProcess(), &base, &region, prot, &old );
+    if (old_prot) *old_prot = old;
+    return st == STATUS_SUCCESS;
+}
+
+BOOL CDECL x87jit_os_flush_icache( void *ptr, SIZE_T size )
+{
+    return NtFlushInstructionCache( NtCurrentProcess(), ptr, size ) == STATUS_SUCCESS;
+}
+
+BOOL CDECL x87jit_os_vm_query_readable( ULONG_PTR addr, SIZE_T *avail )
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    SIZE_T ret_len = 0;
+    ULONG_PTR region_end;
+
+    if (NtQueryVirtualMemory( NtCurrentProcess(), (void *)addr, MemoryBasicInformation,
+                              &mbi, sizeof(mbi), &ret_len ) != STATUS_SUCCESS)
+        return FALSE;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        return FALSE;
+    switch (mbi.Protect & 0xff)
+    {
+    case PAGE_READONLY:
+    case PAGE_READWRITE:
+    case PAGE_WRITECOPY:
+    case PAGE_EXECUTE_READ:
+    case PAGE_EXECUTE_READWRITE:
+    case PAGE_EXECUTE_WRITECOPY:
+        break;
+    default:
+        return FALSE;
+    }
+    region_end = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+    if (region_end <= addr) return FALSE;
+    *avail = region_end - addr;
+    return TRUE;
+}
+
 static void maybe_accelerate_x87_main_module( void *image_base )
 {
-    static const WCHAR dll_suffix[] = L"\\flagon_x87jit.dll";
-    ANSI_STRING proc_name = RTL_CONSTANT_STRING( "x87jit_accelerate_module" );
-    int (CDECL *accelerate)( void *, const void *, struct x87jit_module_stats_abi * );
     struct x87jit_module_stats_abi stats = { 0 };
-    WCHAR env_str[16], var_name[32];
-    UNICODE_STRING dll_path;
-    HMODULE mod = NULL;
-    void *proc = NULL;
-    DWORD i;
 
-    if (get_env( L"FLAGON_X87_JIT", env_str, sizeof(env_str) ) && env_str[0] == L'0') return;
-    for (i = 0; !mod; i++)
-    {
-        swprintf( var_name, ARRAY_SIZE(var_name), L"WINEDLLDIR%u", i );
-        if (get_env_var( var_name, wcslen(pe_dir) + ARRAY_SIZE(dll_suffix), &dll_path )) break;
-        if (dll_path.Length >= 4 * sizeof(WCHAR) &&
-            dll_path.Buffer[0] == L'\\' && dll_path.Buffer[1] == L'?' &&
-            dll_path.Buffer[2] == L'?' && dll_path.Buffer[3] == L'\\')
-            dll_path.Buffer[1] = L'\\';
-        RtlAppendUnicodeToString( &dll_path, pe_dir );
-        RtlAppendUnicodeToString( &dll_path, dll_suffix );
-        if (LdrLoadDll( NULL, 0, &dll_path, &mod ) != STATUS_SUCCESS) mod = NULL;
-        RtlFreeUnicodeString( &dll_path );
-    }
-    if (!mod) return;
-    if (LdrGetProcedureAddress( mod, &proc_name, 0, &proc ) == STATUS_SUCCESS && proc)
-    {
-        accelerate = proc;
-        if (accelerate( image_base, NULL, &stats ) == 0 && stats.functions_patched)
-            TRACE( "x87jit accelerated %p: found=%lu patched=%lu bytes=%Iu\n",
-                   image_base, stats.candidates_found, stats.functions_patched, stats.code_bytes_used );
-    }
-    LdrUnloadDll( mod );
+    if (x87jit_accelerate_module( image_base, NULL, &stats ) == 0 && stats.functions_patched)
+        TRACE( "x87jit accelerated %p: found=%lu patched=%lu bytes=%Iu\n",
+               image_base, stats.candidates_found, stats.functions_patched, stats.code_bytes_used );
 }
 #endif
 

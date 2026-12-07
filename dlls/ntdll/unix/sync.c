@@ -2543,61 +2543,41 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
         if (!when) return NtYieldExecution();
 
 #ifdef __APPLE__
+        if (when < 0)
         {
-            static int mach_sleep_mode = -1;
-            if (mach_sleep_mode == -1)
+            ULONGLONG rel_100ns = (ULONGLONG)(-when);
+            if (rel_100ns <= 30 * (ULONGLONG)TICKSPERSEC)
             {
-                const char *no_mach = getenv( "FLAGON_NO_MACH_SLEEP" );
-                const char *do_yield = getenv( "FLAGON_MACH_SLEEP_YIELD" );
-                const char *dbg = getenv( "FLAGON_SCHED_DEBUG" );
-                if (no_mach && atoi( no_mach )) mach_sleep_mode = 1;
-                else if (do_yield && atoi( do_yield )) mach_sleep_mode = 2;
-                else mach_sleep_mode = 0;
-                if (dbg && atoi( dbg ))
-                    fprintf( stderr, "[flagon-sched] NtDelayExecution mode=%s\n",
-                             mach_sleep_mode == 1 ? "select+yield" :
-                             mach_sleep_mode == 2 ? "mach+yield" : "mach" );
+                static mach_timebase_info_data_t tb;
+                uint64_t ticks, deadline;
+
+                if (!tb.denom) mach_timebase_info( &tb );
+                ticks = (uint64_t)(((__uint128_t)rel_100ns * 100 * tb.denom + tb.numer - 1) / tb.numer);
+                deadline = mach_absolute_time() + ticks;
+                while (mach_wait_until( deadline ) == KERN_ABORTED && mach_absolute_time() < deadline) {}
+                return STATUS_SUCCESS;
             }
-            if (mach_sleep_mode != 1)
+            NtQuerySystemTime( &now );
+            when = now.QuadPart - when;
+        }
+        else
+        {
+            NtQuerySystemTime( &now );
+            diff = when - now.QuadPart;
+            if (diff <= 0) return STATUS_SUCCESS;
+            if (diff <= 30 * (timeout_t)TICKSPERSEC)
             {
-                if (mach_sleep_mode == 2) NtYieldExecution();
-                if (when < 0)
-                {
-                    ULONGLONG rel_100ns = (ULONGLONG)(-when);
-                    if (rel_100ns <= 30 * (ULONGLONG)TICKSPERSEC)
-                    {
-                        static mach_timebase_info_data_t tb;
-                        uint64_t ticks, deadline;
+                static mach_timebase_info_data_t tb;
+                uint64_t ticks, deadline;
 
-                        if (!tb.denom) mach_timebase_info( &tb );
-                        ticks = (uint64_t)(((__uint128_t)rel_100ns * 100 * tb.denom + tb.numer - 1) / tb.numer);
-                        deadline = mach_absolute_time() + ticks;
-                        while (mach_wait_until( deadline ) == KERN_ABORTED && mach_absolute_time() < deadline) {}
-                        return STATUS_SUCCESS;
-                    }
-                    NtQuerySystemTime( &now );
-                    when = now.QuadPart - when;
-                }
-                else
-                {
-                    NtQuerySystemTime( &now );
-                    diff = when - now.QuadPart;
-                    if (diff <= 0) return STATUS_SUCCESS;
-                    if (diff <= 30 * (timeout_t)TICKSPERSEC)
-                    {
-                        static mach_timebase_info_data_t tb;
-                        uint64_t ticks, deadline;
-
-                        if (!tb.denom) mach_timebase_info( &tb );
-                        ticks = (uint64_t)(((__uint128_t)(ULONGLONG)diff * 100 * tb.denom + tb.numer - 1) / tb.numer);
-                        deadline = mach_absolute_time() + ticks;
-                        while (mach_wait_until( deadline ) == KERN_ABORTED && mach_absolute_time() < deadline) {}
-                        return STATUS_SUCCESS;
-                    }
-                }
-                goto do_select;
+                if (!tb.denom) mach_timebase_info( &tb );
+                ticks = (uint64_t)(((__uint128_t)(ULONGLONG)diff * 100 * tb.denom + tb.numer - 1) / tb.numer);
+                deadline = mach_absolute_time() + ticks;
+                while (mach_wait_until( deadline ) == KERN_ABORTED && mach_absolute_time() < deadline) {}
+                return STATUS_SUCCESS;
             }
         }
+        goto do_select;
 #endif
         if (when < 0)
         {
