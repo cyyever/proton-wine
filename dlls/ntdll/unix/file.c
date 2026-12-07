@@ -1840,7 +1840,8 @@ static BOOL is_wine_file( HANDLE handle )
 
     if (server_get_unix_name( handle, &unix_name ))
         return FALSE;
-    ret = strstr(unix_name, "/lib/wine/" ) || strstr( unix_name, "/lib64/wine/" ) ||strstr( unix_name, "/share/wine/" );
+    ret = strstr( unix_name, "/lib/wine/" ) || strstr( unix_name, "/lib64/wine/" ) ||
+          strstr( unix_name, "/share/wine/" ) || strstr( unix_name, ".app/Contents/Resources/Wine/" );
     free(unix_name);
     return ret;
 }

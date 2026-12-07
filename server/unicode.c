@@ -319,6 +319,15 @@ static char *get_nls_dir(void)
         strcpy( p - 8, "/nls" );
         return dir;
     }
+#ifdef __APPLE__
+    if (p - dir >= sizeof("/Contents/Helpers/") - 1 &&
+        !strcmp( p - (sizeof("/Contents/Helpers/") - 1), "/Contents/Helpers/" ))
+    {
+        ret = build_relative_path( dir, "/Contents/Helpers", "/Contents/Resources/Wine/share/wine/nls" );
+        free( dir );
+        return ret;
+    }
+#endif
     ret = build_relative_path( dir, BINDIR, DATADIR "/wine/nls" );
     free( dir );
     return ret;
