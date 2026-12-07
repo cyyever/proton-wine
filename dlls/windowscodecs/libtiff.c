@@ -1402,6 +1402,7 @@ static HRESULT CDECL tiff_encoder_write_lines(struct encoder* iface,
         TIFFWriteScanline(This->tiff, (tdata_t)row_data, i+This->lines_written, 0);
     }
 
+    free(swapped_data);
     This->lines_written += line_count;
 
     return S_OK;
