@@ -3541,6 +3541,8 @@ static INT dialog_get_sans_serif_height( HWND hwnd )
     {
         memset( &lf, 0, sizeof lf );
         lf.lfHeight = MulDiv(12, GetDeviceCaps(hdc, LOGPIXELSY), 72);
+        /* Bitmap strikes can undersize the layout between supported font sizes. */
+        lf.lfOutPrecision = OUT_TT_ONLY_PRECIS;
         lstrcpyW( lf.lfFaceName, L"MS Sans Serif" );
         hFont = CreateFontIndirectW(&lf);
         if (hFont)
