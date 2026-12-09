@@ -132,10 +132,11 @@ static void CALLBACK quit_callback(HWND hwnd, UINT msg, ULONG_PTR data, LRESULT 
 
         if (qi->done >= qi->count)
         {
-            UINT i;
+            UINT i, count = qi->count;
 
             qi->done = 0;
-            for (i = 0; i < qi->count; i++)
+            /* The final synchronous callback can free qi. */
+            for (i = 0; i < count; i++)
             {
                 TRACE("sending WM_ENDSESSION to win %p result %d flags 0x%08lx\n", qi->wins[i],
                       qi->result, qi->flags);
@@ -179,7 +180,7 @@ NTSTATUS WINAPI macdrv_app_quit_request(void *arg, ULONG size)
 {
     struct app_quit_request_params *params = arg;
     struct quit_info *qi;
-    UINT i;
+    UINT i, count;
 
     qi = HeapAlloc(GetProcessHeap(), 0, sizeof(*qi));
     if (!qi)
@@ -192,11 +193,22 @@ NTSTATUS WINAPI macdrv_app_quit_request(void *arg, ULONG size)
     if (!qi->wins || !EnumWindows(get_process_windows, (LPARAM)qi))
         goto fail;
 
+    if (!qi->count)
+    {
+        HeapFree(GetProcessHeap(), 0, qi->wins);
+        HeapFree(GetProcessHeap(), 0, qi);
+        quit_reply(TRUE);
+        TerminateProcess(GetCurrentProcess(), 0);
+        return STATUS_SUCCESS;
+    }
+
     qi->flags = params->flags;
     qi->result = TRUE;
     qi->replied = FALSE;
 
-    for (i = 0; i < qi->count; i++)
+    /* The final synchronous callback can free qi. */
+    count = qi->count;
+    for (i = 0; i < count; i++)
     {
         TRACE("sending WM_QUERYENDSESSION to win %p\n", qi->wins[i]);
         if (!SendMessageCallbackW(qi->wins[i], WM_QUERYENDSESSION, 0, qi->flags,
