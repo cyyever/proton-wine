@@ -90,6 +90,7 @@ struct gdi_font_face
     UINT          version;
     UINT          flags;                 /* ADDFONT flags */
     BOOL          scalable;
+    BOOL          from_host_fonts;       /* added during font_funcs->load_fonts() */
     struct bitmap_font_size    size;     /* set if face is a bitmap */
     struct gdi_font_family    *family;
     struct gdi_font_enum_data *cached_enum_data;
@@ -97,6 +98,7 @@ struct gdi_font_face
 };
 
 static const struct font_backend_funcs *font_funcs;
+static BOOL recording_host_fonts;
 
 static const MAT2 identity = { {0,1}, {0,0}, {0,0}, {0,1} };
 
@@ -1198,6 +1200,7 @@ static struct gdi_font_face *create_face( struct gdi_font_family *family, const 
     face->weight     = weight;
     face->version    = version;
     face->flags      = flags;
+    face->from_host_fonts = recording_host_fonts;
     face->data_ptr   = data_ptr;
     face->data_size  = data_size;
     if (file) face->file = get_nt_path( file );
@@ -1432,6 +1435,301 @@ static void remove_face_from_cache( struct gdi_font_face *face )
     else reg_delete_value( hkey_family, face->style_name );
 
     NtClose( hkey_family );
+}
+
+/* Volatile session cache of host fonts discovered by font_funcs->load_fonts().
+ * Stored as a single REG_BINARY value on wine_fonts_cache_key so subsequent
+ * processes in the same wineserver session skip repeated host font scans
+ * (e.g. macOS CoreText enumeration + FreeType parsing) without writing to disk
+ * or relying on filesystem timestamps. */
+
+#define HOST_FONT_CACHE_MAGIC   0x43464857u /* 'WHFC' */
+#define HOST_FONT_CACHE_VERSION 1u
+#define HOST_FONT_CACHE_MAX_STR 4096u
+
+static const WCHAR host_fonts_cache_valueW[] =
+    {'_','_','w','i','n','e','_','h','o','s','t','_','f','o','n','t','s','_','_',0};
+
+struct host_font_cache_header
+{
+    UINT magic;
+    UINT version;
+    UINT face_count;
+    UINT reserved;
+};
+
+struct host_font_cache_entry
+{
+    UINT face_index;
+    UINT ntmflags;
+    UINT weight;
+    UINT version;
+    UINT flags;
+    UINT scalable;
+    struct bitmap_font_size size;
+    FONTSIGNATURE fs;
+    UINT family_len;
+    UINT second_len;
+    UINT style_len;
+    UINT full_len;
+    UINT file_len;
+    UINT reserved;
+};
+
+static inline size_t host_font_cache_align4( size_t n )
+{
+    return (n + 3u) & ~(size_t)3u;
+}
+
+static BOOL host_font_cache_read_wstr( const BYTE **ptr, const BYTE *end, UINT len,
+                                       UINT max_len, const WCHAR **out )
+{
+    size_t bytes;
+    const WCHAR *str;
+
+    if (len >= max_len) return FALSE;
+    bytes = ((size_t)len + 1u) * sizeof(WCHAR);
+    if (bytes > (size_t)(end - *ptr)) return FALSE;
+    str = (const WCHAR *)*ptr;
+    if (str[len] != 0) return FALSE;
+    *ptr += bytes;
+    *out = str;
+    return TRUE;
+}
+
+static BOOL host_font_cache_validate( const BYTE *data, size_t size, UINT *out_count )
+{
+    struct host_font_cache_header hdr;
+    const BYTE *ptr, *end;
+    UINT i;
+
+    if (!data || ((uintptr_t)data & (sizeof(WCHAR) - 1)) || size < sizeof(hdr)) return FALSE;
+    memcpy( &hdr, data, sizeof(hdr) );
+    if (hdr.magic != HOST_FONT_CACHE_MAGIC || hdr.version != HOST_FONT_CACHE_VERSION || hdr.reserved != 0)
+        return FALSE;
+
+    ptr = data + sizeof(hdr);
+    end = data + size;
+
+    for (i = 0; i < hdr.face_count; i++)
+    {
+        struct host_font_cache_entry entry;
+        const WCHAR *family_name, *second_name, *style_name, *full_name, *file;
+        size_t entry_start, pad;
+
+        if ((size_t)(end - ptr) < sizeof(entry)) return FALSE;
+        memcpy( &entry, ptr, sizeof(entry) );
+        if (entry.reserved != 0 || (entry.scalable != 0 && entry.scalable != 1)) return FALSE;
+        ptr += sizeof(entry);
+        entry_start = (size_t)(ptr - data);
+
+        if (!host_font_cache_read_wstr( &ptr, end, entry.family_len, LF_FACESIZE, &family_name ) ||
+            !host_font_cache_read_wstr( &ptr, end, entry.second_len, LF_FACESIZE, &second_name ) ||
+            !host_font_cache_read_wstr( &ptr, end, entry.style_len, HOST_FONT_CACHE_MAX_STR, &style_name ) ||
+            !host_font_cache_read_wstr( &ptr, end, entry.full_len, HOST_FONT_CACHE_MAX_STR, &full_name ) ||
+            !host_font_cache_read_wstr( &ptr, end, entry.file_len, HOST_FONT_CACHE_MAX_STR, &file ))
+            return FALSE;
+        if (entry.family_len == 0 || entry.file_len == 0) return FALSE;
+
+        pad = host_font_cache_align4( (size_t)(ptr - data) - entry_start ) - ((size_t)(ptr - data) - entry_start);
+        if (pad > (size_t)(end - ptr)) return FALSE;
+        ptr += pad;
+    }
+
+    if (ptr != end) return FALSE;
+    if (out_count) *out_count = hdr.face_count;
+    return TRUE;
+}
+
+static BOOL host_font_cache_serialize( BYTE **out_data, size_t *out_size )
+{
+    struct gdi_font_family *family;
+    struct gdi_font_face *face;
+    struct host_font_cache_header hdr = { HOST_FONT_CACHE_MAGIC, HOST_FONT_CACHE_VERSION, 0, 0 };
+    size_t total = sizeof(hdr);
+    BYTE *buf, *ptr;
+
+    WINE_RB_FOR_EACH_ENTRY( family, &family_name_tree, struct gdi_font_family, name_entry )
+    {
+        size_t family_len = lstrlenW( family->family_name );
+        size_t second_len = lstrlenW( family->second_name );
+
+        if (family_len == 0 || family_len >= LF_FACESIZE || second_len >= LF_FACESIZE) continue;
+
+        LIST_FOR_EACH_ENTRY( face, &family->faces, struct gdi_font_face, entry )
+        {
+            size_t style_len, full_len, file_len, str_bytes, rec_bytes;
+
+            if (!face->from_host_fonts) continue;
+            if (face->data_ptr || !face->file || !face->style_name || !face->full_name) return FALSE;
+
+            style_len = lstrlenW( face->style_name );
+            full_len  = lstrlenW( face->full_name );
+            file_len  = lstrlenW( face->file );
+            if (file_len == 0 || style_len >= HOST_FONT_CACHE_MAX_STR ||
+                full_len >= HOST_FONT_CACHE_MAX_STR || file_len >= HOST_FONT_CACHE_MAX_STR)
+                return FALSE;
+
+            str_bytes = (family_len + 1u + second_len + 1u + style_len + 1u + full_len + 1u + file_len + 1u) * sizeof(WCHAR);
+            rec_bytes = sizeof(struct host_font_cache_entry) + host_font_cache_align4( str_bytes );
+            if (rec_bytes > ~(size_t)0 - total) return FALSE;
+            total += rec_bytes;
+            hdr.face_count++;
+        }
+    }
+
+    if (!(buf = calloc( 1, total ))) return FALSE;
+    ptr = buf;
+    memcpy( ptr, &hdr, sizeof(hdr) );
+    ptr += sizeof(hdr);
+
+    WINE_RB_FOR_EACH_ENTRY( family, &family_name_tree, struct gdi_font_family, name_entry )
+    {
+        size_t family_len = lstrlenW( family->family_name );
+        size_t second_len = lstrlenW( family->second_name );
+
+        if (family_len == 0 || family_len >= LF_FACESIZE || second_len >= LF_FACESIZE) continue;
+
+        LIST_FOR_EACH_ENTRY( face, &family->faces, struct gdi_font_face, entry )
+        {
+            struct host_font_cache_entry entry;
+            size_t style_len, full_len, file_len, str_bytes;
+
+            if (!face->from_host_fonts) continue;
+
+            style_len = lstrlenW( face->style_name );
+            full_len  = lstrlenW( face->full_name );
+            file_len  = lstrlenW( face->file );
+
+            memset( &entry, 0, sizeof(entry) );
+            entry.face_index = face->face_index;
+            entry.ntmflags   = face->ntmFlags;
+            entry.weight     = face->weight;
+            entry.version    = face->version;
+            entry.flags      = face->flags & ~(ADDFONT_EXTERNAL_FOUND | ADDFONT_ADD_TO_CACHE);
+            entry.scalable   = face->scalable ? 1u : 0u;
+            if (!face->scalable) entry.size = face->size;
+            entry.fs         = face->fs;
+            entry.family_len = (UINT)family_len;
+            entry.second_len = (UINT)second_len;
+            entry.style_len  = (UINT)style_len;
+            entry.full_len   = (UINT)full_len;
+            entry.file_len   = (UINT)file_len;
+
+            memcpy( ptr, &entry, sizeof(entry) );
+            ptr += sizeof(entry);
+
+            memcpy( ptr, family->family_name, (family_len + 1u) * sizeof(WCHAR) );
+            ptr += (family_len + 1u) * sizeof(WCHAR);
+            memcpy( ptr, family->second_name, (second_len + 1u) * sizeof(WCHAR) );
+            ptr += (second_len + 1u) * sizeof(WCHAR);
+            memcpy( ptr, face->style_name, (style_len + 1u) * sizeof(WCHAR) );
+            ptr += (style_len + 1u) * sizeof(WCHAR);
+            memcpy( ptr, face->full_name, (full_len + 1u) * sizeof(WCHAR) );
+            ptr += (full_len + 1u) * sizeof(WCHAR);
+            memcpy( ptr, face->file, (file_len + 1u) * sizeof(WCHAR) );
+            ptr += (file_len + 1u) * sizeof(WCHAR);
+
+            str_bytes = (family_len + 1u + second_len + 1u + style_len + 1u + full_len + 1u + file_len + 1u) * sizeof(WCHAR);
+            ptr += host_font_cache_align4( str_bytes ) - str_bytes;
+        }
+    }
+
+    *out_data = buf;
+    *out_size = total;
+    return TRUE;
+}
+
+static BOOL host_font_cache_deserialize( const BYTE *data, size_t size )
+{
+    UINT i, count = 0;
+    const BYTE *ptr, *end;
+
+    if (!host_font_cache_validate( data, size, &count )) return FALSE;
+
+    ptr = data + sizeof(struct host_font_cache_header);
+    end = data + size;
+
+    for (i = 0; i < count; i++)
+    {
+        struct host_font_cache_entry entry;
+        const WCHAR *family_name, *second_name, *style_name, *full_name, *file;
+        struct gdi_font_family *family;
+        struct gdi_font_face *face;
+        size_t entry_start, pad;
+
+        memcpy( &entry, ptr, sizeof(entry) );
+        ptr += sizeof(entry);
+        entry_start = (size_t)(ptr - data);
+
+        host_font_cache_read_wstr( &ptr, end, entry.family_len, LF_FACESIZE, &family_name );
+        host_font_cache_read_wstr( &ptr, end, entry.second_len, LF_FACESIZE, &second_name );
+        host_font_cache_read_wstr( &ptr, end, entry.style_len, HOST_FONT_CACHE_MAX_STR, &style_name );
+        host_font_cache_read_wstr( &ptr, end, entry.full_len, HOST_FONT_CACHE_MAX_STR, &full_name );
+        host_font_cache_read_wstr( &ptr, end, entry.file_len, HOST_FONT_CACHE_MAX_STR, &file );
+
+        pad = host_font_cache_align4( (size_t)(ptr - data) - entry_start ) - ((size_t)(ptr - data) - entry_start);
+        ptr += pad;
+
+        if ((family = find_family_from_name( family_name ))) family->refcount++;
+        else if (!(family = create_family( family_name, second_name ))) continue;
+
+        if ((face = create_face( family, style_name, full_name, file, NULL, 0,
+                                 entry.face_index, entry.fs, entry.ntmflags, entry.weight,
+                                 entry.version, entry.flags, entry.scalable ? NULL : &entry.size )))
+            release_face( face );
+        release_family( family );
+    }
+
+    return TRUE;
+}
+
+static void save_host_fonts_to_cache(void)
+{
+    BYTE *data = NULL;
+    size_t size = 0;
+
+    if (!wine_fonts_cache_key) return;
+    if (!host_font_cache_serialize( &data, &size )) return;
+    if (size <= ~(DWORD)0)
+        set_reg_value( wine_fonts_cache_key, host_fonts_cache_valueW, REG_BINARY, data, (DWORD)size );
+    free( data );
+}
+
+static BOOL load_host_fonts_from_cache(void)
+{
+    UNICODE_STRING nameW = { sizeof(host_fonts_cache_valueW) - sizeof(WCHAR),
+                             sizeof(host_fonts_cache_valueW) - sizeof(WCHAR),
+                             (WCHAR *)host_fonts_cache_valueW };
+    KEY_VALUE_PARTIAL_INFORMATION *info;
+    ULONG buf_size = 256 * 1024, result_len = 0;
+    NTSTATUS status;
+    BOOL ok = FALSE;
+
+    if (!wine_fonts_cache_key) return FALSE;
+    if (!(info = malloc( buf_size ))) return FALSE;
+
+    status = NtQueryValueKey( wine_fonts_cache_key, &nameW, KeyValuePartialInformation,
+                              info, buf_size, &result_len );
+    if ((status == STATUS_BUFFER_OVERFLOW || status == STATUS_BUFFER_TOO_SMALL) && result_len > buf_size)
+    {
+        KEY_VALUE_PARTIAL_INFORMATION *bigger = realloc( info, result_len );
+        if (!bigger)
+        {
+            free( info );
+            return FALSE;
+        }
+        info = bigger;
+        buf_size = result_len;
+        status = NtQueryValueKey( wine_fonts_cache_key, &nameW, KeyValuePartialInformation,
+                                  info, buf_size, &result_len );
+    }
+
+    if (!status && info->Type == REG_BINARY)
+        ok = host_font_cache_deserialize( info->Data, info->DataLength );
+
+    free( info );
+    return ok;
 }
 
 /* font links */
@@ -6812,14 +7110,17 @@ UINT font_init(void)
 
     load_system_bitmap_fonts();
     load_file_system_fonts();
-    font_funcs->load_fonts();
 
     attr.Attributes = OBJ_OPENIF;
     attr.ObjectName = &name;
     name.Buffer = wine_font_mutexW;
     name.Length = name.MaximumLength = sizeof(wine_font_mutexW);
 
-    if (NtCreateMutant( &mutex, MUTEX_ALL_ACCESS, &attr, FALSE ) < 0) return dpi;
+    if (NtCreateMutant( &mutex, MUTEX_ALL_ACCESS, &attr, FALSE ) < 0)
+    {
+        font_funcs->load_fonts();
+        return dpi;
+    }
     NtWaitForSingleObject( mutex, FALSE, NULL );
 
     wine_fonts_cache_key = reg_create_key( wine_fonts_key, cacheW, sizeof(cacheW),
@@ -6827,14 +7128,21 @@ UINT font_init(void)
 
     if (disposition == REG_CREATED_NEW_KEY)
     {
+        recording_host_fonts = TRUE;
+        font_funcs->load_fonts();
+        recording_host_fonts = FALSE;
+        save_host_fonts_to_cache();
         load_registry_fonts();
         update_external_font_keys();
     }
 
     NtReleaseMutant( mutex, NULL );
+    NtClose( mutex );
 
     if (disposition != REG_CREATED_NEW_KEY)
     {
+        if (!load_host_fonts_from_cache())
+            font_funcs->load_fonts();
         load_registry_fonts();
         load_font_list_from_cache();
     }
