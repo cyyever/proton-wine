@@ -44,7 +44,7 @@ static const GUID dmo_rgb565_guid = {D3DFMT_R5G6B5,   0x524f, 0x11ce, {0x9f, 0x5
 static const GUID dmo_rgb555_guid = {D3DFMT_X1R5G5B5, 0x524f, 0x11ce, {0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70}};
 static const GUID dmo_rgb8_guid   = {D3DFMT_P8,       0x524f, 0x11ce, {0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70}};
 
-static NTSTATUS ntstatus_from_flagon( flagon_status_t st )
+NTSTATUS ntstatus_from_flagon( flagon_status_t st )
 {
     switch (st)
     {
@@ -56,11 +56,13 @@ static NTSTATUS ntstatus_from_flagon( flagon_status_t st )
     case FLAGON_ERR_NEED_MORE_INPUT:  return STATUS_NO_MORE_ENTRIES;
     case FLAGON_ERR_BUSY:             return STATUS_DEVICE_BUSY;
     case FLAGON_ERR_MEDIA_CHANGED:    return STATUS_MEDIA_CHANGED;
+    case FLAGON_ERR_EOF:              return STATUS_END_OF_FILE;
+    case FLAGON_ERR_NOT_FOUND:        return STATUS_NOT_FOUND;
     default:                          return STATUS_UNSUCCESSFUL;
     }
 }
 
-static flagon_pix_fmt_t pix_fmt_from_guid( const GUID *subtype )
+flagon_pix_fmt_t pix_fmt_from_guid( const GUID *subtype )
 {
     if (IsEqualGUID( subtype, &MFVideoFormat_NV12 ))
         return FLAGON_PIX_FMT_NV12;
@@ -106,7 +108,7 @@ static flagon_pix_fmt_t pix_fmt_from_guid( const GUID *subtype )
     return FLAGON_PIX_FMT_NONE;
 }
 
-static flagon_sample_fmt_t sample_fmt_from_winedmo( const struct winedmo_audio_format *fmt )
+flagon_sample_fmt_t sample_fmt_from_winedmo( const struct winedmo_audio_format *fmt )
 {
     if (fmt->format_tag == WAVE_FORMAT_IEEE_FLOAT)
     {
@@ -128,7 +130,7 @@ static flagon_sample_fmt_t sample_fmt_from_winedmo( const struct winedmo_audio_f
     return FLAGON_SAMPLE_FMT_NONE;
 }
 
-static void fill_video_format( struct flagon_video_format *dst, const struct winedmo_video_format *src )
+void fill_video_format( struct flagon_video_format *dst, const struct winedmo_video_format *src )
 {
     dst->pix_fmt = pix_fmt_from_guid( &src->subtype );
     dst->width = src->width;
@@ -220,24 +222,41 @@ NTSTATUS audio_resampler_destroy( void *arg )
 NTSTATUS audio_resampler_push( void *arg )
 {
     struct audio_resampler_push_params *params = arg;
+    struct flagon_packet pkt;
 
-    return ntstatus_from_flagon( flagon_audio_resampler_push(
-        (flagon_audio_resampler_t *)(UINT_PTR)params->resampler.handle,
-        (const void *)(UINT_PTR)params->src, params->src_size ) );
+    pkt.data = (const void *)(UINT_PTR)params->src;
+    pkt.size = params->src_size;
+    pkt.flags = 0;
+    if (params->flags & WINEDMO_DECODER_PKT_FLAG_HAS_PTS)
+        pkt.flags |= FLAGON_PKT_FLAG_HAS_PTS;
+    if (params->flags & WINEDMO_DECODER_PKT_FLAG_DISCONTINUITY)
+        pkt.flags |= FLAGON_PKT_FLAG_DISCONTINUITY;
+    pkt.pts = params->pts;
+    pkt.duration = params->duration;
+
+    return ntstatus_from_flagon( flagon_audio_resampler_push_packet(
+        (flagon_audio_resampler_t *)(UINT_PTR)params->resampler.handle, &pkt ) );
 }
 
 NTSTATUS audio_resampler_pull( void *arg )
 {
     struct audio_resampler_pull_params *params = arg;
-    uint32_t dst_size = 0, remaining = 0;
+    struct flagon_audio_out_info out_info;
     flagon_status_t st;
 
-    st = flagon_audio_resampler_pull(
+    memset( &params->info, 0, sizeof(params->info) );
+    st = flagon_audio_resampler_pull_info(
         (flagon_audio_resampler_t *)(UINT_PTR)params->resampler.handle,
-        (void *)(UINT_PTR)params->dst, params->dst_capacity,
-        &dst_size, &remaining );
-    params->dst_size = dst_size;
-    params->remaining = remaining;
+        (void *)(UINT_PTR)params->dst, params->dst_capacity, &out_info );
+    params->info.remaining = out_info.remaining;
+    if (st == FLAGON_OK)
+    {
+        params->info.size = out_info.size;
+        params->info.pts = out_info.pts;
+        params->info.duration = out_info.duration;
+        if (out_info.flags & FLAGON_OUT_FLAG_HAS_PTS)
+            params->info.flags |= WINEDMO_DECODER_OUT_FLAG_HAS_PTS;
+    }
     return ntstatus_from_flagon( st );
 }
 

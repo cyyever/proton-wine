@@ -1807,12 +1807,12 @@ static BOOL context_draws_front( struct context *ctx )
 static void flush_context( TEB *teb, void (*flush)(void) )
 {
     struct opengl_drawable *read, *draw;
-    struct context *ctx = get_current_context( teb, &read, &draw );
+    struct context *ctx = get_current_context( teb, &draw, &read );
     HWND draw_hwnd = ctx && draw && draw->client ? draw->client->hwnd : NULL;
     const struct opengl_funcs *funcs = teb->glTable;
     UINT flags = 0;
 
-    if (flush && ctx && !ctx->draw_fbo && context_draws_front( ctx ) && draw->client) flags |= GL_FLUSH_PRESENT;
+    if (flush && ctx && draw && !ctx->draw_fbo && context_draws_front( ctx ) && draw->client) flags |= GL_FLUSH_PRESENT;
     if ((flags & GL_FLUSH_PRESENT) && draw->buffer_map[0] == GL_BACK_LEFT) flags |= GL_FLUSH_FORCE_SWAP;
 
     if (!ctx || !funcs->p_wgl_context_flush( &ctx->base, flush, flags ))
@@ -2336,9 +2336,9 @@ static void pop_default_fbo_buffers( TEB *teb )
             if (!dst[i]) dst[i] = buf;
             if (dst[i] != buf) change = TRUE;
         }
-        if (change) funcs->p_glDrawBuffers( n, dst );
+        if (change && funcs->p_glDrawBuffers) funcs->p_glDrawBuffers( n, dst );
     }
-    if (!ctx->read_fbo && (buf = drawable_buffer_from_buffer( read, ctx->pixel_mode.read_buffer )))
+    if (!ctx->read_fbo && funcs->p_glReadBuffer && (buf = drawable_buffer_from_buffer( read, ctx->pixel_mode.read_buffer )))
         funcs->p_glReadBuffer( buf );
 }
 

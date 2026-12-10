@@ -965,7 +965,12 @@ static HRESULT transform_GetInputCurrentType_locked(struct video_decoder *decode
     if (FAILED(hr = MFCreateMediaType(type)))
         return hr;
 
-    return IMFMediaType_CopyAllItems(decoder->input_type, (IMFAttributes *)*type);
+    if (FAILED(hr = IMFMediaType_CopyAllItems(decoder->input_type, (IMFAttributes *)*type)))
+    {
+        IMFMediaType_Release(*type);
+        *type = NULL;
+    }
+    return hr;
 }
 
 static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
@@ -1559,7 +1564,11 @@ static HRESULT media_object_GetOutputType_locked(struct video_decoder *decoder, 
     type->lSampleSize = image_size;
     type->formattype = FORMAT_VideoInfo;
     type->cbFormat = sizeof(VIDEOINFOHEADER);
-    type->pbFormat = CoTaskMemAlloc(type->cbFormat);
+    if (!(type->pbFormat = CoTaskMemAlloc(type->cbFormat)))
+    {
+        IMFMediaType_Release(media_type);
+        return E_OUTOFMEMORY;
+    }
     memset(type->pbFormat, 0, type->cbFormat);
 
     info = (VIDEOINFOHEADER *)type->pbFormat;
@@ -1723,7 +1732,8 @@ static HRESULT media_object_SetInputType_locked(struct video_decoder *decoder, D
         return S_OK;
 
     free_dmo_media_type(&decoder->dmo_input_type);
-    copy_dmo_media_type(&decoder->dmo_input_type, type);
+    if (FAILED(copy_dmo_media_type(&decoder->dmo_input_type, type)))
+        return E_OUTOFMEMORY;
     winedmo_video_decoder_destroy(&decoder->winedmo);
 
     return S_OK;
@@ -1794,7 +1804,11 @@ static HRESULT media_object_SetOutputType_locked(struct video_decoder *decoder, 
     }
 
     free_dmo_media_type(&decoder->dmo_output_type);
-    copy_dmo_media_type(&decoder->dmo_output_type, type);
+    if (FAILED(hr = copy_dmo_media_type(&decoder->dmo_output_type, type)))
+    {
+        winedmo_video_decoder_destroy(&new_dec);
+        return hr;
+    }
 
     winedmo_video_decoder_destroy(&decoder->winedmo);
     decoder->winedmo = new_dec;

@@ -2,11 +2,10 @@ MODULE    = winedmo.dll
 UNIXLIB   = winedmo.so
 IMPORTLIB = winedmo
 IMPORTS   = mfuuid
-UNIX_CFLAGS  = $(FFMPEG_CFLAGS) -I$(top_srcdir)/../../runtime/media
+UNIX_CFLAGS  = -I$(top_srcdir)/../../runtime/media
 UNIX_LIBS    = $(top_srcdir)/../../build/runtime-media/libflagon_media.a $(FFMPEG_LIBS) $(PTHREAD_LIBS) -lc++
 SOURCES = \
 	main.c \
-	libavcodec/pcm_byte_order_reverse_bsf.c \
 	unix_decoder.c \
 	unix_demuxer.c \
 	unix_media_type.c \

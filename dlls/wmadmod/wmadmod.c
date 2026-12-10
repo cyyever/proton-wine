@@ -1077,12 +1077,22 @@ static HRESULT media_object_SetInputType_locked(struct wma_decoder *decoder, DWO
     if (!IsEqualGUID(&type->majortype, &MEDIATYPE_Audio))
         return DMO_E_TYPE_NOT_ACCEPTED;
 
+    {
+        unsigned int i;
+        for (i = 0; i < ARRAY_SIZE(wma_decoder_input_types); ++i)
+            if (IsEqualGUID(&type->subtype, wma_decoder_input_types[i]))
+                break;
+        if (i == ARRAY_SIZE(wma_decoder_input_types))
+            return DMO_E_TYPE_NOT_ACCEPTED;
+    }
+
     if (flags & DMO_SET_TYPEF_TEST_ONLY)
         return S_OK;
 
     MoFreeMediaType(&decoder->input_type);
     memset(&decoder->input_type, 0, sizeof(decoder->input_type));
-    MoCopyMediaType(&decoder->input_type, type);
+    if (FAILED(MoCopyMediaType(&decoder->input_type, type)))
+        return E_OUTOFMEMORY;
 
     winedmo_audio_decoder_destroy(&decoder->decoder);
 
@@ -1158,7 +1168,11 @@ static HRESULT media_object_SetOutputType_locked(struct wma_decoder *decoder, DW
 
     MoFreeMediaType(&decoder->output_type);
     memset(&decoder->output_type, 0, sizeof(decoder->output_type));
-    MoCopyMediaType(&decoder->output_type, type);
+    if (FAILED(hr = MoCopyMediaType(&decoder->output_type, type)))
+    {
+        winedmo_audio_decoder_destroy(&new_decoder);
+        return hr;
+    }
 
     winedmo_audio_decoder_destroy(&decoder->decoder);
     decoder->decoder = new_decoder;
@@ -1453,8 +1467,7 @@ static HRESULT media_object_ProcessOutput_locked(struct wma_decoder *decoder, DW
     {
         if (flags & DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER)
         {
-            BYTE scratch[4096];
-            ntstatus = winedmo_audio_decoder_process_output(decoder->decoder, scratch, sizeof(scratch), &info);
+            ntstatus = winedmo_audio_decoder_process_output(decoder->decoder, NULL, 0, &info);
             if (ntstatus == STATUS_NO_MORE_ENTRIES)
                 return S_FALSE;
             if (ntstatus)

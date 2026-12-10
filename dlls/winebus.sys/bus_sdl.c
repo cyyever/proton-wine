@@ -765,7 +765,7 @@ static NTSTATUS sdl_device_physical_effect_update(struct unix_device *iface, BYT
         effect.condition.direction.dir[0] = direction;
         effect.condition.direction.dir[1] = params->direction[1];
 
-        for (i = 0; i < max(params->condition_count, 3); i++)
+        for (i = 0; i < min(params->condition_count, 3); i++)
         {
             effect.condition.right_sat[i] = params->condition[i].positive_saturation;
             effect.condition.left_sat[i] = params->condition[i].negative_saturation;

@@ -765,7 +765,11 @@ static DWORD execute_rop( dibdrv_physdev *pdev, const RECT *dst_rect, dib_info *
         if (OP_DST(*opcode) == SRC && src->bits.is_copy == FALSE)
         {
             err = copy_src_bits( src, &rects[SRC] );
-            if (err) return err;
+            if (err)
+            {
+                if (dibs[TMP]) free_dib_info( dibs[TMP] );
+                return err;
+            }
         }
         if (OP_DST(*opcode) == TMP && !dibs[TMP])
         {

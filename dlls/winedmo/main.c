@@ -175,6 +175,7 @@ NTSTATUS CDECL winedmo_demuxer_create( const WCHAR *url, struct winedmo_stream *
                                        UINT *stream_count, WCHAR *mime_type, struct winedmo_demuxer *demuxer )
 {
     struct demuxer_create_params params = {0};
+    struct stream_context *ctx;
     char *tmp = NULL;
     NTSTATUS status;
     UINT len;
@@ -182,12 +183,13 @@ NTSTATUS CDECL winedmo_demuxer_create( const WCHAR *url, struct winedmo_stream *
     TRACE( "url %s, stream %p, stream_size %#I64x, mime_type %p, demuxer %p\n", debugstr_w(url),
            stream, stream_size, mime_type, demuxer );
 
-    if (!(params.context = stream_context_create( stream, stream_size ))) return STATUS_NO_MEMORY;
+    if (!(ctx = stream_context_create( stream, stream_size ))) return STATUS_NO_MEMORY;
+    params.context = (UINT_PTR)ctx;
 
     if (url && (len = WideCharToMultiByte( CP_ACP, 0, url, -1, NULL, 0, NULL, NULL )) && (tmp = malloc( len )))
     {
         WideCharToMultiByte( CP_ACP, 0, url, -1, tmp, len, NULL, NULL );
-        params.url = tmp;
+        params.url = (UINT_PTR)tmp;
     }
     status = UNIX_CALL( demuxer_create, &params );
     free( tmp );
@@ -195,7 +197,7 @@ NTSTATUS CDECL winedmo_demuxer_create( const WCHAR *url, struct winedmo_stream *
     if (status)
     {
         WARN( "demuxer_create failed, status %#lx\n", status );
-        stream_context_destroy( params.context );
+        stream_context_destroy( ctx );
         return status;
     }
 
@@ -220,7 +222,7 @@ NTSTATUS CDECL winedmo_demuxer_destroy( struct winedmo_demuxer *demuxer )
     demuxer->handle = 0;
     status = UNIX_CALL( demuxer_destroy, &params );
     if (status) WARN( "demuxer_destroy failed, status %#lx\n", status );
-    else stream_context_destroy( params.context );
+    else stream_context_destroy( (struct stream_context *)(UINT_PTR)params.context );
 
     return status;
 }
@@ -247,6 +249,42 @@ NTSTATUS CDECL winedmo_demuxer_read( struct winedmo_demuxer demuxer, UINT *strea
 
     TRACE( "Got buffer %p, buffer_size %#x on stream %u\n", buffer->pBuffer, *buffer_size, *stream );
     return status;
+}
+
+NTSTATUS CDECL winedmo_demuxer_read_raw( struct winedmo_demuxer demuxer, void *dst, UINT32 capacity,
+                                         struct winedmo_demux_packet *pkt )
+{
+    struct demuxer_read_params params = {.demuxer = demuxer};
+    NTSTATUS status;
+
+    if (!demuxer.handle || !pkt) return STATUS_INVALID_PARAMETER;
+    memset( pkt, 0, sizeof(*pkt) );
+    params.sample.data = (UINT_PTR)dst;
+    params.sample.size = capacity;
+
+    status = UNIX_CALL( demuxer_read, &params );
+    pkt->stream = params.stream;
+    pkt->size = (UINT32)params.sample.size;
+    if (status) return status;
+
+    if (params.sample.pts != INT64_MIN)
+    {
+        pkt->flags |= WINEDMO_DEMUX_FLAG_HAS_PTS;
+        pkt->pts = params.sample.pts;
+    }
+    if (params.sample.dts != INT64_MIN)
+    {
+        pkt->flags |= WINEDMO_DEMUX_FLAG_HAS_DTS;
+        pkt->dts = params.sample.dts;
+    }
+    if (params.sample.duration != INT64_MIN)
+    {
+        pkt->flags |= WINEDMO_DEMUX_FLAG_HAS_DURATION;
+        pkt->duration = params.sample.duration;
+    }
+    if (params.sample.flags & SAMPLE_FLAG_SYNC_POINT)
+        pkt->flags |= WINEDMO_DEMUX_FLAG_SYNC_POINT;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS CDECL winedmo_demuxer_seek( struct winedmo_demuxer demuxer, INT64 timestamp )
@@ -278,8 +316,11 @@ NTSTATUS CDECL winedmo_demuxer_stream_lang( struct winedmo_demuxer demuxer, UINT
         return status;
     }
 
-    len = MultiByteToWideChar( CP_UTF8, 0, params.buffer, -1, buffer, len );
-    buffer[len - 1] = 0;
+    if (len)
+    {
+        int written = MultiByteToWideChar( CP_UTF8, 0, params.buffer, -1, buffer, len );
+        buffer[written > 0 ? written - 1 : 0] = 0;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -296,8 +337,11 @@ NTSTATUS CDECL winedmo_demuxer_stream_name( struct winedmo_demuxer demuxer, UINT
         return status;
     }
 
-    len = MultiByteToWideChar( CP_UTF8, 0, params.buffer, -1, buffer, len );
-    buffer[len - 1] = 0;
+    if (len)
+    {
+        int written = MultiByteToWideChar( CP_UTF8, 0, params.buffer, -1, buffer, len );
+        buffer[written > 0 ? written - 1 : 0] = 0;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -414,35 +458,33 @@ NTSTATUS CDECL winedmo_audio_resampler_destroy( struct winedmo_audio_resampler *
 }
 
 NTSTATUS CDECL winedmo_audio_resampler_push( struct winedmo_audio_resampler resampler,
-                                             const void *src, UINT32 src_size )
+                                             const struct winedmo_decoder_packet *pkt )
 {
-    struct audio_resampler_push_params params =
-    {
-        .resampler = resampler,
-        .src = (UINT_PTR)src,
-        .src_size = src_size,
-    };
+    struct audio_resampler_push_params params;
 
-    if (!resampler.handle || (!src && src_size)) return STATUS_INVALID_PARAMETER;
+    if (!resampler.handle || !pkt || (!pkt->data && pkt->size)) return STATUS_INVALID_PARAMETER;
+    params.resampler = resampler;
+    params.src = (UINT_PTR)pkt->data;
+    params.src_size = pkt->size;
+    params.flags = pkt->flags;
+    params.pts = pkt->pts;
+    params.duration = pkt->duration;
     return UNIX_CALL( audio_resampler_push, &params );
 }
 
 NTSTATUS CDECL winedmo_audio_resampler_pull( struct winedmo_audio_resampler resampler,
                                              void *dst, UINT32 dst_capacity,
-                                             UINT32 *dst_size, UINT32 *remaining )
+                                             struct winedmo_decoder_output_info *info )
 {
-    struct audio_resampler_pull_params params =
-    {
-        .resampler = resampler,
-        .dst = (UINT_PTR)dst,
-        .dst_capacity = dst_capacity,
-    };
+    struct audio_resampler_pull_params params = {0};
     NTSTATUS status;
 
-    if (!resampler.handle || !dst || !dst_size) return STATUS_INVALID_PARAMETER;
+    if (!resampler.handle || !info) return STATUS_INVALID_PARAMETER;
+    params.resampler = resampler;
+    params.dst = (UINT_PTR)dst;
+    params.dst_capacity = dst_capacity;
     status = UNIX_CALL( audio_resampler_pull, &params );
-    *dst_size = params.dst_size;
-    if (remaining) *remaining = params.remaining;
+    *info = params.info;
     return status;
 }
 

@@ -68,8 +68,6 @@ struct resampler
     MFT_OUTPUT_STREAM_INFO output_info;
 
     struct winedmo_audio_resampler resampler;
-    BOOL has_timestamp;
-    LONGLONG next_timestamp;
 };
 
 static HRESULT audio_format_from_wfx(const WAVEFORMATEX *wfx, struct winedmo_audio_format *fmt)
@@ -110,8 +108,6 @@ static HRESULT try_create_resampler(struct resampler *impl, const WAVEFORMATEX *
     HRESULT hr;
 
     winedmo_audio_resampler_destroy(&impl->resampler);
-    impl->has_timestamp = FALSE;
-    impl->next_timestamp = 0;
 
     if (FAILED(hr = audio_format_from_wfx(input_format, &in_fmt)))
         return hr;
@@ -621,11 +617,7 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
         if (message == MFT_MESSAGE_COMMAND_DRAIN)
             winedmo_audio_resampler_drain(impl->resampler);
         else if (message == MFT_MESSAGE_COMMAND_FLUSH)
-        {
             winedmo_audio_resampler_flush(impl->resampler);
-            impl->has_timestamp = FALSE;
-            impl->next_timestamp = 0;
-        }
     }
     LeaveCriticalSection(&impl->cs);
 
@@ -634,10 +626,11 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
 
 static HRESULT transform_ProcessInput_locked(struct resampler *impl, DWORD id, IMFSample *sample, DWORD flags)
 {
+    struct winedmo_decoder_packet pkt = {0};
     IMFMediaBuffer *buf = NULL;
     BYTE *data = NULL;
     DWORD len = 0;
-    LONGLONG sample_time;
+    LONGLONG sample_time = 0;
     NTSTATUS status;
     HRESULT hr;
 
@@ -648,10 +641,10 @@ static HRESULT transform_ProcessInput_locked(struct resampler *impl, DWORD id, I
     if (!sample)
         return E_POINTER;
 
-    if (!impl->has_timestamp && SUCCEEDED(IMFSample_GetSampleTime(sample, &sample_time)))
+    if (SUCCEEDED(IMFSample_GetSampleTime(sample, &sample_time)))
     {
-        impl->has_timestamp = TRUE;
-        impl->next_timestamp = sample_time;
+        pkt.flags |= WINEDMO_DECODER_PKT_FLAG_HAS_PTS;
+        pkt.pts = sample_time;
     }
 
     if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(sample, &buf)))
@@ -662,7 +655,9 @@ static HRESULT transform_ProcessInput_locked(struct resampler *impl, DWORD id, I
         return hr;
     }
 
-    status = winedmo_audio_resampler_push(impl->resampler, data, len);
+    pkt.data = data;
+    pkt.size = len;
+    status = winedmo_audio_resampler_push(impl->resampler, &pkt);
     IMFMediaBuffer_Unlock(buf);
     IMFMediaBuffer_Release(buf);
 
@@ -688,7 +683,7 @@ static HRESULT transform_ProcessOutput_locked(struct resampler *impl, DWORD flag
     IMFMediaBuffer *dst_buf = NULL;
     BYTE *dst_data = NULL;
     DWORD dst_max = 0;
-    UINT32 out_size = 0, remaining = 0;
+    struct winedmo_decoder_output_info info = {0};
     NTSTATUS ntstatus;
     HRESULT hr;
 
@@ -712,7 +707,7 @@ static HRESULT transform_ProcessOutput_locked(struct resampler *impl, DWORD flag
         return hr;
     }
 
-    ntstatus = winedmo_audio_resampler_pull(impl->resampler, dst_data, dst_max, &out_size, &remaining);
+    ntstatus = winedmo_audio_resampler_pull(impl->resampler, dst_data, dst_max, &info);
     IMFMediaBuffer_Unlock(dst_buf);
 
     if (ntstatus == STATUS_NO_MORE_ENTRIES)
@@ -732,22 +727,14 @@ static HRESULT transform_ProcessOutput_locked(struct resampler *impl, DWORD flag
         return E_FAIL;
     }
 
-    IMFMediaBuffer_SetCurrentLength(dst_buf, out_size);
+    IMFMediaBuffer_SetCurrentLength(dst_buf, info.size);
     IMFMediaBuffer_Release(dst_buf);
 
-    if (impl->output_format && impl->output_format->nBlockAlign && impl->output_format->nSamplesPerSec)
-    {
-        UINT64 out_frames = out_size / impl->output_format->nBlockAlign;
-        LONGLONG duration = (LONGLONG)(out_frames * 10000000ULL / impl->output_format->nSamplesPerSec);
-        IMFSample_SetSampleDuration(samples->pSample, duration);
-        if (impl->has_timestamp)
-        {
-            IMFSample_SetSampleTime(samples->pSample, impl->next_timestamp);
-            impl->next_timestamp += duration;
-        }
-    }
+    IMFSample_SetSampleDuration(samples->pSample, info.duration);
+    if (info.flags & WINEDMO_DECODER_OUT_FLAG_HAS_PTS)
+        IMFSample_SetSampleTime(samples->pSample, info.pts);
 
-    if (remaining > 0)
+    if (info.remaining > 0)
         samples->dwStatus |= MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
 
     return S_OK;
@@ -1028,8 +1015,6 @@ static HRESULT WINAPI media_object_Flush(IMediaObject *iface)
     EnterCriticalSection(&impl->cs);
     if (impl->resampler.handle)
         winedmo_audio_resampler_flush(impl->resampler);
-    impl->has_timestamp = FALSE;
-    impl->next_timestamp = 0;
     LeaveCriticalSection(&impl->cs);
     return S_OK;
 }
@@ -1086,6 +1071,7 @@ static HRESULT WINAPI media_object_GetInputStatus(IMediaObject *iface, DWORD ind
 static HRESULT media_object_ProcessInput_locked(struct resampler *impl, DWORD index,
         IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
 {
+    struct winedmo_decoder_packet pkt = {0};
     BYTE *data = NULL;
     DWORD len = 0;
     NTSTATUS status;
@@ -1095,16 +1081,20 @@ static HRESULT media_object_ProcessInput_locked(struct resampler *impl, DWORD in
     if (!impl->resampler.handle) return DMO_E_TYPE_NOT_SET;
     if (!buffer) return E_POINTER;
 
-    if (!impl->has_timestamp && (flags & DMO_INPUT_DATA_BUFFERF_TIME))
+    if (flags & DMO_INPUT_DATA_BUFFERF_TIME)
     {
-        impl->has_timestamp = TRUE;
-        impl->next_timestamp = timestamp;
+        pkt.flags |= WINEDMO_DECODER_PKT_FLAG_HAS_PTS;
+        pkt.pts = timestamp;
     }
+    if (flags & DMO_INPUT_DATA_BUFFERF_TIMELENGTH)
+        pkt.duration = timelength;
 
     if (FAILED(hr = IMediaBuffer_GetBufferAndLength(buffer, &data, &len)))
         return hr;
 
-    status = winedmo_audio_resampler_push(impl->resampler, data, len);
+    pkt.data = data;
+    pkt.size = len;
+    status = winedmo_audio_resampler_push(impl->resampler, &pkt);
     return status ? E_FAIL : S_OK;
 }
 
@@ -1125,7 +1115,7 @@ static HRESULT media_object_ProcessOutput_locked(struct resampler *impl, DWORD f
 {
     BYTE *dst_data = NULL;
     DWORD dst_max = 0;
-    UINT32 out_size = 0, remaining = 0;
+    struct winedmo_decoder_output_info info = {0};
     NTSTATUS ntstatus;
     HRESULT hr;
 
@@ -1134,13 +1124,24 @@ static HRESULT media_object_ProcessOutput_locked(struct resampler *impl, DWORD f
     buffers[0].dwStatus = 0;
 
     if (!impl->resampler.handle) return DMO_E_TYPE_NOT_SET;
-    if (!buffers[0].pBuffer) return S_FALSE;
+    if (!buffers[0].pBuffer)
+    {
+        if (flags & DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER)
+        {
+            ntstatus = winedmo_audio_resampler_pull(impl->resampler, NULL, 0, &info);
+            if (ntstatus == STATUS_NO_MORE_ENTRIES) return S_FALSE;
+            if (ntstatus) return E_FAIL;
+            if (info.remaining > 0) buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
+            return S_OK;
+        }
+        return S_FALSE;
+    }
 
     if (FAILED(hr = IMediaBuffer_GetBufferAndLength(buffers[0].pBuffer, &dst_data, NULL)) ||
         FAILED(hr = IMediaBuffer_GetMaxLength(buffers[0].pBuffer, &dst_max)))
         return hr;
 
-    ntstatus = winedmo_audio_resampler_pull(impl->resampler, dst_data, dst_max, &out_size, &remaining);
+    ntstatus = winedmo_audio_resampler_pull(impl->resampler, dst_data, dst_max, &info);
     if (ntstatus == STATUS_NO_MORE_ENTRIES)
     {
         IMediaBuffer_SetLength(buffers[0].pBuffer, 0);
@@ -1149,21 +1150,15 @@ static HRESULT media_object_ProcessOutput_locked(struct resampler *impl, DWORD f
     if (ntstatus)
         return E_FAIL;
 
-    IMediaBuffer_SetLength(buffers[0].pBuffer, out_size);
-    if (impl->output_format && impl->output_format->nBlockAlign && impl->output_format->nSamplesPerSec)
+    IMediaBuffer_SetLength(buffers[0].pBuffer, info.size);
+    buffers[0].rtTimelength = info.duration;
+    buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH;
+    if (info.flags & WINEDMO_DECODER_OUT_FLAG_HAS_PTS)
     {
-        UINT64 out_frames = out_size / impl->output_format->nBlockAlign;
-        LONGLONG duration = (LONGLONG)(out_frames * 10000000ULL / impl->output_format->nSamplesPerSec);
-        buffers[0].rtTimelength = duration;
-        buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH;
-        if (impl->has_timestamp)
-        {
-            buffers[0].rtTimestamp = impl->next_timestamp;
-            buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_TIME;
-            impl->next_timestamp += duration;
-        }
+        buffers[0].rtTimestamp = info.pts;
+        buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_TIME;
     }
-    if (remaining > 0)
+    if (info.remaining > 0)
         buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
 
     return S_OK;
