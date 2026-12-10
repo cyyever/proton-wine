@@ -135,6 +135,7 @@ struct video_decoder
     IPropertyStore IPropertyStore_iface;
     IUnknown *outer;
     LONG refcount;
+    CRITICAL_SECTION cs;
 
     IMFAttributes *attributes;
     IMFAttributes *output_attributes;
@@ -310,6 +311,7 @@ static ULONG WINAPI unknown_Release(IUnknown *iface)
             IMFAttributes_Release(decoder->attributes);
         free_dmo_media_type(&decoder->dmo_input_type);
         free_dmo_media_type(&decoder->dmo_output_type);
+        DeleteCriticalSection(&decoder->cs);
         free(decoder);
     }
 
@@ -662,7 +664,9 @@ static HRESULT WINAPI transform_GetInputStreamInfo(IMFTransform *iface, DWORD id
 
     TRACE("iface %p, id %#lx, info %p.\n", iface, id, info);
 
+    EnterCriticalSection(&decoder->cs);
     *info = decoder->input_info;
+    LeaveCriticalSection(&decoder->cs);
     return S_OK;
 }
 
@@ -672,7 +676,9 @@ static HRESULT WINAPI transform_GetOutputStreamInfo(IMFTransform *iface, DWORD i
 
     TRACE("iface %p, id %#lx, info %p.\n", iface, id, info);
 
+    EnterCriticalSection(&decoder->cs);
     *info = decoder->output_info;
+    LeaveCriticalSection(&decoder->cs);
     return S_OK;
 }
 
@@ -735,19 +741,29 @@ static HRESULT WINAPI transform_GetInputAvailableType(IMFTransform *iface, DWORD
     return MFCreateVideoMediaTypeFromSubtype(decoder->input_types[index], (IMFVideoMediaType **)type);
 }
 
-static HRESULT WINAPI transform_GetOutputAvailableType(IMFTransform *iface, DWORD id,
+static HRESULT transform_GetOutputAvailableType_locked(struct video_decoder *decoder, DWORD id,
         DWORD index, IMFMediaType **type)
 {
-    struct video_decoder *decoder = impl_from_IMFTransform(iface);
-
-    TRACE("iface %p, id %#lx, index %#lx, type %p.\n", iface, id, index, type);
-
     *type = NULL;
     if (!decoder->input_type)
         return MF_E_TRANSFORM_TYPE_NOT_SET;
     if (index >= decoder->output_type_count)
         return MF_E_NO_MORE_TYPES;
     return create_output_media_type(decoder, decoder->output_types[index], NULL, type);
+}
+
+static HRESULT WINAPI transform_GetOutputAvailableType(IMFTransform *iface, DWORD id,
+        DWORD index, IMFMediaType **type)
+{
+    struct video_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, index %#lx, type %p.\n", iface, id, index, type);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetOutputAvailableType_locked(decoder, id, index, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static HRESULT update_output_info_size(struct video_decoder *decoder, UINT32 width, UINT32 height)
@@ -767,15 +783,12 @@ static HRESULT update_output_info_size(struct video_decoder *decoder, UINT32 wid
     return hr;
 }
 
-static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
+static HRESULT transform_SetInputType_locked(struct video_decoder *decoder, DWORD id, IMFMediaType *type, DWORD flags)
 {
-    struct video_decoder *decoder = impl_from_IMFTransform(iface);
     GUID major, subtype;
     UINT64 frame_size;
     HRESULT hr;
     ULONG i;
-
-    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
 
     if (!type)
     {
@@ -830,16 +843,26 @@ static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFM
     return S_OK;
 }
 
-static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
+static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
 {
     struct video_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_SetInputType_locked(decoder, id, type, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_SetOutputType_locked(struct video_decoder *decoder, DWORD id, IMFMediaType *type, DWORD flags)
+{
     UINT64 frame_size, stream_frame_size;
     IMFMediaType *output_type;
     GUID major, subtype;
     HRESULT hr;
     ULONG i;
-
-    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
 
     if (!type)
     {
@@ -919,12 +942,22 @@ static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMF
     return hr;
 }
 
-static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
+static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
 {
     struct video_decoder *decoder = impl_from_IMFTransform(iface);
     HRESULT hr;
 
-    TRACE("iface %p, id %#lx, type %p\n", iface, id, type);
+    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_SetOutputType_locked(decoder, id, type, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_GetInputCurrentType_locked(struct video_decoder *decoder, DWORD id, IMFMediaType **type)
+{
+    HRESULT hr;
 
     if (!decoder->input_type)
         return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -935,13 +968,23 @@ static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD i
     return IMFMediaType_CopyAllItems(decoder->input_type, (IMFAttributes *)*type);
 }
 
-static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
+static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
 {
     struct video_decoder *decoder = impl_from_IMFTransform(iface);
-    GUID subtype;
     HRESULT hr;
 
     TRACE("iface %p, id %#lx, type %p\n", iface, id, type);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetInputCurrentType_locked(decoder, id, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_GetOutputCurrentType_locked(struct video_decoder *decoder, DWORD id, IMFMediaType **type)
+{
+    GUID subtype;
+    HRESULT hr;
 
     if (!decoder->output_type)
         return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -950,17 +993,39 @@ static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD 
     return create_output_media_type(decoder, &subtype, decoder->output_type, type);
 }
 
-static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DWORD *flags)
+static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
 {
     struct video_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, id %#lx, flags %p.\n", iface, id, flags);
+    TRACE("iface %p, id %#lx, type %p\n", iface, id, type);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetOutputCurrentType_locked(decoder, id, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_GetInputStatus_locked(struct video_decoder *decoder, DWORD id, DWORD *flags)
+{
     if (!decoder->winedmo.handle)
         return MF_E_TRANSFORM_TYPE_NOT_SET;
 
     *flags = MFT_INPUT_STATUS_ACCEPT_DATA;
     return S_OK;
+}
+
+static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DWORD *flags)
+{
+    struct video_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, flags %p.\n", iface, id, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetInputStatus_locked(decoder, id, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static HRESULT WINAPI transform_GetOutputStatus(IMFTransform *iface, DWORD *flags)
@@ -981,12 +1046,10 @@ static HRESULT WINAPI transform_ProcessEvent(IMFTransform *iface, DWORD id, IMFM
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
+static HRESULT transform_ProcessMessage_locked(struct video_decoder *decoder, MFT_MESSAGE_TYPE message,
+        ULONG_PTR param)
 {
-    struct video_decoder *decoder = impl_from_IMFTransform(iface);
     HRESULT hr;
-
-    TRACE("iface %p, message %#x, param %Ix.\n", iface, message, param);
 
     switch (message)
     {
@@ -1031,9 +1094,21 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
     }
 }
 
-static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
+static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
 {
     struct video_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, message %#x, param %Ix.\n", iface, message, param);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_ProcessMessage_locked(decoder, message, param);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_ProcessInput_locked(struct video_decoder *decoder, DWORD id, IMFSample *sample, DWORD flags)
+{
     struct winedmo_decoder_packet pkt = {0};
     IMFMediaBuffer *buffer = NULL;
     BYTE *data = NULL;
@@ -1041,8 +1116,6 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
     LONGLONG pts = 0, duration = 0;
     NTSTATUS status;
     HRESULT hr;
-
-    TRACE("iface %p, id %#lx, sample %p, flags %#lx.\n", iface, id, sample, flags);
 
     if (!decoder->winedmo.handle)
         return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -1081,6 +1154,19 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
     if (status == STATUS_DEVICE_BUSY)
         return MF_E_NOTACCEPTING;
     return status ? E_FAIL : S_OK;
+}
+
+static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
+{
+    struct video_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, sample %p, flags %#lx.\n", iface, id, sample, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_ProcessInput_locked(decoder, id, sample, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static HRESULT output_sample(struct video_decoder *decoder, IMFSample **out, IMFSample *src_sample)
@@ -1141,10 +1227,9 @@ static HRESULT handle_stream_type_change(struct video_decoder *decoder, UINT32 r
     return MF_E_TRANSFORM_STREAM_CHANGE;
 }
 
-static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
+static HRESULT transform_ProcessOutput_locked(struct video_decoder *decoder, DWORD flags, DWORD count,
         MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
 {
-    struct video_decoder *decoder = impl_from_IMFTransform(iface);
     struct winedmo_decoder_output_info info = {0};
     IMFMediaBuffer *buffer = NULL;
     IMF2DBuffer *buffer_2d = NULL;
@@ -1159,8 +1244,6 @@ static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, 
     INT32 dst_stride;
     NTSTATUS ntstatus;
     HRESULT hr;
-
-    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
 
     if (count != 1)
         return E_INVALIDARG;
@@ -1316,6 +1399,20 @@ done:
     return hr;
 }
 
+static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
+        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+{
+    struct video_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_ProcessOutput_locked(decoder, flags, count, samples, status);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
 static const IMFTransformVtbl transform_vtbl =
 {
     transform_QueryInterface,
@@ -1415,10 +1512,9 @@ static HRESULT WINAPI media_object_GetInputType(IMediaObject *iface, DWORD index
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_GetOutputType(IMediaObject *iface, DWORD index, DWORD type_index,
+static HRESULT media_object_GetOutputType_locked(struct video_decoder *decoder, DWORD index, DWORD type_index,
         DMO_MEDIA_TYPE *type)
 {
-    struct video_decoder *decoder = impl_from_IMediaObject(iface);
     UINT64 frame_size, frame_rate;
     IMFMediaType *media_type;
     VIDEOINFOHEADER *info;
@@ -1426,8 +1522,6 @@ static HRESULT WINAPI media_object_GetOutputType(IMediaObject *iface, DWORD inde
     LONG width, height;
     UINT32 image_size;
     HRESULT hr;
-
-    TRACE("iface %p, index %lu, type_index %lu, type %p.\n", iface, index, type_index, type);
 
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
@@ -1485,6 +1579,20 @@ static HRESULT WINAPI media_object_GetOutputType(IMediaObject *iface, DWORD inde
 
     IMFMediaType_Release(media_type);
     return S_OK;
+}
+
+static HRESULT WINAPI media_object_GetOutputType(IMediaObject *iface, DWORD index, DWORD type_index,
+        DMO_MEDIA_TYPE *type)
+{
+    struct video_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu, type_index %lu, type %p.\n", iface, index, type_index, type);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_GetOutputType_locked(decoder, index, type_index, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static void extract_dmo_video_info(const DMO_MEDIA_TYPE *mt, UINT32 *width, UINT32 *height,
@@ -1583,13 +1691,10 @@ static HRESULT create_winedmo_from_dmo(const DMO_MEDIA_TYPE *in_mt, const DMO_ME
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_SetInputType(IMediaObject *iface, DWORD index,
+static HRESULT media_object_SetInputType_locked(struct video_decoder *decoder, DWORD index,
         const DMO_MEDIA_TYPE *type, DWORD flags)
 {
-    struct video_decoder *decoder = impl_from_IMediaObject(iface);
     IMFMediaType *media_type;
-
-    TRACE("iface %p, index %lu, type %p, flags %#lx.\n", iface, index, type, flags);
 
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
@@ -1624,17 +1729,28 @@ static HRESULT WINAPI media_object_SetInputType(IMediaObject *iface, DWORD index
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_SetOutputType(IMediaObject *iface, DWORD index,
+static HRESULT WINAPI media_object_SetInputType(IMediaObject *iface, DWORD index,
         const DMO_MEDIA_TYPE *type, DWORD flags)
 {
     struct video_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu, type %p, flags %#lx.\n", iface, index, type, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_SetInputType_locked(decoder, index, type, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_SetOutputType_locked(struct video_decoder *decoder, DWORD index,
+        const DMO_MEDIA_TYPE *type, DWORD flags)
+{
     struct winedmo_decoder new_dec = {0};
     INT32 new_stride = 0;
     IMFMediaType *media_type;
     unsigned int i;
     HRESULT hr;
-
-    TRACE("iface %p, index %lu, type %p, flags %#lx.\n", iface, index, type, flags);
 
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
@@ -1687,12 +1803,22 @@ static HRESULT WINAPI media_object_SetOutputType(IMediaObject *iface, DWORD inde
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_GetInputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
+static HRESULT WINAPI media_object_SetOutputType(IMediaObject *iface, DWORD index,
+        const DMO_MEDIA_TYPE *type, DWORD flags)
 {
     struct video_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, index %lu, type %p.\n", iface, index, type);
+    TRACE("iface %p, index %lu, type %p, flags %#lx.\n", iface, index, type, flags);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_SetOutputType_locked(decoder, index, type, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_GetInputCurrentType_locked(struct video_decoder *decoder, DWORD index, DMO_MEDIA_TYPE *type)
+{
     if (index != 0) return DMO_E_INVALIDSTREAMINDEX;
     if (!type) return E_POINTER;
     if (IsEqualGUID(&decoder->dmo_input_type.majortype, &GUID_NULL)) return DMO_E_TYPE_NOT_SET;
@@ -1700,17 +1826,39 @@ static HRESULT WINAPI media_object_GetInputCurrentType(IMediaObject *iface, DWOR
     return copy_dmo_media_type(type, &decoder->dmo_input_type);
 }
 
-static HRESULT WINAPI media_object_GetOutputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
+static HRESULT WINAPI media_object_GetInputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
 {
     struct video_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
     TRACE("iface %p, index %lu, type %p.\n", iface, index, type);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_GetInputCurrentType_locked(decoder, index, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_GetOutputCurrentType_locked(struct video_decoder *decoder, DWORD index, DMO_MEDIA_TYPE *type)
+{
     if (index != 0) return DMO_E_INVALIDSTREAMINDEX;
     if (!type) return E_POINTER;
     if (IsEqualGUID(&decoder->dmo_output_type.majortype, &GUID_NULL)) return DMO_E_TYPE_NOT_SET;
 
     return copy_dmo_media_type(type, &decoder->dmo_output_type);
+}
+
+static HRESULT WINAPI media_object_GetOutputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
+{
+    struct video_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu, type %p.\n", iface, index, type);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_GetOutputCurrentType_locked(decoder, index, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static HRESULT WINAPI media_object_GetInputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size,
@@ -1721,13 +1869,11 @@ static HRESULT WINAPI media_object_GetInputSizeInfo(IMediaObject *iface, DWORD i
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI media_object_GetOutputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size, DWORD *alignment)
+static HRESULT media_object_GetOutputSizeInfo_locked(struct video_decoder *decoder, DWORD index, DWORD *size,
+        DWORD *alignment)
 {
-    struct video_decoder *decoder = impl_from_IMediaObject(iface);
     IMFMediaType *media_type;
     HRESULT hr;
-
-    TRACE("iface %p, index %lu, size %p, alignment %p.\n", iface, index, size, alignment);
 
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
@@ -1744,6 +1890,19 @@ static HRESULT WINAPI media_object_GetOutputSizeInfo(IMediaObject *iface, DWORD 
     return S_OK;
 }
 
+static HRESULT WINAPI media_object_GetOutputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size, DWORD *alignment)
+{
+    struct video_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu, size %p, alignment %p.\n", iface, index, size, alignment);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_GetOutputSizeInfo_locked(decoder, index, size, alignment);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
 static HRESULT WINAPI media_object_GetInputMaxLatency(IMediaObject *iface, DWORD index, REFERENCE_TIME *latency)
 {
     FIXME("iface %p, index %lu, latency %p stub!\n", iface, index, latency);
@@ -1756,30 +1915,48 @@ static HRESULT WINAPI media_object_SetInputMaxLatency(IMediaObject *iface, DWORD
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI media_object_Flush(IMediaObject *iface)
+static HRESULT media_object_Flush_locked(struct video_decoder *decoder)
 {
-    struct video_decoder *decoder = impl_from_IMediaObject(iface);
-
-    TRACE("iface %p.\n", iface);
-
     if (!decoder->winedmo.handle)
         return DMO_E_TYPE_NOT_SET;
 
     return winedmo_video_decoder_flush(decoder->winedmo) ? E_FAIL : S_OK;
 }
 
-static HRESULT WINAPI media_object_Discontinuity(IMediaObject *iface, DWORD index)
+static HRESULT WINAPI media_object_Flush(IMediaObject *iface)
 {
     struct video_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, index %lu.\n", iface, index);
+    TRACE("iface %p.\n", iface);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_Flush_locked(decoder);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_Discontinuity_locked(struct video_decoder *decoder, DWORD index)
+{
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
     if (decoder->winedmo.handle)
         winedmo_video_decoder_drain(decoder->winedmo);
 
     return S_OK;
+}
+
+static HRESULT WINAPI media_object_Discontinuity(IMediaObject *iface, DWORD index)
+{
+    struct video_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu.\n", iface, index);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_Discontinuity_locked(decoder, index);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static HRESULT WINAPI media_object_AllocateStreamingResources(IMediaObject *iface)
@@ -1807,18 +1984,14 @@ static HRESULT WINAPI media_object_GetInputStatus(IMediaObject *iface, DWORD ind
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_ProcessInput(IMediaObject *iface, DWORD index,
+static HRESULT media_object_ProcessInput_locked(struct video_decoder *decoder, DWORD index,
         IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
 {
-    struct video_decoder *decoder = impl_from_IMediaObject(iface);
     struct winedmo_decoder_packet pkt = {0};
     BYTE *data = NULL;
     DWORD len = 0;
     NTSTATUS status;
     HRESULT hr;
-
-    TRACE("iface %p, index %lu, buffer %p, flags %#lx, timestamp %s, timelength %s.\n", iface,
-            index, buffer, flags, wine_dbgstr_longlong(timestamp), wine_dbgstr_longlong(timelength));
 
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
@@ -1846,17 +2019,29 @@ static HRESULT WINAPI media_object_ProcessInput(IMediaObject *iface, DWORD index
     return status ? E_FAIL : S_OK;
 }
 
-static HRESULT WINAPI media_object_ProcessOutput(IMediaObject *iface, DWORD flags, DWORD count,
-        DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+static HRESULT WINAPI media_object_ProcessInput(IMediaObject *iface, DWORD index,
+        IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
 {
     struct video_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu, buffer %p, flags %#lx, timestamp %s, timelength %s.\n", iface,
+            index, buffer, flags, wine_dbgstr_longlong(timestamp), wine_dbgstr_longlong(timelength));
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_ProcessInput_locked(decoder, index, buffer, flags, timestamp, timelength);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_ProcessOutput_locked(struct video_decoder *decoder, DWORD flags, DWORD count,
+        DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+{
     struct winedmo_decoder_output_info info = {0};
     BYTE *data = NULL;
     DWORD len = 0, max_len = 0;
     NTSTATUS ntstatus;
     HRESULT hr;
-
-    TRACE("iface %p, flags %#lx, count %lu, buffers %p, status %p.\n", iface, flags, count, buffers, status);
 
     if (!decoder->winedmo.handle)
         return DMO_E_TYPE_NOT_SET;
@@ -1904,10 +2089,31 @@ static HRESULT WINAPI media_object_ProcessOutput(IMediaObject *iface, DWORD flag
     return E_FAIL;
 }
 
+static HRESULT WINAPI media_object_ProcessOutput(IMediaObject *iface, DWORD flags, DWORD count,
+        DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+{
+    struct video_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, flags %#lx, count %lu, buffers %p, status %p.\n", iface, flags, count, buffers, status);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_ProcessOutput_locked(decoder, flags, count, buffers, status);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
 static HRESULT WINAPI media_object_Lock(IMediaObject *iface, LONG lock)
 {
-    FIXME("iface %p, lock %ld stub!\n", iface, lock);
-    return E_NOTIMPL;
+    struct video_decoder *decoder = impl_from_IMediaObject(iface);
+
+    TRACE("iface %p, lock %ld.\n", iface, lock);
+
+    if (lock)
+        EnterCriticalSection(&decoder->cs);
+    else
+        LeaveCriticalSection(&decoder->cs);
+    return S_OK;
 }
 
 static const IMediaObjectVtbl media_object_vtbl =
@@ -2061,6 +2267,7 @@ static HRESULT video_decoder_create_with_types(const GUID *const *input_types, U
     decoder->IMFTransform_iface.lpVtbl = &transform_vtbl;
     decoder->refcount = 1;
     decoder->outer = outer ? outer : &decoder->IUnknown_inner;
+    InitializeCriticalSection(&decoder->cs);
 
     decoder->input_type_count = input_type_count;
     decoder->input_types = input_types;
@@ -2113,6 +2320,7 @@ failed:
         IMFAttributes_Release(decoder->attributes);
     if (decoder->stream_type)
         IMFMediaType_Release(decoder->stream_type);
+    DeleteCriticalSection(&decoder->cs);
     free(decoder);
     return hr;
 }

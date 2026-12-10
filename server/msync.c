@@ -274,45 +274,6 @@ static inline void add_sem( unsigned int shm_idx, struct wait_group *group, int 
     group->nodes_head = new_node;
 }
 
-static inline void unlink_sem_node( struct sem_node *node )
-{
-    auto list = mach_semaphore_map + node->shm_idx;
-    auto group = node->group;
-
-    if (node->prev)
-        node->prev->next = node->next;
-    else
-        list->head = node->next;
-    if (node->next)
-        node->next->prev = node->prev;
-
-    if (node->group_prev)
-        node->group_prev->group_next = node->group_next;
-    else
-        group->nodes_head = node->group_next;
-    if (node->group_next)
-        node->group_next->group_prev = node->group_prev;
-
-    wait_group_release( group );
-    pool_free( node );
-}
-
-static inline void remove_sem( unsigned int shm_idx, int tid )
-{
-    struct sem_node *current, *next;
-
-    if (!valid_shm_idx( shm_idx )) return;
-
-    current = mach_semaphore_map[shm_idx].head;
-    while (current != nullptr)
-    {
-        next = current->next;
-        if (current->tid == tid)
-            unlink_sem_node( current );
-        current = next;
-    }
-}
-
 [[nodiscard]] static void *get_shm( unsigned int idx );
 
 [[nodiscard]] static inline atomic_int *msync_alive( void *shm )    { return msync_shm_alive( shm ); }
@@ -336,6 +297,46 @@ static inline void drop_regcount( atomic_int *shm )
     } while (!atomic_compare_exchange_strong_explicit( msync_regcount( shm ), &old_val, new_val, memory_order_seq_cst, memory_order_seq_cst ));
 }
 
+static inline void unlink_sem_node( struct sem_node *node )
+{
+    auto list = mach_semaphore_map + node->shm_idx;
+    auto group = node->group;
+
+    if (node->prev)
+        node->prev->next = node->next;
+    else
+        list->head = node->next;
+    if (node->next)
+        node->next->prev = node->prev;
+
+    if (node->group_prev)
+        node->group_prev->group_next = node->group_next;
+    else
+        group->nodes_head = node->group_next;
+    if (node->group_next)
+        node->group_next->group_prev = node->group_prev;
+
+    drop_regcount( (atomic_int *)get_valid_shm( node->shm_idx ) );
+    wait_group_release( group );
+    pool_free( node );
+}
+
+static inline void remove_sem( unsigned int shm_idx, int tid )
+{
+    struct sem_node *current, *next;
+
+    if (!valid_shm_idx( shm_idx )) return;
+
+    current = mach_semaphore_map[shm_idx].head;
+    while (current != nullptr)
+    {
+        next = current->next;
+        if (current->tid == tid)
+            unlink_sem_node( current );
+        current = next;
+    }
+}
+
 /* Reclaim any Mach semaphore send rights and sem_nodes left behind when a
  * client thread dies abnormally (SIGKILL / TerminateProcess / crash) while
  * blocked in msync_wait_multiple(). */
@@ -353,7 +354,6 @@ static inline void cleanup_tid_internal( int tid )
             {
                 /* Removing the last node releases its group as well. */
                 auto next_node = node->group_next;
-                drop_regcount( (atomic_int *)get_valid_shm( node->shm_idx ) );
                 unlink_sem_node( node );
                 node = next_node;
             }
@@ -373,9 +373,10 @@ static inline void destroy_all_internal( unsigned int shm_idx )
     list = mach_semaphore_map + shm_idx;
     shm = get_shm( shm_idx );
 
-    /* Drain the waiter list and zero regcount BEFORE publishing alive = 0 so
-     * msync_alloc_shm() wrapping around to this slot can never race with our
-     * cleanup or observe a non-NULL mach_semaphore_map[shm_idx].head. */
+    /* Drain the waiter list BEFORE clearing MSYNC_ALIVE_BIT so msync_alloc_shm()
+     * wrapping around to this slot can never observe a non-NULL head. Keep the
+     * generation in bits 1..31 intact so msync_alloc_shm() advances it and late
+     * REGISTER messages can detect reuse. */
     while ((current = list->head) != nullptr)
     {
         wait_group_signal( current->group );
@@ -384,8 +385,7 @@ static inline void destroy_all_internal( unsigned int shm_idx )
 
     if (shm)
     {
-        atomic_store_explicit( msync_regcount( shm ), 0, memory_order_relaxed );
-        atomic_store_explicit( msync_alive( shm ), 0, memory_order_seq_cst );
+        atomic_fetch_and_explicit( msync_alive( shm ), ~(int)MSYNC_ALIVE_BIT, memory_order_seq_cst );
         __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, (void *)shm, 0 );
     }
 }
@@ -538,23 +538,37 @@ static void *mach_message_pump( void * )
         {
             bool wake = false;
             unsigned int indices[MAXIMUM_WAIT_OBJECTS + 1];
+            unsigned int gen_tags[MAXIMUM_WAIT_OBJECTS + 1];
 
             for (i = 0; i < (int)count; i++)
             {
-                auto idx = receive_message.shm_idx[i];
+                auto raw = receive_message.shm_idx[i];
+                take_flag_bit28( &raw );
+                gen_tags[i] = (raw >> MSYNC_REG_GEN_SHIFT) & MSYNC_REG_GEN_MASK;
+                indices[i]  = raw & ((1u << MSYNC_REG_GEN_SHIFT) - 1u);
+            }
 
-                is_mutex = take_flag_bit28( &idx );
-                indices[i] = idx;
+            for (i = 0; i < (int)count; i++)
+            {
+                auto idx = indices[i];
+                uint32_t ag;
 
+                is_mutex = (receive_message.shm_idx[i] & MSYNC_REG_MUTEX_BIT) != 0;
                 if (!(addr = (atomic_int *)get_valid_shm( idx )))
+                {
+                    wake = true;
+                    break;
+                }
+                ag = (uint32_t)atomic_load_explicit( msync_alive( addr ), memory_order_seq_cst );
+                if (!msync_alive_is_live( ag ) ||
+                    (msync_alive_gen( ag ) & MSYNC_REG_GEN_MASK) != gen_tags[i])
                 {
                     wake = true;
                     break;
                 }
                 val = atomic_load_explicit( addr, memory_order_seq_cst );
                 if ((is_mutex && (val == 0 || val == ~0 || val == (int)tid)) ||
-                    (!is_mutex && val != 0) ||
-                    !atomic_load_explicit( msync_alive( addr ), memory_order_seq_cst ))
+                    (!is_mutex && val != 0))
                 {
                     wake = true;
                     break;
@@ -563,6 +577,15 @@ static void *mach_message_pump( void * )
 
             if (wake)
             {
+                for (i = 0; i < (int)count; i++)
+                {
+                    if ((addr = (atomic_int *)get_valid_shm( indices[i] )))
+                    {
+                        uint32_t ag = (uint32_t)atomic_load_explicit( msync_alive( addr ), memory_order_acquire );
+                        if ((msync_alive_gen( ag ) & MSYNC_REG_GEN_MASK) == gen_tags[i])
+                            drop_regcount( addr );
+                    }
+                }
                 semaphore_signal( sem );
                 mach_port_deallocate( mach_task_self(), sem );
                 continue;
@@ -746,6 +769,7 @@ static unsigned int shm_idx_counter = 1;
 unsigned int msync_alloc_shm( int low, int high )
 {
     unsigned int shm_idx, tries = 0;
+    uint32_t prev_ag;
     atomic_int *shm;
 
     if (!is_msync_initialized)
@@ -758,7 +782,8 @@ unsigned int msync_alloc_shm( int low, int high )
         if (!shm_idx) shm_idx = 1;
         shm = get_shm( shm_idx );
         if (!shm) fatal_error( "msync: failed to map shm slot %u\n", shm_idx );
-        if (!atomic_load_explicit( msync_alive( shm ), memory_order_acquire ))
+        prev_ag = (uint32_t)atomic_load_explicit( msync_alive( shm ), memory_order_acquire );
+        if (!msync_alive_is_live( prev_ag ))
             break;
 
         shm_idx = (shm_idx + 1) % MAX_INDEX;
@@ -769,11 +794,11 @@ unsigned int msync_alloc_shm( int low, int high )
     assert( mach_semaphore_map[shm_idx].head == nullptr );
     shm_idx_counter = (shm_idx + 1) % MAX_INDEX;
 
-    /* Initialize payload and regcount BEFORE publishing alive = 1. */
+    /* Initialize payload and regcount BEFORE publishing new (gen << 1) | 1. */
     atomic_store_explicit( &shm[0], low, memory_order_relaxed );
     atomic_store_explicit( &shm[1], high, memory_order_relaxed );
     atomic_store_explicit( msync_regcount( shm ), 0, memory_order_relaxed );
-    atomic_store_explicit( msync_alive( shm ), 1, memory_order_seq_cst );
+    atomic_store_explicit( msync_alive( shm ), (int)msync_next_alive_gen( prev_ag ), memory_order_seq_cst );
 
     return shm_idx;
 }
@@ -857,16 +882,20 @@ void msync_destroy_mutex( unsigned int shm_idx )
 void msync_abandon_mutex( unsigned int shm_idx, thread_id_t tid )
 {
     struct msync_mutex *mutex;
+    int expected = (int)tid;
 
     if (!valid_shm_idx( shm_idx )) return;
 
     mutex = get_shm( shm_idx );
-    if (atomic_load_explicit( &mutex->tid, memory_order_seq_cst ) == (int)tid)
+    /* Atomically claim abandonment with CAS and never touch mutex->count:
+     * a live victim thread can release and hand off ownership concurrently
+     * before SIGQUIT terminates it, and msync_try_grab initializes count = 1
+     * when acquiring an abandoned (~0) mutex. */
+    if (atomic_compare_exchange_strong_explicit( &mutex->tid, &expected, ~0,
+                                                 memory_order_seq_cst, memory_order_relaxed ))
     {
         if (debug_level)
             fprintf( stderr, "msync_abandon_mutex: idx=%u tid=%04x\n", shm_idx, tid );
-        mutex->count = 0;
-        atomic_store_explicit( &mutex->tid, ~0, memory_order_seq_cst );
         signal_all( shm_idx, (atomic_int *)mutex );
     }
 }

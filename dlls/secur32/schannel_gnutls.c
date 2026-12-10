@@ -1475,8 +1475,7 @@ static NTSTATUS process_attach( void *args )
     }
     else
     {
-        WARN("Setting GNUTLS_SYSTEM_PRIORITY_FILE to \"/dev/null\".\n");
-        setenv("GNUTLS_SYSTEM_PRIORITY_FILE", "/dev/null", 0);
+        WARN("GNUTLS_SYSTEM_PRIORITY_FILE is unset (skipping runtime setenv for thread safety).\n");
     }
 
 #ifdef HAVE_STATIC_GNUTLS

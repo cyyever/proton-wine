@@ -46,13 +46,28 @@ static char shm_name[WINE_RPC_SHM_NAME_LEN];
 static mach_port_t doorbell_port = MACH_PORT_NULL;
 static mach_port_t doorbell_pset = MACH_PORT_NULL;
 static struct thread *slot_threads[WINE_RPC_MAX_SLOTS];
+static uint32_t slot_gens[WINE_RPC_MAX_SLOTS];
 static uint32_t free_ring[WINE_RPC_MAX_SLOTS];
 static uint32_t free_head;
 static uint32_t free_tail;
 static uint32_t free_count;
+struct quarantined_slot
+{
+    uint32_t slot_id;
+    timeout_t reuse_after;
+};
+static struct quarantined_slot quarantine_ring[WINE_RPC_MAX_SLOTS];
+static uint32_t quarantine_head;
+static uint32_t quarantine_tail;
+static uint32_t quarantine_count;
 static uint32_t active_word_limit; /* 1 + highest bitmap word with a live slot */
 static uint32_t word_live_count[WINE_RPC_BITMAP_WORDS];
+static uint32_t drain_cursor;
 static int shm_rpc_ready;
+
+/* Hold slots detached mid-WRITING out of free_ring for 200 ms so a killed
+ * client's in-flight memcpy finishes before any new thread reuses the page. */
+static constexpr timeout_t SHM_RPC_QUARANTINE_TICKS = 200 * TICKS_PER_SEC / 1000;
 
 /* Time-based adaptive spin window (50 us) while a burst is active:
  * covers inter-RPC Win32 client gaps (1-40 us) with zero syscalls, then drops
@@ -98,19 +113,74 @@ void shm_rpc_drain_doorbell(void)
     }
 }
 
+static void shm_rpc_reclaim_quarantine(void)
+{
+    while (quarantine_count > 0 && current_time >= quarantine_ring[quarantine_head].reuse_after)
+    {
+        uint32_t slot_id = quarantine_ring[quarantine_head].slot_id;
+        quarantine_head = (quarantine_head + 1u) % WINE_RPC_MAX_SLOTS;
+        quarantine_count--;
+        free_ring[free_tail] = slot_id;
+        free_tail = (free_tail + 1u) % WINE_RPC_MAX_SLOTS;
+        free_count++;
+    }
+}
+
+void shm_rpc_disable_fallback(void)
+{
+    if (!shm_rpc_ready || !shm_hdr) return;
+
+    shm_rpc_ready = 0;
+    atomic_store_explicit( &shm_hdr->srv_dead, WINE_RPC_SRV_FALLBACK, memory_order_release );
+    for (uint32_t i = 0; i < WINE_RPC_MAX_SLOTS; i++)
+    {
+        struct thread *thread = slot_threads[i];
+        if (!thread) continue;
+        uint32_t tid_idx = thread->id >> 2;
+        struct wine_rpc_slot *slot = shm_rpc_slot_ptr( shm_hdr, i );
+
+        if (tid_idx < WINE_RPC_TID_TABLE_SIZE)
+            atomic_store_explicit( &shm_hdr->tid_to_slot[tid_idx], 0u, memory_order_release );
+        thread->shm_rpc_slot = -1;
+        slot_threads[i] = NULL;
+        /* Preserve an unread REPLY_READY so the client consumes its already-executed
+         * reply rather than re-sending the request over the pipe. */
+        {
+            uint64_t cur = atomic_load_explicit( &slot->state_gen, memory_order_acquire );
+            while (shm_rpc_state_of( cur ) != WINE_RPC_SLOT_REPLY_READY &&
+                   shm_rpc_state_of( cur ) != WINE_RPC_SLOT_CLOSED)
+            {
+                if (atomic_compare_exchange_weak_explicit(
+                        &slot->state_gen, &cur,
+                        shm_rpc_pack_state( slot_gens[i], WINE_RPC_SLOT_FALLBACK ),
+                        memory_order_seq_cst, memory_order_acquire ))
+                {
+                    if (atomic_load_explicit( &slot->cli_sleeping, memory_order_seq_cst ))
+                        os_sync_wake_by_address_any( &slot->state_gen, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
+                    break;
+                }
+            }
+        }
+    }
+    memset( word_live_count, 0, sizeof(word_live_count) );
+    active_word_limit = 0;
+}
+
 static void shm_rpc_cleanup(void)
 {
     if (shm_hdr)
     {
-        atomic_store_explicit( &shm_hdr->srv_dead, 1u, memory_order_release );
+        atomic_store_explicit( &shm_hdr->srv_dead, WINE_RPC_SRV_DEAD, memory_order_release );
         for (uint32_t i = 0; i < WINE_RPC_MAX_SLOTS; i++)
         {
             if (slot_threads[i])
             {
                 struct wine_rpc_slot *slot = shm_rpc_slot_ptr( shm_hdr, i );
-                atomic_store_explicit( &slot->state, WINE_RPC_SLOT_CLOSED, memory_order_seq_cst );
+                atomic_store_explicit( &slot->state_gen,
+                                       shm_rpc_pack_state( slot_gens[i], WINE_RPC_SLOT_CLOSED ),
+                                       memory_order_seq_cst );
                 if (atomic_load_explicit( &slot->cli_sleeping, memory_order_seq_cst ))
-                    os_sync_wake_by_address_any( &slot->state, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
+                    os_sync_wake_by_address_any( &slot->state_gen, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
             }
         }
         munmap( shm_hdr, WINE_RPC_SHM_TOTAL_SIZE );
@@ -200,12 +270,19 @@ void shm_rpc_init(void)
     mach_port_deallocate( mach_task_self(), bootstrap_port );
 
     for (uint32_t i = 0; i < WINE_RPC_MAX_SLOTS; i++)
+    {
         free_ring[i] = i;
+        slot_gens[i] = 0;
+    }
     memset( word_live_count, 0, sizeof(word_live_count) );
     active_word_limit = 0;
+    drain_cursor = 0;
     free_head = 0;
     free_tail = 0;
     free_count = WINE_RPC_MAX_SLOTS;
+    quarantine_head = 0;
+    quarantine_tail = 0;
+    quarantine_count = 0;
 
     atomic_store_explicit( &shm_hdr->version, WINE_RPC_SHM_VERSION, memory_order_relaxed );
     atomic_store_explicit( &shm_hdr->magic, WINE_RPC_SHM_MAGIC, memory_order_release );
@@ -215,10 +292,11 @@ void shm_rpc_init(void)
 
 void shm_rpc_attach_thread( struct thread *thread )
 {
-    uint32_t tid_idx, slot_id;
+    uint32_t tid_idx, slot_id, gen;
     struct wine_rpc_slot *slot;
 
     if (!shm_rpc_ready || !thread || thread->shm_rpc_slot >= 0) return;
+    if (quarantine_count) shm_rpc_reclaim_quarantine();
     if (!free_count) return;
 
     tid_idx = thread->id >> 2;
@@ -227,6 +305,9 @@ void shm_rpc_attach_thread( struct thread *thread )
     slot_id = free_ring[free_head];
     free_head = (free_head + 1u) % WINE_RPC_MAX_SLOTS;
     free_count--;
+
+    gen = ++slot_gens[slot_id];
+    if (!gen) gen = ++slot_gens[slot_id];
 
     slot_threads[slot_id] = thread;
     thread->shm_rpc_slot = (int)slot_id;
@@ -242,16 +323,16 @@ void shm_rpc_attach_thread( struct thread *thread )
     slot->req_size = 0;
     slot->rep_size = 0;
     slot->max_reply_size = 0;
-    slot->owner_tid = thread->id;
-    atomic_store_explicit( &slot->state, WINE_RPC_SLOT_IDLE, memory_order_release );
+    atomic_store_explicit( &slot->owner_tid, thread->id, memory_order_relaxed );
+    atomic_store_explicit( &slot->state_gen, shm_rpc_pack_state( gen, WINE_RPC_SLOT_IDLE ), memory_order_release );
 
     atomic_store_explicit( &shm_hdr->tid_to_slot[tid_idx], (uint16_t)(slot_id + 1u), memory_order_release );
 }
 
 void shm_rpc_detach_thread( struct thread *thread )
 {
-    uint32_t slot_id, tid_idx, word;
-    uint64_t bit;
+    uint32_t slot_id, tid_idx, word, gen;
+    uint64_t bit, old_sg;
     struct wine_rpc_slot *slot;
 
     if (!shm_rpc_ready || !thread || thread->shm_rpc_slot < 0) return;
@@ -267,11 +348,14 @@ void shm_rpc_detach_thread( struct thread *thread )
     bit = 1ULL << (slot_id & 63u);
     atomic_fetch_and_explicit( &shm_hdr->pending_bitmap[word], ~bit, memory_order_acq_rel );
 
+    gen = slot_gens[slot_id];
     slot = shm_rpc_slot_ptr( shm_hdr, slot_id );
-    slot->owner_tid = 0;
-    atomic_store_explicit( &slot->state, WINE_RPC_SLOT_CLOSED, memory_order_seq_cst );
+    atomic_store_explicit( &slot->owner_tid, 0u, memory_order_relaxed );
+    old_sg = atomic_exchange_explicit( &slot->state_gen,
+                                       shm_rpc_pack_state( gen, WINE_RPC_SLOT_CLOSED ),
+                                       memory_order_seq_cst );
     if (atomic_load_explicit( &slot->cli_sleeping, memory_order_seq_cst ))
-        os_sync_wake_by_address_any( &slot->state, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
+        os_sync_wake_by_address_any( &slot->state_gen, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
 
     slot_threads[slot_id] = NULL;
     if (word_live_count[word] > 0)
@@ -280,9 +364,20 @@ void shm_rpc_detach_thread( struct thread *thread )
         while (active_word_limit > 0 && word_live_count[active_word_limit - 1u] == 0)
             active_word_limit--;
     }
-    free_ring[free_tail] = slot_id;
-    free_tail = (free_tail + 1u) % WINE_RPC_MAX_SLOTS;
-    free_count++;
+
+    if (shm_rpc_state_of( old_sg ) == WINE_RPC_SLOT_WRITING && quarantine_count < WINE_RPC_MAX_SLOTS)
+    {
+        quarantine_ring[quarantine_tail].slot_id = slot_id;
+        quarantine_ring[quarantine_tail].reuse_after = current_time + SHM_RPC_QUARANTINE_TICKS;
+        quarantine_tail = (quarantine_tail + 1u) % WINE_RPC_MAX_SLOTS;
+        quarantine_count++;
+    }
+    else
+    {
+        free_ring[free_tail] = slot_id;
+        free_tail = (free_tail + 1u) % WINE_RPC_MAX_SLOTS;
+        free_count++;
+    }
 }
 
 int shm_rpc_is_shm_ptr( const void *ptr )
@@ -332,10 +427,15 @@ static inline int shm_rpc_has_pending_fast(void)
 static int shm_rpc_drain_once( int max_requests )
 {
     uint32_t limit = active_word_limit;
+    uint32_t start;
     int handled = 0;
 
-    for (uint32_t w = 0; w < limit && handled < max_requests; w++)
+    if (!limit) return 0;
+    start = drain_cursor % limit;
+
+    for (uint32_t i = 0; i < limit && handled < max_requests; i++)
     {
+        uint32_t w = (start + i) % limit;
         uint64_t bits = atomic_load_explicit( &shm_hdr->pending_bitmap[w], memory_order_relaxed );
         if (!bits) continue;
 
@@ -346,18 +446,22 @@ static int shm_rpc_drain_once( int max_requests )
             uint32_t slot_id = (w << 6) | bit_idx;
             struct thread *thread;
             struct wine_rpc_slot *slot;
+            uint32_t gen;
             bits &= bits - 1ULL;
 
             thread = slot_threads[slot_id];
             if (!thread || thread->shm_rpc_slot != (int)slot_id) continue;
 
+            gen = slot_gens[slot_id];
             slot = shm_rpc_slot_ptr( shm_hdr, slot_id );
-            if (atomic_load_explicit( &slot->state, memory_order_acquire ) != WINE_RPC_SLOT_REQ_READY)
+            if (atomic_load_explicit( &slot->state_gen, memory_order_acquire ) !=
+                shm_rpc_pack_state( gen, WINE_RPC_SLOT_REQ_READY ))
                 continue;
 
-            handle_shm_request( thread, slot );
+            handle_shm_request( thread, slot, gen );
             handled++;
         }
+        drain_cursor = (w + 1u) % limit;
     }
     return handled;
 }

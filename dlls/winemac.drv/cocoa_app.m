@@ -465,11 +465,21 @@ static NSString* WineLocalizedString(unsigned int stringID)
         return CFEqual(source1, source2);
     }
 
-static atomic_int cached_using_input_method = -1;
+/* Packed (generation << 2) | state: 0 = invalid, 1 = false, 2 = true.
+ * Bumping generation on invalidation ensures an in-flight OnMainThread query
+ * never overwrites a newer invalidation with a stale value. */
+static atomic_uint_least64_t cached_using_input_method = 0;
 
 static inline void invalidate_using_input_method_cache(void)
 {
-    atomic_store_explicit(&cached_using_input_method, -1, memory_order_release);
+    uint64_t cur = atomic_load_explicit(&cached_using_input_method, memory_order_relaxed);
+    for (;;)
+    {
+        uint64_t next = ((cur >> 2) + 1ULL) << 2;
+        if (atomic_compare_exchange_weak_explicit(&cached_using_input_method, &cur, next,
+                                                  memory_order_release, memory_order_relaxed))
+            break;
+    }
 }
 
     - (void) keyboardSelectionDidChange:(BOOL)force
@@ -2694,15 +2704,23 @@ void macdrv_quit_reply(int reply)
  */
 bool macdrv_using_input_method(void)
 {
-    int cached = atomic_load_explicit(&cached_using_input_method, memory_order_acquire);
+    uint64_t cached = atomic_load_explicit(&cached_using_input_method, memory_order_acquire);
+    uint64_t state = cached & 3ULL;
     __block bool ret;
 
-    if (cached >= 0)
-        return cached != 0;
+    if (state)
+        return state == 2ULL;
 
     OnMainThread(^{
+        uint64_t before = atomic_load_explicit(&cached_using_input_method, memory_order_acquire);
         ret = [[WineApplicationController sharedController] inputSourceIsInputMethod];
-        atomic_store_explicit(&cached_using_input_method, ret ? 1 : 0, memory_order_release);
+        if ((before & 3ULL) == 0ULL)
+        {
+            uint64_t expected = before;
+            uint64_t desired = (before & ~3ULL) | (ret ? 2ULL : 1ULL);
+            atomic_compare_exchange_strong_explicit(&cached_using_input_method, &expected, desired,
+                                                    memory_order_release, memory_order_relaxed);
+        }
     });
 
     return ret;

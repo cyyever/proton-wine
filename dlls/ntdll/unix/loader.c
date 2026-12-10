@@ -480,6 +480,11 @@ static void init_paths(void)
 #endif
     }
 
+    /* Set default GnuTLS priority file during single-threaded startup so
+     * dynamically loaded bcrypt/secur32 never call setenv() concurrently with
+     * getenv() readers in other threads. */
+    setenv( "GNUTLS_SYSTEM_PRIORITY_FILE", "/dev/null", 0 );
+
     set_dll_path();
     set_system_dll_path();
     set_home_dir();

@@ -7081,6 +7081,21 @@ static HKEY open_hkcu(void)
     return reg_open_key( NULL, bufferW, len * sizeof(WCHAR) );
 }
 
+static BOOL host_font_cache_present(void)
+{
+    UNICODE_STRING nameW = { sizeof(host_fonts_cache_valueW) - sizeof(WCHAR),
+                             sizeof(host_fonts_cache_valueW) - sizeof(WCHAR),
+                             (WCHAR *)host_fonts_cache_valueW };
+    KEY_VALUE_PARTIAL_INFORMATION info;
+    ULONG result_len = 0;
+    NTSTATUS status;
+
+    if (!wine_fonts_cache_key) return FALSE;
+    status = NtQueryValueKey( wine_fonts_cache_key, &nameW, KeyValuePartialInformation,
+                              &info, sizeof(info), &result_len );
+    return !status || status == STATUS_BUFFER_OVERFLOW || status == STATUS_BUFFER_TOO_SMALL;
+}
+
 /***********************************************************************
  *              font_init
  */
@@ -7089,7 +7104,9 @@ UINT font_init(void)
     OBJECT_ATTRIBUTES attr = { sizeof(attr) };
     UNICODE_STRING name;
     HANDLE mutex;
-    DWORD disposition;
+    DWORD disposition = 0;
+    NTSTATUS wait_status;
+    BOOL populated = FALSE;
     UINT dpi = 0;
 
     static WCHAR wine_font_mutexW[] =
@@ -7121,12 +7138,13 @@ UINT font_init(void)
         font_funcs->load_fonts();
         return dpi;
     }
-    NtWaitForSingleObject( mutex, FALSE, NULL );
+    wait_status = NtWaitForSingleObject( mutex, FALSE, NULL );
 
     wine_fonts_cache_key = reg_create_key( wine_fonts_key, cacheW, sizeof(cacheW),
                                            REG_OPTION_VOLATILE, &disposition );
 
-    if (disposition == REG_CREATED_NEW_KEY)
+    if (wine_fonts_cache_key &&
+        (disposition == REG_CREATED_NEW_KEY || wait_status == STATUS_ABANDONED_WAIT_0 || !host_font_cache_present()))
     {
         recording_host_fonts = TRUE;
         font_funcs->load_fonts();
@@ -7134,12 +7152,13 @@ UINT font_init(void)
         save_host_fonts_to_cache();
         load_registry_fonts();
         update_external_font_keys();
+        populated = TRUE;
     }
 
     NtReleaseMutant( mutex, NULL );
     NtClose( mutex );
 
-    if (disposition != REG_CREATED_NEW_KEY)
+    if (!populated)
     {
         if (!load_host_fonts_from_cache())
             font_funcs->load_fonts();

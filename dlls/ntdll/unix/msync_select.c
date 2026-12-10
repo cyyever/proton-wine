@@ -139,26 +139,46 @@ static NTSTATUS msync_wait_all(
 
         for (i = 0; i < (int)count; i++)
             if (objs[i] && !msync_ready( objs[i], current_tid )) break;
-        if (i < (int)count) continue;
-
-        for (i = 0; i < (int)count; i++)
-        {
-            auto obj = objs[i];
-            NTSTATUS grabbed;
-
-            if (!obj) continue;
-            grabbed = msync_try_grab( obj, current_tid );
-            if (grabbed == STATUS_ABANDONED)
-                abandoned = true;
-            else if (grabbed != STATUS_SUCCESS)
-                break;
-        }
-
         if (i < (int)count)
         {
-            while (i--)
-                if (objs[i]) msync_ungrab( objs[i] );
+            if (timeout && (!timeout->QuadPart || update_timeout( end ) <= 0))
+            {
+                TRACE( "Wait timed out.\n" );
+                return STATUS_TIMEOUT;
+            }
             continue;
+        }
+
+        {
+            bool grabbed_abandoned[MAXIMUM_WAIT_OBJECTS] = {};
+
+            for (i = 0; i < (int)count; i++)
+            {
+                auto obj = objs[i];
+                NTSTATUS grabbed;
+
+                if (!obj) continue;
+                grabbed = msync_try_grab( obj, current_tid );
+                if (grabbed == STATUS_ABANDONED)
+                {
+                    grabbed_abandoned[i] = true;
+                    abandoned = true;
+                }
+                else if (grabbed != STATUS_SUCCESS)
+                    break;
+            }
+
+            if (i < (int)count)
+            {
+                while (i--)
+                    if (objs[i]) msync_ungrab( objs[i], current_tid, grabbed_abandoned[i] );
+                if (timeout && (!timeout->QuadPart || update_timeout( end ) <= 0))
+                {
+                    TRACE( "Wait timed out.\n" );
+                    return STATUS_TIMEOUT;
+                }
+                continue;
+            }
         }
 
         if (abandoned)
@@ -180,10 +200,11 @@ static NTSTATUS msync_wait_all(
     shm = msync_get_shm( (unsigned int)idx );
     if (!shm) return false;
 
-    apc_obj->type    = MSYNC_MANUAL_SERVER;
-    apc_obj->shm_idx = (unsigned int)idx;
-    apc_obj->shm     = shm;
-    apc_obj->access  = SYNCHRONIZE;
+    apc_obj->type      = MSYNC_MANUAL_SERVER;
+    apc_obj->shm_idx   = (unsigned int)idx;
+    apc_obj->shm       = shm;
+    apc_obj->access    = SYNCHRONIZE;
+    apc_obj->alive_gen = (uint32_t)atomic_load_explicit( msync_shm_alive( shm ), memory_order_acquire );
     return true;
 }
 
@@ -230,13 +251,13 @@ NTSTATUS msync_wait_objects( DWORD count, const HANDLE *handles, BOOLEAN wait_an
         objs[i] = &objs_storage[i];
     }
 
-    /* Windows rejects duplicate handles in a WaitAll set. */
+    /* Windows rejects duplicate handles or duplicated underlying objects in a WaitAll set. */
     if (!wait_any && count > 1)
     {
         DWORD j;
         for (i = 0; i < count; i++)
             for (j = i + 1; j < count; j++)
-                if (handles[i] == handles[j])
+                if (handles[i] == handles[j] || objs_storage[i].shm_idx == objs_storage[j].shm_idx)
                     return STATUS_INVALID_PARAMETER;
     }
 

@@ -138,13 +138,26 @@ NTSTATUS msync_get_object( HANDLE handle, struct msync *out )
 
     if (!handle) return STATUS_INVALID_HANDLE;
 
-    if (get_cached_object( handle, out )) return STATUS_SUCCESS;
+    if (get_cached_object( handle, out ))
+    {
+        uint32_t ag = (uint32_t)atomic_load_explicit( msync_alive( out ), memory_order_acquire );
+        if (msync_alive_is_live( ag ))
+        {
+            out->alive_gen = ag;
+            return STATUS_SUCCESS;
+        }
+    }
 
     server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
     if (get_cached_object( handle, out ))
     {
-        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
-        return STATUS_SUCCESS;
+        uint32_t ag = (uint32_t)atomic_load_explicit( msync_alive( out ), memory_order_acquire );
+        if (msync_alive_is_live( ag ))
+        {
+            out->alive_gen = ag;
+            server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+            return STATUS_SUCCESS;
+        }
     }
 
     SERVER_START_REQ( get_inproc_sync_fd )
@@ -167,18 +180,20 @@ NTSTATUS msync_get_object( HANDLE handle, struct msync *out )
         else
         {
             add_to_list( handle, type, shm_idx, access );
-            out->shm     = shm;
-            out->type    = type;
-            out->shm_idx = shm_idx;
-            out->access  = access;
+            out->shm       = shm;
+            out->type      = type;
+            out->shm_idx   = shm_idx;
+            out->access    = access;
+            out->alive_gen = (uint32_t)atomic_load_explicit( msync_shm_alive( shm ), memory_order_acquire );
         }
     }
     else
     {
-        out->shm     = nullptr;
-        out->type    = 0;
-        out->shm_idx = 0;
-        out->access  = access;
+        out->shm       = nullptr;
+        out->type      = 0;
+        out->shm_idx   = 0;
+        out->access    = access;
+        out->alive_gen = 0;
     }
 
     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
@@ -212,13 +227,7 @@ NTSTATUS msync_close( HANDLE handle )
 
 static inline void signal_all( const struct msync *obj )
 {
-    __thread static mach_msg_header_t send_header;
-
-    if (!msync_signal_wake( &send_header, obj->shm_idx, obj->shm, msync_server_port ))
-        return;
-
-    mach_msg2( &send_header, MACH_SEND_MSG, send_header.msgh_size, 0,
-               MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, 0 );
+    msync_signal_all_obj( obj );
 }
 
 [[nodiscard]] static NTSTATUS get_typed_object( HANDLE handle, bool (*type_ok)(enum msync_type),
@@ -248,6 +257,7 @@ NTSTATUS msync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev )
         return ret;
 
     if (!count) return STATUS_INVALID_PARAMETER;
+    if (!msync_obj_is_alive( &obj )) return STATUS_INVALID_HANDLE;
 
     semaphore = obj.shm;
     do
@@ -292,6 +302,7 @@ NTSTATUS msync_set_event( HANDLE handle, LONG *prev )
 
     if ((ret = get_typed_object( handle, msync_type_is_settable_event, EVENT_MODIFY_STATE, &obj )))
         return ret;
+    if (!msync_obj_is_alive( &obj )) return STATUS_INVALID_HANDLE;
 
     event = obj.shm;
     if (!(current = atomic_exchange_explicit( &event->signaled, 1, memory_order_seq_cst )))
@@ -312,6 +323,7 @@ NTSTATUS msync_reset_event( HANDLE handle, LONG *prev )
 
     if ((ret = get_typed_object( handle, msync_type_is_settable_event, EVENT_MODIFY_STATE, &obj )))
         return ret;
+    if (!msync_obj_is_alive( &obj )) return STATUS_INVALID_HANDLE;
 
     event = obj.shm;
     current = atomic_exchange_explicit( &event->signaled, 0, memory_order_seq_cst );
@@ -331,6 +343,7 @@ NTSTATUS msync_pulse_event( HANDLE handle, LONG *prev )
 
     if ((ret = get_typed_object( handle, msync_type_is_settable_event, EVENT_MODIFY_STATE, &obj )))
         return ret;
+    if (!msync_obj_is_alive( &obj )) return STATUS_INVALID_HANDLE;
 
     event = obj.shm;
     if (!(current = atomic_exchange_explicit( &event->signaled, 1, memory_order_seq_cst )))
@@ -338,7 +351,8 @@ NTSTATUS msync_pulse_event( HANDLE handle, LONG *prev )
 
     sched_yield();
 
-    atomic_store_explicit( &event->signaled, 0, memory_order_seq_cst );
+    if (msync_obj_is_alive( &obj ))
+        atomic_store_explicit( &event->signaled, 0, memory_order_seq_cst );
 
     if (prev) *prev = current;
     return STATUS_SUCCESS;
@@ -366,25 +380,41 @@ NTSTATUS msync_release_mutex( HANDLE handle, LONG *prev )
 {
     struct msync obj;
     struct mutex *mutex;
+    int current_tid = (int)GetCurrentThreadId();
+    int count;
     NTSTATUS ret;
 
     TRACE( "%p, %p.\n", handle, prev );
 
     if ((ret = get_typed_object( handle, msync_type_is_mutex, 0, &obj )))
         return ret;
+    if (!msync_obj_same_gen( &obj ))
+        return STATUS_INVALID_HANDLE;
 
     mutex = obj.shm;
-    if (atomic_load_explicit( &mutex->tid, memory_order_acquire ) != (int)GetCurrentThreadId())
+    if (atomic_load_explicit( &mutex->tid, memory_order_acquire ) != current_tid)
         return STATUS_MUTANT_NOT_OWNED;
 
-    if (prev) *prev = 1 - mutex->count;
+    count = atomic_load_explicit( &mutex->count, memory_order_relaxed );
+    if (count <= 0)
+        return STATUS_MUTANT_NOT_OWNED;
 
-    if (!--mutex->count)
+    if (count > 1)
     {
-        atomic_store_explicit( &mutex->tid, 0, memory_order_seq_cst );
+        atomic_store_explicit( &mutex->count, count - 1, memory_order_relaxed );
+    }
+    else
+    {
+        int expected = current_tid;
+        /* Do NOT clear mutex->count here: a concurrent msync_abandon_mutex +
+         * new owner could already have taken ownership and set count = 1. */
+        if (!atomic_compare_exchange_strong_explicit( &mutex->tid, &expected, 0,
+                                                      memory_order_seq_cst, memory_order_relaxed ))
+            return STATUS_MUTANT_NOT_OWNED;
         signal_all( &obj );
     }
 
+    if (prev) *prev = 1 - count;
     return STATUS_SUCCESS;
 }
 
@@ -394,7 +424,7 @@ NTSTATUS msync_query_mutex( HANDLE handle, void *info )
     struct mutex *mutex;
     MUTANT_BASIC_INFORMATION *out = info;
     NTSTATUS ret;
-    int tid;
+    int tid, count;
 
     TRACE( "handle %p, info %p.\n", handle, info );
 
@@ -403,7 +433,9 @@ NTSTATUS msync_query_mutex( HANDLE handle, void *info )
 
     mutex = obj.shm;
     tid = atomic_load_explicit( &mutex->tid, memory_order_acquire );
-    out->CurrentCount   = (tid && tid != ~0) ? (1 - mutex->count) : 1;
+    count = atomic_load_explicit( &mutex->count, memory_order_acquire );
+    if (tid && tid != ~0 && count <= 0) count = 1;
+    out->CurrentCount   = (tid && tid != ~0) ? (1 - count) : 1;
     out->OwnedByCaller  = (tid == (int)GetCurrentThreadId());
     out->AbandonedState = (tid == ~0);
     return STATUS_SUCCESS;

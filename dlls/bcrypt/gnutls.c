@@ -29,6 +29,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <pthread.h>
 #include <sys/types.h>
 #include <dlfcn.h>
 #include <gnutls/gnutls.h>
@@ -477,8 +478,7 @@ static NTSTATUS gnutls_process_attach( void *args )
     }
     else
     {
-        WARN("Setting GNUTLS_SYSTEM_PRIORITY_FILE to \"/dev/null\".\n");
-        setenv("GNUTLS_SYSTEM_PRIORITY_FILE", "/dev/null", 0);
+        WARN("GNUTLS_SYSTEM_PRIORITY_FILE is unset (skipping runtime setenv for thread safety).\n");
     }
 
 #ifdef HAVE_STATIC_GNUTLS
@@ -3137,6 +3137,21 @@ static NTSTATUS key_rsa_raw_crypt( struct key *key, BOOL is_decrypt, const UCHAR
 }
 #endif
 
+/* Striped locks serializing GnuTLS RSA key operations: gnutls_*_set_spki()
+ * mutates privkey/pubkey internal OAEP SPKI state in place. */
+static pthread_mutex_t rsa_key_locks[16] =
+{
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+};
+
+static inline pthread_mutex_t *rsa_key_lock( const struct key *key )
+{
+    return &rsa_key_locks[((uintptr_t)key >> 4) & 15];
+}
+
 static NTSTATUS key_asymmetric_decrypt( void *args )
 {
     const struct key_asymmetric_decrypt_params *params = args;
@@ -3153,34 +3168,49 @@ static NTSTATUS key_asymmetric_decrypt( void *args )
                                   params->output, params->output_len, params->ret_len );
 #endif
 
-    if (params->key->alg_id == ALG_ID_RSA && params->flags & BCRYPT_PAD_OAEP)
     {
-        BCRYPT_OAEP_PADDING_INFO *pad = params->padding;
-        gnutls_digest_algorithm_t dig;
-        gnutls_datum_t label;
+        BOOL locked = (params->key->alg_id == ALG_ID_RSA);
+        pthread_mutex_t *lock = locked ? rsa_key_lock( params->key ) : NULL;
 
-        if (!pad || !pad->pszAlgId)
+        if (locked) pthread_mutex_lock( lock );
+
+        if (params->key->alg_id == ALG_ID_RSA && params->flags & BCRYPT_PAD_OAEP)
         {
-            WARN( "padding info not found\n" );
-            return STATUS_INVALID_PARAMETER;
+            BCRYPT_OAEP_PADDING_INFO *pad = params->padding;
+            gnutls_digest_algorithm_t dig;
+            gnutls_datum_t label;
+
+            if (!pad || !pad->pszAlgId)
+            {
+                if (locked) pthread_mutex_unlock( lock );
+                WARN( "padding info not found\n" );
+                return STATUS_INVALID_PARAMETER;
+            }
+            if ((dig = get_digest_from_id( pad->pszAlgId )) == GNUTLS_DIG_UNKNOWN)
+            {
+                if (locked) pthread_mutex_unlock( lock );
+                FIXME( "hash algorithm %s not recognized\n", debugstr_w(pad->pszAlgId) );
+                return STATUS_NOT_SUPPORTED;
+            }
+
+            label.data = pad->pbLabel;
+            label.size = pad->cbLabel;
+            if ((status = privkey_set_rsa_oaep_params( key_data(params->key)->a.privkey, dig, &label )))
+            {
+                if (locked) pthread_mutex_unlock( lock );
+                return status;
+            }
         }
-        if ((dig = get_digest_from_id( pad->pszAlgId )) == GNUTLS_DIG_UNKNOWN)
+
+        e.data = params->input;
+        e.size = params->input_len;
+        ret = pgnutls_privkey_decrypt_data( key_data(params->key)->a.privkey, 0, &e, &d );
+        if (locked) pthread_mutex_unlock( lock );
+        if (ret)
         {
-            FIXME( "hash algorithm %s not recognized\n", debugstr_w(pad->pszAlgId) );
-            return STATUS_NOT_SUPPORTED;
+            pgnutls_perror( ret );
+            return STATUS_INTERNAL_ERROR;
         }
-
-        label.data = pad->pbLabel;
-        label.size = pad->cbLabel;
-        if ((status = privkey_set_rsa_oaep_params( key_data(params->key)->a.privkey, dig, &label ))) return status;
-    }
-
-    e.data = params->input;
-    e.size = params->input_len;
-    if ((ret = pgnutls_privkey_decrypt_data( key_data(params->key)->a.privkey, 0, &e, &d )))
-    {
-        pgnutls_perror( ret );
-        return STATUS_INTERNAL_ERROR;
     }
 
     *params->ret_len = d.size;
@@ -3537,34 +3567,49 @@ static NTSTATUS key_asymmetric_encrypt( void *args )
                                   params->output, params->output_len, params->ret_len );
 #endif
 
-    if (params->key->alg_id == ALG_ID_RSA && params->flags & BCRYPT_PAD_OAEP)
     {
-        BCRYPT_OAEP_PADDING_INFO *pad = params->padding;
-        gnutls_digest_algorithm_t dig;
-        gnutls_datum_t label;
+        BOOL locked = (params->key->alg_id == ALG_ID_RSA);
+        pthread_mutex_t *lock = locked ? rsa_key_lock( params->key ) : NULL;
 
-        if (!pad || !pad->pszAlgId || !pad->pbLabel)
+        if (locked) pthread_mutex_lock( lock );
+
+        if (params->key->alg_id == ALG_ID_RSA && params->flags & BCRYPT_PAD_OAEP)
         {
-            WARN( "padding info not found\n" );
-            return STATUS_INVALID_PARAMETER;
+            BCRYPT_OAEP_PADDING_INFO *pad = params->padding;
+            gnutls_digest_algorithm_t dig;
+            gnutls_datum_t label;
+
+            if (!pad || !pad->pszAlgId || !pad->pbLabel)
+            {
+                if (locked) pthread_mutex_unlock( lock );
+                WARN( "padding info not found\n" );
+                return STATUS_INVALID_PARAMETER;
+            }
+            if ((dig = get_digest_from_id( pad->pszAlgId )) == GNUTLS_DIG_UNKNOWN)
+            {
+                if (locked) pthread_mutex_unlock( lock );
+                FIXME( "hash algorithm %s not recognized\n", debugstr_w(pad->pszAlgId) );
+                return STATUS_NOT_SUPPORTED;
+            }
+
+            label.data = pad->pbLabel;
+            label.size = pad->cbLabel;
+            if ((status = pubkey_set_rsa_oaep_params( key_data(params->key)->a.pubkey, dig, &label )))
+            {
+                if (locked) pthread_mutex_unlock( lock );
+                return status;
+            }
         }
-        if ((dig = get_digest_from_id( pad->pszAlgId )) == GNUTLS_DIG_UNKNOWN)
+
+        d.data = params->input;
+        d.size = params->input_len;
+        ret = pgnutls_pubkey_encrypt_data(key_data(params->key)->a.pubkey, 0, &d, &e);
+        if (locked) pthread_mutex_unlock( lock );
+        if (ret)
         {
-            FIXME( "hash algorithm %s not recognized\n", debugstr_w(pad->pszAlgId) );
-            return STATUS_NOT_SUPPORTED;
+            pgnutls_perror( ret );
+            return STATUS_INTERNAL_ERROR;
         }
-
-        label.data = pad->pbLabel;
-        label.size = pad->cbLabel;
-        if ((status = pubkey_set_rsa_oaep_params( key_data(params->key)->a.pubkey, dig, &label ))) return status;
-    }
-
-    d.data = params->input;
-    d.size = params->input_len;
-    if ((ret = pgnutls_pubkey_encrypt_data(key_data(params->key)->a.pubkey, 0, &d, &e)))
-    {
-        pgnutls_perror( ret );
-        return STATUS_INTERNAL_ERROR;
     }
 
     *params->ret_len = e.size;

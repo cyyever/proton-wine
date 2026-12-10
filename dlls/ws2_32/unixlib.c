@@ -763,11 +763,29 @@ static NTSTATUS unix_getaddrinfo( void *args )
      * cannot use, or EAI_* for an IPv6 literal, with no way to tell why. This is
      * a default for the ambiguous case, not an override of an explicit one. */
     {
-        const char *no_v6 = getenv( "WINE_DISABLE_IPV6" );
-        if ((!no_v6 || no_v6[0] != '0') && unix_hints.ai_family == AF_UNSPEC)
+        /* Cache WINE_DISABLE_IPV6 once rather than calling getenv() on every
+         * getaddrinfo() (avoids racing with any setenv() in other threads). */
+        if (unix_hints.ai_family == AF_UNSPEC)
         {
-            unix_hints.ai_family = AF_INET;
-            force_v4 = 1;
+            static int initialized;
+            static int disable_ipv6_default;
+            if (!__atomic_load_n( &initialized, __ATOMIC_ACQUIRE ))
+            {
+                static pthread_mutex_t env_mutex = PTHREAD_MUTEX_INITIALIZER;
+                pthread_mutex_lock( &env_mutex );
+                if (!initialized)
+                {
+                    const char *no_v6 = getenv( "WINE_DISABLE_IPV6" );
+                    disable_ipv6_default = (!no_v6 || no_v6[0] != '0');
+                    __atomic_store_n( &initialized, 1, __ATOMIC_RELEASE );
+                }
+                pthread_mutex_unlock( &env_mutex );
+            }
+            if (disable_ipv6_default)
+            {
+                unix_hints.ai_family = AF_INET;
+                force_v4 = 1;
+            }
         }
     }
 
