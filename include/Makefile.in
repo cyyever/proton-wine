@@ -1005,6 +1005,7 @@ SOURCES = \
 	wine/winebth.h \
 	wine/wined3d.h \
 	wine/winedmo.h \
+	wine/winedmo_com.h \
 	wine/winedxgi.idl \
 	wine/wingdi16.h \
 	wine/winnet16.h \
