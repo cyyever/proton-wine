@@ -607,6 +607,8 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH RtlFlsFree( ULONG index )
     unsigned int chunk_index, idx;
     FLS_INFO_CHUNK *chunk;
     LIST_ENTRY *entry;
+    TEB_FLS_DATA *self_fls = NtCurrentTeb()->FlsSlots;
+    BOOL self_called = FALSE;
 
     lock_fls_data();
 
@@ -642,6 +644,12 @@ restart:
         /* Clear the slot before invoking so a rescan or concurrent teardown
          * never calls it twice. */
         fls->fls_data_chunks[chunk_index][idx + 1] = NULL;
+        if (fls == self_fls)
+        {
+            if (self_called)
+                continue;
+            self_called = TRUE;
+        }
         if (callback != fls_callback_none)
         {
             TRACE_(relay)("Calling FLS callback %p, arg %p.\n", callback, fls_arg);
@@ -737,7 +745,6 @@ void WINAPI DECLSPEC_HOTPATCH RtlProcessFlsData( void *teb_fls_data, ULONG flags
     if (flags & 1)
     {
         lock_fls_data();
-restart:
         for (i = 0; i < ARRAY_SIZE(fls->fls_data_chunks); ++i)
         {
             if (!fls->fls_data_chunks[i] || !fls_data.fls_callback_chunks[i]
@@ -752,17 +759,22 @@ restart:
                 if (!fls_arg)
                     continue;
 
-                /* Clear before invoking so a rescan or concurrent free can't double-call. */
+                /* Clear before invoking so concurrent RtlFlsFree can't double-call. */
                 fls->fls_data_chunks[i][index + 1] = NULL;
                 if (callback && callback != fls_callback_none && callback != fls_callback_freeing)
                 {
                     TRACE_(relay)("Calling FLS callback %p, arg %p.\n", callback, fls_arg);
 
-                    /* Call without fls_section held (see RtlFlsFree); rescan after. */
+                    /* Call without fls_section held (see RtlFlsFree), then continue
+                     * monotonically forward like Windows so callbacks that write a
+                     * sentinel via FlsSetValue() (e.g. Chromium TLS teardown) do not
+                     * loop infinitely. */
                     unlock_fls_data();
                     callback( fls_arg );
                     lock_fls_data();
-                    goto restart;
+                    if (!fls->fls_data_chunks[i] || !fls_data.fls_callback_chunks[i]
+                            || !fls_data.fls_callback_chunks[i]->count)
+                        break;
                 }
             }
         }
