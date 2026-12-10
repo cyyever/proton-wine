@@ -58,6 +58,8 @@ struct schan_handle
 
 struct schan_context
 {
+    LONG refcount;
+    CRITICAL_SECTION cs;
     schan_session session;
     ULONG req_ctx_attr;
     const CERT_CONTEXT *cert;
@@ -177,6 +179,42 @@ static void *schan_get_object(ULONG_PTR handle_idx, enum schan_handle_type type)
 done:
     ReleaseSRWLockShared(&handle_table_lock);
     return object;
+}
+
+static struct schan_context *schan_grab_context(ULONG_PTR handle_idx)
+{
+    struct schan_handle *handle;
+    struct schan_context *ctx = NULL;
+
+    if (handle_idx == SCHAN_INVALID_HANDLE) return NULL;
+
+    AcquireSRWLockShared(&handle_table_lock);
+    if (handle_idx < schan_handle_count)
+    {
+        handle = &schan_handle_table[handle_idx];
+        if (handle->type == SCHAN_HANDLE_CTX)
+        {
+            ctx = handle->object;
+            InterlockedIncrement(&ctx->refcount);
+        }
+        else
+            ERR("Handle %Id(%p) is not of type %#x (%#x)\n", handle_idx, handle, SCHAN_HANDLE_CTX, handle->type);
+    }
+    ReleaseSRWLockShared(&handle_table_lock);
+    return ctx;
+}
+
+static void schan_release_context(struct schan_context *ctx)
+{
+    if (!ctx) return;
+    if (!InterlockedDecrement(&ctx->refcount))
+    {
+        struct session_params params = { ctx->session };
+        if (ctx->cert) CertFreeCertificateContext(ctx->cert);
+        GNUTLS_CALL( dispose_session, &params );
+        DeleteCriticalSection(&ctx->cs);
+        free(ctx);
+    }
 }
 
 static void read_config(void)
@@ -819,10 +857,13 @@ static SECURITY_STATUS establish_context(
         }
 
         if (!(ctx = calloc(1, sizeof(*ctx)))) return SEC_E_INSUFFICIENT_MEMORY;
+        ctx->refcount = 1;
+        InitializeCriticalSection(&ctx->cs);
 
         handle = schan_alloc_handle(ctx, SCHAN_HANDLE_CTX);
         if (handle == SCHAN_INVALID_HANDLE)
         {
+            DeleteCriticalSection(&ctx->cs);
             free(ctx);
             return SEC_E_INTERNAL_ERROR;
         }
@@ -832,9 +873,11 @@ static SECURITY_STATUS establish_context(
         if (GNUTLS_CALL( create_session, &create_params ))
         {
             schan_free_handle(handle, SCHAN_HANDLE_CTX);
+            DeleteCriticalSection(&ctx->cs);
             free(ctx);
             return SEC_E_INTERNAL_ERROR;
         }
+        InterlockedIncrement(&ctx->refcount); /* local call ref, released on return */
 
         if (cred->enabled_protocols & SP_PROT_DTLS1_X)
             ctx->header_size = HEADER_SIZE_DTLS;
@@ -888,13 +931,29 @@ static SECURITY_STATUS establish_context(
         SIZE_T record_size = 0;
         unsigned char *ptr;
 
-        if (phContext && !(ctx = schan_get_object(phContext->dwLower, SCHAN_HANDLE_CTX))) return SEC_E_INVALID_HANDLE;
-        if (!pInput && !ctx->control_token && !is_dtls_context(ctx)) return SEC_E_INCOMPLETE_MESSAGE;
+        if (phContext && !(ctx = schan_grab_context(phContext->dwLower))) return SEC_E_INVALID_HANDLE;
+        EnterCriticalSection(&ctx->cs);
+        if (!pInput && !ctx->control_token && !is_dtls_context(ctx))
+        {
+            LeaveCriticalSection(&ctx->cs);
+            schan_release_context(ctx);
+            return SEC_E_INCOMPLETE_MESSAGE;
+        }
 
         if (!ctx->control_token && pInput)
         {
-            if (!validate_input_buffers(pInput)) return SEC_E_INVALID_TOKEN;
-            if ((idx = schan_find_sec_buffer_idx(pInput, 0, SECBUFFER_TOKEN)) == -1) return SEC_E_INCOMPLETE_MESSAGE;
+            if (!validate_input_buffers(pInput))
+            {
+                LeaveCriticalSection(&ctx->cs);
+                schan_release_context(ctx);
+                return SEC_E_INVALID_TOKEN;
+            }
+            if ((idx = schan_find_sec_buffer_idx(pInput, 0, SECBUFFER_TOKEN)) == -1)
+            {
+                LeaveCriticalSection(&ctx->cs);
+                schan_release_context(ctx);
+                return SEC_E_INCOMPLETE_MESSAGE;
+            }
 
             buffer = &pInput->pBuffers[idx];
             ptr = buffer->pvBuffer;
@@ -904,6 +963,8 @@ static SECURITY_STATUS establish_context(
                 TRACE("Expected at least %Iu bytes, but buffer only contains %lu bytes.\n",
                       ctx->header_size, buffer->cbBuffer);
                 fill_missing_sec_buffer(pInput, ctx->header_size - buffer->cbBuffer);
+                LeaveCriticalSection(&ctx->cs);
+                schan_release_context(ctx);
                 return SEC_E_INCOMPLETE_MESSAGE;
             }
 
@@ -921,6 +982,8 @@ static SECURITY_STATUS establish_context(
                 TRACE("Expected at least %Iu bytes, but buffer only contains %lu bytes.\n",
                       max(ctx->header_size, record_size), buffer->cbBuffer);
                 fill_missing_sec_buffer(pInput, record_size - buffer->cbBuffer);
+                LeaveCriticalSection(&ctx->cs);
+                schan_release_context(ctx);
                 return SEC_E_INCOMPLETE_MESSAGE;
             }
 
@@ -928,6 +991,10 @@ static SECURITY_STATUS establish_context(
         }
 
         if (phNewContext && phContext) *phNewContext = *phContext;
+    }
+    else
+    {
+        EnterCriticalSection(&ctx->cs);
     }
 
     ctx->req_ctx_attr = fContextReq;
@@ -994,7 +1061,11 @@ static SECURITY_STATUS establish_context(
     if (input_offset && input_offset != pInput->pBuffers[0].cbBuffer)
     {
         if(pInput->cBuffers<2 || pInput->pBuffers[1].BufferType!=SECBUFFER_EMPTY)
+        {
+            LeaveCriticalSection(&ctx->cs);
+            schan_release_context(ctx);
             return SEC_E_INVALID_TOKEN;
+        }
 
         pInput->pBuffers[1].BufferType = SECBUFFER_EXTRA;
         pInput->pBuffers[1].cbBuffer = pInput->pBuffers[0].cbBuffer - input_offset;
@@ -1023,6 +1094,8 @@ static SECURITY_STATUS establish_context(
         if (ctx->req_ctx_attr & ISC_REQ_MANUAL_CRED_VALIDATION) *pfContextAttr |= ISC_RET_MANUAL_CRED_VALIDATION;
     }
 
+    LeaveCriticalSection(&ctx->cs);
+    schan_release_context(ctx);
     return ret;
 }
 
@@ -1167,16 +1240,10 @@ done:
     return status;
 }
 
-static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesW(
-        PCtxtHandle context_handle, ULONG attribute, PVOID buffer)
+static SECURITY_STATUS schan_query_context_attributes_locked(
+        struct schan_context *ctx, ULONG attribute, PVOID buffer)
 {
-    struct schan_context *ctx;
     SECURITY_STATUS status;
-
-    TRACE("context_handle %p, attribute %#lx, buffer %p\n", context_handle, attribute, buffer);
-
-    if (!context_handle || !(ctx = schan_get_object(context_handle->dwLower, SCHAN_HANDLE_CTX)))
-        return SEC_E_INVALID_HANDLE;
 
     switch (attribute)
     {
@@ -1315,6 +1382,24 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesW(
     }
 }
 
+static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesW(
+        PCtxtHandle context_handle, ULONG attribute, PVOID buffer)
+{
+    struct schan_context *ctx;
+    SECURITY_STATUS status;
+
+    TRACE("context_handle %p, attribute %#lx, buffer %p\n", context_handle, attribute, buffer);
+
+    if (!context_handle || !(ctx = schan_grab_context(context_handle->dwLower)))
+        return SEC_E_INVALID_HANDLE;
+
+    EnterCriticalSection(&ctx->cs);
+    status = schan_query_context_attributes_locked(ctx, attribute, buffer);
+    LeaveCriticalSection(&ctx->cs);
+    schan_release_context(ctx);
+    return status;
+}
+
 static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesA(
         PCtxtHandle context_handle, ULONG attribute, PVOID buffer)
 {
@@ -1367,8 +1452,7 @@ static SECURITY_STATUS SEC_ENTRY schan_EncryptMessage(PCtxtHandle context_handle
     TRACE("context_handle %p, quality %ld, message %p, message_seq_no %ld\n",
             context_handle, quality, message, message_seq_no);
 
-    if (!context_handle) return SEC_E_INVALID_HANDLE;
-    ctx = schan_get_object(context_handle->dwLower, SCHAN_HANDLE_CTX);
+    if (!context_handle || !(ctx = schan_grab_context(context_handle->dwLower))) return SEC_E_INVALID_HANDLE;
 
     dump_buffer_desc(message);
 
@@ -1376,6 +1460,7 @@ static SECURITY_STATUS SEC_ENTRY schan_EncryptMessage(PCtxtHandle context_handle
     if (data_idx == -1)
     {
         WARN("No data buffer passed\n");
+        schan_release_context(ctx);
         return SEC_E_INTERNAL_ERROR;
     }
     buffer = &message->pBuffers[data_idx];
@@ -1411,6 +1496,7 @@ static SECURITY_STATUS SEC_ENTRY schan_EncryptMessage(PCtxtHandle context_handle
     buffer_index[1] = data_idx;
     buffer_index[2] = trailer_idx;
 
+    EnterCriticalSection(&ctx->cs);
     params.session = ctx->session;
     params.output = &output_desc;
     params.buffer = data;
@@ -1418,11 +1504,13 @@ static SECURITY_STATUS SEC_ENTRY schan_EncryptMessage(PCtxtHandle context_handle
     params.output_buffer_idx = &output_buffer_idx;
     params.output_offset = &output_offset;
     status = GNUTLS_CALL( send, &params );
+    LeaveCriticalSection(&ctx->cs);
 
     if (!status)
         message->pBuffers[buffer_index[output_buffer_idx]].cbBuffer = output_offset;
 
     free(data);
+    schan_release_context(ctx);
 
     TRACE("Returning %#lx.\n", status);
 
@@ -1503,14 +1591,16 @@ static SECURITY_STATUS SEC_ENTRY schan_DecryptMessage(PCtxtHandle context_handle
     TRACE("context_handle %p, message %p, message_seq_no %ld, quality %p\n",
             context_handle, message, message_seq_no, quality);
 
-    if (!context_handle) return SEC_E_INVALID_HANDLE;
-    ctx = schan_get_object(context_handle->dwLower, SCHAN_HANDLE_CTX);
+    if (!context_handle || !(ctx = schan_grab_context(context_handle->dwLower))) return SEC_E_INVALID_HANDLE;
 
     dump_buffer_desc(message);
 
     idx = schan_validate_decrypt_buffer_desc(message);
     if (idx == -1)
+    {
+        schan_release_context(ctx);
         return SEC_E_INVALID_TOKEN;
+    }
     buffer = &message->pBuffers[idx];
     buf_ptr = buffer->pvBuffer;
 
@@ -1528,6 +1618,7 @@ static SECURITY_STATUS SEC_ENTRY schan_DecryptMessage(PCtxtHandle context_handle
         buffer->cbBuffer = expected_size - buffer->cbBuffer;
 
         TRACE("Returning SEC_E_INCOMPLETE_MESSAGE\n");
+        schan_release_context(ctx);
         return SEC_E_INCOMPLETE_MESSAGE;
     }
 
@@ -1539,16 +1630,20 @@ static SECURITY_STATUS SEC_ENTRY schan_DecryptMessage(PCtxtHandle context_handle
     input_desc.cBuffers = 1;
     input_desc.pBuffers = &message->pBuffers[idx];
 
+    EnterCriticalSection(&ctx->cs);
     params.session = ctx->session;
     params.input = &input_desc;
     params.input_size = expected_size;
     params.buffer = data;
     params.length = &received;
     status = GNUTLS_CALL( recv, &params );
+    if (status == SEC_I_RENEGOTIATE) ctx->rehandshake_requested = TRUE;
+    LeaveCriticalSection(&ctx->cs);
 
     if (status != SEC_E_OK && status != SEC_I_RENEGOTIATE)
     {
         free(data);
+        schan_release_context(ctx);
         ERR("Returning %lx\n", status);
         return status;
     }
@@ -1571,14 +1666,13 @@ static SECURITY_STATUS SEC_ENTRY schan_DecryptMessage(PCtxtHandle context_handle
     buffer->BufferType = SECBUFFER_STREAM_HEADER;
     buffer->cbBuffer = ctx->header_size;
 
-    if (status == SEC_I_RENEGOTIATE) ctx->rehandshake_requested = TRUE;
+    schan_release_context(ctx);
     return status;
 }
 
 static SECURITY_STATUS SEC_ENTRY schan_DeleteSecurityContext(PCtxtHandle context_handle)
 {
     struct schan_context *ctx;
-    struct session_params params;
 
     TRACE("context_handle %p\n", context_handle);
 
@@ -1587,53 +1681,67 @@ static SECURITY_STATUS SEC_ENTRY schan_DeleteSecurityContext(PCtxtHandle context
     ctx = schan_free_handle(context_handle->dwLower, SCHAN_HANDLE_CTX);
     if (!ctx) return SEC_E_INVALID_HANDLE;
 
-    if (ctx->cert) CertFreeCertificateContext(ctx->cert);
-    params.session = ctx->session;
-    GNUTLS_CALL( dispose_session, &params );
-    free(ctx);
+    schan_release_context(ctx);
     return SEC_E_OK;
 }
 
 static SECURITY_STATUS SEC_ENTRY schan_ApplyControlToken(PCtxtHandle context_handle, PSecBufferDesc input)
 {
     struct schan_context *ctx;
+    SECURITY_STATUS status = SEC_E_OK;
     DWORD type;
 
     TRACE("%p %p\n", context_handle, input);
 
     dump_buffer_desc(input);
 
-    if (!context_handle || !(ctx = schan_get_object(context_handle->dwLower, SCHAN_HANDLE_CTX)))
+    if (!context_handle || !(ctx = schan_grab_context(context_handle->dwLower)))
         return SEC_E_INVALID_HANDLE;
-    if (!input) return SEC_E_INTERNAL_ERROR;
+    if (!input) { schan_release_context(ctx); return SEC_E_INTERNAL_ERROR; }
 
-    if (input->cBuffers != 1) return SEC_E_INVALID_TOKEN;
-    if (input->pBuffers[0].BufferType != SECBUFFER_TOKEN) return SEC_E_INVALID_TOKEN;
-    if (input->pBuffers[0].cbBuffer < sizeof(type)) return SEC_E_UNSUPPORTED_FUNCTION;
+    if (input->cBuffers != 1 || input->pBuffers[0].BufferType != SECBUFFER_TOKEN)
+    {
+        schan_release_context(ctx);
+        return SEC_E_INVALID_TOKEN;
+    }
+    if (input->pBuffers[0].cbBuffer < sizeof(type))
+    {
+        schan_release_context(ctx);
+        return SEC_E_UNSUPPORTED_FUNCTION;
+    }
     type = *(DWORD *)input->pBuffers[0].pvBuffer;
 
+    EnterCriticalSection(&ctx->cs);
     switch (type)
     {
     case SCHANNEL_SHUTDOWN:
         ctx->control_token = CONTROL_TOKEN_SHUTDOWN;
         ctx->alert_type = TLS1_ALERT_WARNING;
         ctx->alert_number = TLS1_ALERT_CLOSE_NOTIFY;
-        return SEC_E_OK;
+        break;
 
     case SCHANNEL_ALERT:
     {
         SCHANNEL_ALERT_TOKEN *alert = input->pBuffers[0].pvBuffer;
-        if (input->pBuffers[0].cbBuffer < sizeof(*alert)) return SEC_E_INVALID_TOKEN;
+        if (input->pBuffers[0].cbBuffer < sizeof(*alert))
+        {
+            status = SEC_E_INVALID_TOKEN;
+            break;
+        }
         ctx->control_token = CONTROL_TOKEN_ALERT;
         ctx->alert_type = alert->dwAlertType;
         ctx->alert_number = alert->dwAlertNumber;
-        return SEC_E_OK;
+        break;
     }
 
     default:
         FIXME("token type %lu not supported\n", type);
-        return SEC_E_UNSUPPORTED_FUNCTION;
+        status = SEC_E_UNSUPPORTED_FUNCTION;
+        break;
     }
+    LeaveCriticalSection(&ctx->cs);
+    schan_release_context(ctx);
+    return status;
 }
 
 static const SecurityFunctionTableA schanTableA = {
@@ -1766,9 +1874,7 @@ void SECUR32_deinitSchannelSP(void)
         if (schan_handle_table[i].type == SCHAN_HANDLE_CTX)
         {
             struct schan_context *ctx = schan_free_handle(i, SCHAN_HANDLE_CTX);
-            struct session_params params = { ctx->session };
-            GNUTLS_CALL( dispose_session, &params );
-            free(ctx);
+            schan_release_context(ctx);
         }
     }
     i = schan_handle_count;

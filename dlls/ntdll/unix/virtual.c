@@ -4052,6 +4052,7 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
          * Warn, do not override: forcing builtin here would undo that judgement
          * for every DLL at once. Once per module, best-effort. */
         {
+            static pthread_mutex_t prefer_native_warn_mutex = PTHREAD_MUTEX_INITIALIZER;
             static WCHAR warned[32][64];
             static unsigned int warned_count;
             /* nt_name is a counted UNICODE_STRING and is NOT NUL-terminated, so
@@ -4060,6 +4061,7 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
              * followed by whatever happened to sit after it. */
             WCHAR base[64];
             unsigned int total = nt_name.Length / sizeof(WCHAR), off = 0, len, i;
+            BOOL should_warn = FALSE;
 
             for (i = 0; i < total; i++) if (nt_name.Buffer[i] == '\\') off = i + 1;
             len = total - off;
@@ -4067,15 +4069,20 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
             memcpy( base, nt_name.Buffer + off, len * sizeof(WCHAR) );
             base[len] = 0;
 
+            pthread_mutex_lock( &prefer_native_warn_mutex );
             for (i = 0; i < warned_count && i < ARRAY_SIZE(warned); i++)
                 if (!wcsicmp( warned[i], base )) break;
             if (i == warned_count && warned_count < ARRAY_SIZE(warned))
             {
                 wcscpy( warned[warned_count++], base );
+                should_warn = TRUE;
+            }
+            pthread_mutex_unlock( &prefer_native_warn_mutex );
+
+            if (should_warn)
                 ERR_(module)( "%s: using the NATIVE file, ignoring the builtin this "
                               "tree ships. Set WINEDLLOVERRIDES=%s=b to compare.\n",
                               debugstr_w(base), debugstr_w(base) );
-            }
         }
         TRACE_(module)( "%s has prefer-native flag, ignoring builtin\n", debugstr_us(&nt_name) );
         status = STATUS_IMAGE_ALREADY_LOADED;

@@ -127,7 +127,7 @@ extern bool use_precise_scrolling;
 extern int gl_surface_mode;
 extern CFDictionaryRef localized_strings;
 extern bool retina_enabled;  /* Whether Retina mode is enabled via registry setting. */
-extern bool retina_on;       /* Whether Retina mode is currently active (enabled and display is in default mode). */
+extern _Atomic bool retina_on; /* Whether Retina mode is currently active (enabled and display is in default mode). */
 extern bool enable_app_nap;
 
 static inline CGRect cgrect_mac_from_win(CGRect rect)
@@ -467,6 +467,7 @@ extern int macdrv_get_event_queue_fd(macdrv_event_queue queue);
 
 extern int macdrv_copy_event_from_queue(macdrv_event_queue queue,
         macdrv_event_mask mask, macdrv_event **event);
+extern macdrv_event* macdrv_retain_event(macdrv_event *event);
 extern void macdrv_release_event(macdrv_event *event);
 
 extern macdrv_query* macdrv_create_query(void);

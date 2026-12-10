@@ -327,13 +327,13 @@ static void call_req_handler( struct thread *thread )
 WINE_RPC_STATIC_ASSERT( sizeof(union generic_request) == WINE_RPC_HDR_BYTES, "generic_request size" );
 WINE_RPC_STATIC_ASSERT( sizeof(union generic_reply) == WINE_RPC_HDR_BYTES, "generic_reply size" );
 
-void handle_shm_request( struct thread *thread, struct wine_rpc_slot *slot )
+void handle_shm_request( struct thread *thread, struct wine_rpc_slot *slot, uint32_t gen )
 {
     union generic_reply reply;
     enum request req;
     data_size_t req_size;
 
-    if (slot->owner_tid != thread->id) return;
+    if (atomic_load_explicit( &slot->owner_tid, memory_order_acquire ) != thread->id) return;
 
     memcpy( &thread->req, slot->req_buf, sizeof(thread->req) );
     req = thread->req.request_header.req;
@@ -370,15 +370,25 @@ void handle_shm_request( struct thread *thread, struct wine_rpc_slot *slot )
         current->reply_data = NULL;
         slot->rep_size = current->reply_size;
         memcpy( slot->rep_buf, &reply, sizeof(reply) );
-        atomic_store_explicit( &slot->state, WINE_RPC_SLOT_REPLY_READY, memory_order_seq_cst );
+        {
+            uint64_t expected_req = shm_rpc_pack_state( gen, WINE_RPC_SLOT_REQ_READY );
+            atomic_compare_exchange_strong_explicit(
+                &slot->state_gen, &expected_req,
+                shm_rpc_pack_state( gen, WINE_RPC_SLOT_REPLY_READY ),
+                memory_order_seq_cst, memory_order_relaxed );
+        }
         if (atomic_load_explicit( &slot->cli_sleeping, memory_order_seq_cst ))
-            os_sync_wake_by_address_any( &slot->state, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
+            os_sync_wake_by_address_any( &slot->state_gen, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
     }
     else
     {
-        atomic_store_explicit( &slot->state, WINE_RPC_SLOT_CLOSED, memory_order_seq_cst );
+        uint64_t expected_req = shm_rpc_pack_state( gen, WINE_RPC_SLOT_REQ_READY );
+        atomic_compare_exchange_strong_explicit(
+            &slot->state_gen, &expected_req,
+            shm_rpc_pack_state( gen, WINE_RPC_SLOT_CLOSED ),
+            memory_order_seq_cst, memory_order_relaxed );
         if (atomic_load_explicit( &slot->cli_sleeping, memory_order_seq_cst ))
-            os_sync_wake_by_address_any( &slot->state, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
+            os_sync_wake_by_address_any( &slot->state_gen, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
     }
     current = NULL;
 }
@@ -994,6 +1004,7 @@ void open_master_socket(void)
 static void close_socket_timeout( void *arg )
 {
     master_timeout = NULL;
+    disable_signals();
     flush_registry();
     if (debug_level) fprintf( stderr, "wineserver: exiting (pid=%ld)\n", (long) getpid() );
 

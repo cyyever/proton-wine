@@ -102,13 +102,13 @@ static void quit_reply(int reply)
 static void CALLBACK quit_callback(HWND hwnd, UINT msg, ULONG_PTR data, LRESULT result)
 {
     struct quit_info *qi = (struct quit_info*)data;
-
-    qi->done++;
+    UINT done = ++qi->done;
+    UINT count = qi->count;
 
     if (msg == WM_QUERYENDSESSION)
     {
         TRACE("got WM_QUERYENDSESSION result %Id from win %p (%u of %u done)\n", result,
-              hwnd, qi->done, qi->count);
+              hwnd, done, count);
 
         if (!result && !IsWindow(hwnd))
         {
@@ -130,9 +130,12 @@ static void CALLBACK quit_callback(HWND hwnd, UINT msg, ULONG_PTR data, LRESULT 
             }
         }
 
-        if (qi->done >= qi->count)
+        /* Only the invocation that reached count drives WM_ENDSESSION:
+         * quit_reply() above may pump QUERY_EVENTs and re-enter quit_callback
+         * on the final window, freeing qi before returning here. */
+        if (done == count)
         {
-            UINT i, count = qi->count;
+            UINT i;
 
             qi->done = 0;
             /* The final synchronous callback can free qi. */
@@ -152,9 +155,9 @@ static void CALLBACK quit_callback(HWND hwnd, UINT msg, ULONG_PTR data, LRESULT 
     }
     else /* WM_ENDSESSION */
     {
-        TRACE("finished WM_ENDSESSION for win %p (%u of %u done)\n", hwnd, qi->done, qi->count);
+        TRACE("finished WM_ENDSESSION for win %p (%u of %u done)\n", hwnd, done, count);
 
-        if (qi->done >= qi->count)
+        if (done >= count)
         {
             if (!qi->replied)
             {

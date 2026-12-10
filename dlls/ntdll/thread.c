@@ -595,6 +595,9 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH RtlFlsAlloc( PFLS_CALLBACK_FUNCTION callback, 
 }
 
 
+static const PFLS_CALLBACK_FUNCTION fls_callback_none    = (PFLS_CALLBACK_FUNCTION)~(ULONG_PTR)0;
+static const PFLS_CALLBACK_FUNCTION fls_callback_freeing = (PFLS_CALLBACK_FUNCTION)~(ULONG_PTR)1;
+
 /***********************************************************************
  *              RtlFlsFree   (NTDLL.@)
  */
@@ -615,11 +618,17 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH RtlFlsFree( ULONG index )
 
     chunk_index = fls_chunk_index_from_index( index, &idx );
     if (!(chunk = fls_data.fls_callback_chunks[chunk_index])
-            || !(callback = chunk->callbacks[idx].callback))
+            || !(callback = chunk->callbacks[idx].callback)
+            || callback == fls_callback_freeing)
     {
         unlock_fls_data();
         return STATUS_INVALID_PARAMETER;
     }
+
+    /* Claim exclusive ownership of freeing this slot before dropping fls_section:
+     * non-NULL blocks RtlFlsAlloc reuse, and the sentinel blocks concurrent/recursive
+     * RtlFlsFree and RtlProcessFlsData from double-freeing or invoking a stale callback. */
+    chunk->callbacks[idx].callback = fls_callback_freeing;
 
 restart:
     for (entry = fls_data.fls_list_head.Flink; entry != &fls_data.fls_list_head; entry = entry->Flink)
@@ -633,7 +642,7 @@ restart:
         /* Clear the slot before invoking so a rescan or concurrent teardown
          * never calls it twice. */
         fls->fls_data_chunks[chunk_index][idx + 1] = NULL;
-        if (callback != (void *)~(ULONG_PTR)0)
+        if (callback != fls_callback_none)
         {
             TRACE_(relay)("Calling FLS callback %p, arg %p.\n", callback, fls_arg);
 
@@ -672,10 +681,18 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH RtlFlsSetValue( ULONG index, void *data )
 
     chunk_index = fls_chunk_index_from_index( index, &idx );
 
-    if (!fls->fls_data_chunks[chunk_index] &&
-            !(fls->fls_data_chunks[chunk_index] = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY,
-            (fls_chunk_size( chunk_index ) + 1) * sizeof(*fls->fls_data_chunks[chunk_index]) )))
-        return STATUS_NO_MEMORY;
+    if (!fls->fls_data_chunks[chunk_index])
+    {
+        void **chunk_data = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY,
+                (fls_chunk_size( chunk_index ) + 1) * sizeof(*fls->fls_data_chunks[chunk_index]) );
+        if (!chunk_data)
+            return STATUS_NO_MEMORY;
+        /* Publish under fls_section so concurrent RtlFlsFree() on another slot
+         * in the same chunk never races reading fls->fls_data_chunks[chunk_index]. */
+        lock_fls_data();
+        fls->fls_data_chunks[chunk_index] = chunk_data;
+        unlock_fls_data();
+    }
 
     fls->fls_data_chunks[chunk_index][idx + 1] = data;
 
@@ -737,7 +754,7 @@ restart:
 
                 /* Clear before invoking so a rescan or concurrent free can't double-call. */
                 fls->fls_data_chunks[i][index + 1] = NULL;
-                if (callback && callback != (void *)~(ULONG_PTR)0)
+                if (callback && callback != fls_callback_none && callback != fls_callback_freeing)
                 {
                     TRACE_(relay)("Calling FLS callback %p, arg %p.\n", callback, fls_arg);
 

@@ -130,7 +130,7 @@ static struct handler *create_handler( signal_callback callback )
 /* handle a signal received for a given handler */
 static void do_signal( struct handler *handler )
 {
-    if (!handler->pending)
+    if (handler && !handler->pending)
     {
         char dummy = 0;
         handler->pending = 1;
@@ -182,6 +182,7 @@ static void sighup_callback(void)
 /* SIGTERM callback */
 static void sigterm_callback(void)
 {
+    disable_signals();
     flush_registry();
     exit(1);
 }
@@ -322,4 +323,36 @@ void init_signals(void)
 error:
     fprintf( stderr, "failed to initialize signal handlers\n" );
     exit(1);
+}
+
+/* Disarm signal handlers before tearing down permanent objects / calling exit()
+ * so a late wineserver -k / SIGINT cannot dereference freed struct handler objects. */
+void disable_signals(void)
+{
+    struct sigaction action;
+
+    sigemptyset( &action.sa_mask );
+    action.sa_flags = 0;
+    action.sa_handler = SIG_IGN;
+
+    sigaction( SIGCHLD, &action, NULL );
+#ifdef SIG_PTHREAD_CANCEL
+    sigaction( SIG_PTHREAD_CANCEL, &action, NULL );
+#endif
+    sigaction( SIGHUP, &action, NULL );
+    sigaction( SIGINT, &action, NULL );
+    sigaction( SIGALRM, &action, NULL );
+    sigaction( SIGQUIT, &action, NULL );
+    sigaction( SIGTERM, &action, NULL );
+#ifdef HAVE_SIGINFO_T_SI_FD
+    sigaction( SIGIO, &action, NULL );
+#endif
+
+    handler_sighup = NULL;
+    handler_sigterm = NULL;
+    handler_sigint = NULL;
+    handler_sigchld = NULL;
+#ifdef HAVE_SIGINFO_T_SI_FD
+    handler_sigio = NULL;
+#endif
 }

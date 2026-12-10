@@ -1447,14 +1447,35 @@ static CRITICAL_SECTION g_notif_lock = { &g_notif_lock_debug, -1, 0, 0, 0, 0 };
 static void notify_clients(EDataFlow flow, ERole role, const WCHAR *id)
 {
     struct NotificationClientWrapper *wrapper;
-    LIST_FOR_EACH_ENTRY(wrapper, &g_notif_clients,
-            struct NotificationClientWrapper, entry)
-        IMMNotificationClient_OnDefaultDeviceChanged(wrapper->client, flow,
-                role, id);
+    IMMNotificationClient **clients = NULL;
+    size_t count = 0, i = 0;
+
+    EnterCriticalSection(&g_notif_lock);
+    LIST_FOR_EACH_ENTRY(wrapper, &g_notif_clients, struct NotificationClientWrapper, entry)
+        count++;
+    if(count){
+        clients = malloc(count * sizeof(*clients));
+        if(clients){
+            LIST_FOR_EACH_ENTRY(wrapper, &g_notif_clients, struct NotificationClientWrapper, entry){
+                IMMNotificationClient_AddRef(wrapper->client);
+                clients[i++] = wrapper->client;
+            }
+        }
+    }
+    LeaveCriticalSection(&g_notif_lock);
+
+    for(size_t j = 0; j < i; j++)
+        IMMNotificationClient_OnDefaultDeviceChanged(clients[j], flow, role, id);
 
     /* Windows 7 treats changes to eConsole as changes to eMultimedia */
-    if(role == eConsole)
-        notify_clients(flow, eMultimedia, id);
+    if(role == eConsole){
+        for(size_t j = 0; j < i; j++)
+            IMMNotificationClient_OnDefaultDeviceChanged(clients[j], flow, eMultimedia, id);
+    }
+
+    for(size_t j = 0; j < i; j++)
+        IMMNotificationClient_Release(clients[j]);
+    free(clients);
 }
 
 static BOOL notify_if_changed(EDataFlow flow, ERole role, HKEY key,
@@ -1558,11 +1579,14 @@ static DWORD WINAPI notif_thread_proc(void *user)
                     NULL, FALSE) != ERROR_SUCCESS){
             ERR("RegNotifyChangeKeyValue failed: %lu\n", GetLastError());
             RegCloseKey(key);
-            g_notif_thread = NULL;
+            EnterCriticalSection(&g_notif_lock);
+            if(g_notif_thread){
+                CloseHandle(g_notif_thread);
+                g_notif_thread = NULL;
+            }
+            LeaveCriticalSection(&g_notif_lock);
             return 1;
         }
-
-        EnterCriticalSection(&g_notif_lock);
 
         notify_if_changed(eRender, eConsole, key, L"DefaultOutput",
                 out_name, &MMDevice_def_play->IMMDevice_iface);
@@ -1572,13 +1596,16 @@ static DWORD WINAPI notif_thread_proc(void *user)
                 in_name, &MMDevice_def_rec->IMMDevice_iface);
         notify_if_changed(eCapture, eCommunications, key, L"DefaultVoiceInput",
                 vin_name, &MMDevice_def_rec->IMMDevice_iface);
-
-        LeaveCriticalSection(&g_notif_lock);
     }
 
     RegCloseKey(key);
 
-    g_notif_thread = NULL;
+    EnterCriticalSection(&g_notif_lock);
+    if(g_notif_thread){
+        CloseHandle(g_notif_thread);
+        g_notif_thread = NULL;
+    }
+    LeaveCriticalSection(&g_notif_lock);
 
     return 0;
 }

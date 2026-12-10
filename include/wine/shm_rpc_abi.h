@@ -21,7 +21,7 @@
 #endif
 
 #define WINE_RPC_SHM_MAGIC       0x57525043u /* 'WRPC' */
-#define WINE_RPC_SHM_VERSION     1u
+#define WINE_RPC_SHM_VERSION     2u
 #define WINE_RPC_MAX_SLOTS       4096u
 #define WINE_RPC_BITMAP_WORDS    (WINE_RPC_MAX_SLOTS / 64u)
 #define WINE_RPC_TID_TABLE_SIZE  16000u
@@ -55,7 +55,31 @@ enum wine_rpc_slot_state
     WINE_RPC_SLOT_REQ_READY   = 1u,
     WINE_RPC_SLOT_REPLY_READY = 2u,
     WINE_RPC_SLOT_CLOSED      = 3u,
+    WINE_RPC_SLOT_WRITING     = 4u,
+    WINE_RPC_SLOT_FALLBACK    = 5u,
 };
+
+enum wine_rpc_srv_status
+{
+    WINE_RPC_SRV_ALIVE    = 0u,
+    WINE_RPC_SRV_DEAD     = 1u,
+    WINE_RPC_SRV_FALLBACK = 2u,
+};
+
+static inline uint64_t shm_rpc_pack_state( uint32_t gen, uint32_t state )
+{
+    return ((uint64_t)gen << 32) | (uint64_t)state;
+}
+
+static inline uint32_t shm_rpc_state_of( uint64_t state_gen )
+{
+    return (uint32_t)(state_gen & 0xffffffffu);
+}
+
+static inline uint32_t shm_rpc_gen_of( uint64_t state_gen )
+{
+    return (uint32_t)(state_gen >> 32);
+}
 
 struct wine_rpc_shm_header
 {
@@ -74,13 +98,13 @@ struct wine_rpc_shm_header
 
 struct wine_rpc_slot
 {
-    WINE_RPC_ATOMIC(uint32_t) state;
+    WINE_RPC_ATOMIC(uint64_t) state_gen;
     WINE_RPC_ATOMIC(uint32_t) cli_sleeping;
+    WINE_RPC_ATOMIC(uint32_t) owner_tid;
     uint32_t                  req_size;
     uint32_t                  rep_size;
     uint32_t                  max_reply_size;
-    uint32_t                  owner_tid;
-    uint32_t                  reserved[2];
+    uint32_t                  reserved;
     unsigned char             req_buf[WINE_RPC_HDR_BYTES];
     unsigned char             rep_buf[WINE_RPC_HDR_BYTES];
     unsigned char             payload[WINE_RPC_PAYLOAD_MAX];

@@ -1800,6 +1800,7 @@ struct macdrv_focus_req
     uint64_t serial;
     enum macdrv_focus_op op;
     HWND hwnd;
+    macdrv_event *event;
 };
 
 static pthread_mutex_t focus_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1877,30 +1878,37 @@ static BOOL apply_window_got_focus(HWND hwnd)
     return FALSE;
 }
 
-static BOOL submit_focus_op(uint64_t serial, enum macdrv_focus_op op, HWND hwnd)
+static void submit_focus_op(uint64_t serial, enum macdrv_focus_op op, HWND hwnd, const macdrv_event *event)
 {
     struct macdrv_focus_req req;
-    BOOL applied_got_focus = TRUE;
+    macdrv_event *superseded_event = NULL;
 
     pthread_mutex_lock(&focus_lock);
     if (serial <= focus_accepted_serial)
     {
         pthread_mutex_unlock(&focus_lock);
-        return TRUE; /* stale event superseded by a newer focus transition */
+        return; /* stale event superseded by a newer focus transition */
     }
     focus_accepted_serial = serial;
+    superseded_event = focus_pending.event;
     focus_pending.serial = serial;
     focus_pending.op = op;
     focus_pending.hwnd = hwnd;
+    focus_pending.event = (op == FOCUS_OP_WINDOW_GOT_FOCUS && event)
+                          ? macdrv_retain_event((macdrv_event *)event) : NULL;
     if (focus_processing)
     {
         pthread_mutex_unlock(&focus_lock);
-        return TRUE; /* current owner will apply our request */
+        if (superseded_event) macdrv_release_event(superseded_event);
+        return; /* current owner will apply our request (including rejection) */
     }
     focus_processing = TRUE;
     req = focus_pending;
     focus_pending.op = FOCUS_OP_NONE;
+    focus_pending.event = NULL;
     pthread_mutex_unlock(&focus_lock);
+
+    if (superseded_event) macdrv_release_event(superseded_event);
 
     for (;;)
     {
@@ -1916,22 +1924,27 @@ static BOOL submit_focus_op(uint64_t serial, enum macdrv_focus_op op, HWND hwnd)
             clear_app_foreground(req.hwnd);
             break;
         case FOCUS_OP_WINDOW_GOT_FOCUS:
-            if (!apply_window_got_focus(req.hwnd) && req.serial == serial)
-                applied_got_focus = FALSE;
+            if (!apply_window_got_focus(req.hwnd) && req.event)
+            {
+                TRACE("win %p/%p rejecting focus\n", req.hwnd, req.event->window);
+                macdrv_window_rejected_focus(req.event);
+            }
             break;
         case FOCUS_OP_NONE:
             break;
         }
+        if (req.event) macdrv_release_event(req.event);
 
         pthread_mutex_lock(&focus_lock);
         if (focus_pending.op == FOCUS_OP_NONE)
         {
             focus_processing = FALSE;
             pthread_mutex_unlock(&focus_lock);
-            return applied_got_focus;
+            return;
         }
         req = focus_pending;
         focus_pending.op = FOCUS_OP_NONE;
+        focus_pending.event = NULL;
         pthread_mutex_unlock(&focus_lock);
     }
 }
@@ -1950,11 +1963,7 @@ void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
           (unsigned long long)event->window_got_focus.focus_serial,
           NtUserGetForegroundWindow());
 
-    if (!submit_focus_op(event->window_got_focus.focus_serial, FOCUS_OP_WINDOW_GOT_FOCUS, hwnd))
-    {
-        TRACE("win %p/%p rejecting focus\n", hwnd, event->window);
-        macdrv_window_rejected_focus(event);
-    }
+    submit_focus_op(event->window_got_focus.focus_serial, FOCUS_OP_WINDOW_GOT_FOCUS, hwnd, event);
 }
 
 /***********************************************************************
@@ -1969,17 +1978,17 @@ void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event)
     TRACE("win %p/%p serial %llu fg %p\n", hwnd, event->window,
           (unsigned long long)event->window_lost_focus.serial, NtUserGetForegroundWindow());
 
-    submit_focus_op(event->window_lost_focus.serial, FOCUS_OP_WINDOW_LOST_FOCUS, hwnd);
+    submit_focus_op(event->window_lost_focus.serial, FOCUS_OP_WINDOW_LOST_FOCUS, hwnd, NULL);
 }
 
 void macdrv_app_activated(const macdrv_event *event)
 {
-    submit_focus_op(event->app_focus.serial, FOCUS_OP_APP_ACTIVATE, NULL);
+    submit_focus_op(event->app_focus.serial, FOCUS_OP_APP_ACTIVATE, NULL, NULL);
 }
 
 void macdrv_app_deactivated(const macdrv_event *event)
 {
-    submit_focus_op(event->app_focus.serial, FOCUS_OP_APP_DEACTIVATE, NULL);
+    submit_focus_op(event->app_focus.serial, FOCUS_OP_APP_DEACTIVATE, NULL, NULL);
 }
 
 

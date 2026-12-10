@@ -4062,7 +4062,10 @@ void macdrv_metal_view_set_dpi_ratio(macdrv_metal_view v, double ratio)
 {
     WineMetalView* view = (WineMetalView*)v;
 
-    OnMainThread(^{
+    /* Must be async like macdrv_set_view_frame/superview: callers hold win32u's
+     * non-recursive surfaces_lock, and synchronous OnMainThread pumps QUERY_EVENT
+     * into WndProc which can re-enter surfaces_lock and self-deadlock. */
+    OnMainThreadAsync(^{
         [view setDpiRatio:(CGFloat)ratio];
     });
 }

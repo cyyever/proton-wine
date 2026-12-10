@@ -888,7 +888,11 @@ struct stream_config
     IWMMediaProps IWMMediaProps_iface;
     LONG refcount;
 
-    const struct wm_stream *stream;
+    /* Owned snapshot taken under reader->cs in profile_GetStream so this COM
+     * object stays valid and race-free even after IWMSyncReader2::Close(). */
+    WORD stream_number;
+    GUID major_type;
+    AM_MEDIA_TYPE mt;
 };
 
 static struct stream_config *impl_from_IWMStreamConfig(IWMStreamConfig *iface)
@@ -935,7 +939,7 @@ static ULONG WINAPI stream_config_Release(IWMStreamConfig *iface)
 
     if (!refcount)
     {
-        IWMProfile3_Release(&config->stream->reader->IWMProfile3_iface);
+        wm_free_media_type(&config->mt);
         free(config);
     }
 
@@ -945,14 +949,10 @@ static ULONG WINAPI stream_config_Release(IWMStreamConfig *iface)
 static HRESULT WINAPI stream_config_GetStreamType(IWMStreamConfig *iface, GUID *type)
 {
     struct stream_config *config = impl_from_IWMStreamConfig(iface);
-    struct wm_reader *reader = config->stream->reader;
 
     TRACE("config %p, type %p.\n", config, type);
 
-    EnterCriticalSection(&reader->cs);
-    *type = config->stream->major_type;
-    LeaveCriticalSection(&reader->cs);
-
+    *type = config->major_type;
     return S_OK;
 }
 
@@ -962,7 +962,7 @@ static HRESULT WINAPI stream_config_GetStreamNumber(IWMStreamConfig *iface, WORD
 
     TRACE("config %p, number %p.\n", config, number);
 
-    *number = config->stream->index + 1;
+    *number = config->stream_number;
     return S_OK;
 }
 
@@ -1070,30 +1070,17 @@ static HRESULT WINAPI stream_props_GetType(IWMMediaProps *iface, GUID *major_typ
 static HRESULT WINAPI stream_props_GetMediaType(IWMMediaProps *iface, WM_MEDIA_TYPE *mt, DWORD *size)
 {
     struct stream_config *config = impl_from_IWMMediaProps(iface);
-    const struct wm_stream *stream = config->stream;
-    struct wm_reader *reader = stream->reader;
     const DWORD req_size = *size;
-    AM_MEDIA_TYPE stream_mt;
-    BOOL ok;
 
     TRACE("iface %p, mt %p, size %p.\n", iface, mt, size);
 
-    EnterCriticalSection(&reader->cs);
-    /* Stream properties describe the file format, independently of the
-     * negotiated output format or whether samples are decoded. */
-    ok = build_compressed_stream_mt(stream, &stream_mt);
-    LeaveCriticalSection(&reader->cs);
-
-    if (!ok)
-        return E_OUTOFMEMORY;
-
-    *size = sizeof(stream_mt) + stream_mt.cbFormat;
+    *size = sizeof(config->mt) + config->mt.cbFormat;
     if (mt && req_size >= *size)
     {
-        memcpy(mt, &stream_mt, sizeof(*mt));
-        if (stream_mt.cbFormat && stream_mt.pbFormat)
+        memcpy(mt, &config->mt, sizeof(*mt));
+        if (config->mt.cbFormat && config->mt.pbFormat)
         {
-            memcpy(mt + 1, stream_mt.pbFormat, stream_mt.cbFormat);
+            memcpy(mt + 1, config->mt.pbFormat, config->mt.cbFormat);
             mt->pbFormat = (BYTE *)(mt + 1);
         }
         else
@@ -1101,7 +1088,6 @@ static HRESULT WINAPI stream_props_GetMediaType(IWMMediaProps *iface, WM_MEDIA_T
             mt->pbFormat = NULL;
         }
     }
-    wm_free_media_type(&stream_mt);
 
     if (mt && req_size < *size)
         return ASF_E_BUFFERTOOSMALL;
@@ -1219,8 +1205,14 @@ static HRESULT WINAPI profile_GetStream(IWMProfile3 *iface, DWORD index, IWMStre
     object->IWMStreamConfig_iface.lpVtbl = &stream_config_vtbl;
     object->IWMMediaProps_iface.lpVtbl = &stream_props_vtbl;
     object->refcount = 1;
-    object->stream = &reader->streams[index];
-    IWMProfile3_AddRef(&reader->IWMProfile3_iface);
+    object->stream_number = reader->streams[index].index + 1;
+    object->major_type = reader->streams[index].major_type;
+    if (!build_compressed_stream_mt(&reader->streams[index], &object->mt))
+    {
+        LeaveCriticalSection(&reader->cs);
+        free(object);
+        return E_OUTOFMEMORY;
+    }
 
     LeaveCriticalSection(&reader->cs);
 

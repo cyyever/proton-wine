@@ -88,6 +88,7 @@ struct video_processor
     IMFTransform IMFTransform_iface;
     IMFVideoProcessorControl IMFVideoProcessorControl_iface;
     LONG refcount;
+    CRITICAL_SECTION cs;
 
     IMFAttributes *attributes;
     IMFAttributes *output_attributes;
@@ -574,6 +575,7 @@ static ULONG WINAPI video_processor_Release(IMFTransform *iface)
             IMFAttributes_Release(impl->attributes);
         if (impl->output_attributes)
             IMFAttributes_Release(impl->output_attributes);
+        DeleteCriticalSection(&impl->cs);
         free(impl);
     }
 
@@ -599,20 +601,42 @@ static HRESULT WINAPI video_processor_GetStreamIDs(IMFTransform *iface, DWORD in
     return E_NOTIMPL;
 }
 
+static HRESULT video_processor_GetInputStreamInfo_locked(struct video_processor *impl, DWORD id,
+        MFT_INPUT_STREAM_INFO *info)
+{
+    if (id) return MF_E_INVALIDSTREAMNUMBER;
+    *info = impl->input_info;
+    return S_OK;
+}
+
 static HRESULT WINAPI video_processor_GetInputStreamInfo(IMFTransform *iface, DWORD id, MFT_INPUT_STREAM_INFO *info)
 {
     struct video_processor *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_GetInputStreamInfo_locked(impl, id, info);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT video_processor_GetOutputStreamInfo_locked(struct video_processor *impl, DWORD id,
+        MFT_OUTPUT_STREAM_INFO *info)
+{
     if (id) return MF_E_INVALIDSTREAMNUMBER;
-    *info = impl->input_info;
+    *info = impl->output_info;
     return S_OK;
 }
 
 static HRESULT WINAPI video_processor_GetOutputStreamInfo(IMFTransform *iface, DWORD id, MFT_OUTPUT_STREAM_INFO *info)
 {
     struct video_processor *impl = impl_from_IMFTransform(iface);
-    if (id) return MF_E_INVALIDSTREAMNUMBER;
-    *info = impl->output_info;
-    return S_OK;
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_GetOutputStreamInfo_locked(impl, id, info);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
 }
 
 static HRESULT WINAPI video_processor_GetAttributes(IMFTransform *iface, IMFAttributes **attributes)
@@ -673,10 +697,9 @@ done:
     return hr;
 }
 
-static HRESULT WINAPI video_processor_GetOutputAvailableType(IMFTransform *iface, DWORD id, DWORD index,
+static HRESULT video_processor_GetOutputAvailableType_locked(struct video_processor *impl, DWORD id, DWORD index,
         IMFMediaType **type)
 {
-    struct video_processor *impl = impl_from_IMFTransform(iface);
     IMFMediaType *media_type;
     UINT64 frame_size;
     GUID subtype;
@@ -711,15 +734,25 @@ done:
     return hr;
 }
 
-static HRESULT WINAPI video_processor_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
+static HRESULT WINAPI video_processor_GetOutputAvailableType(IMFTransform *iface, DWORD id, DWORD index,
+        IMFMediaType **type)
 {
     struct video_processor *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_GetOutputAvailableType_locked(impl, id, index, type);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT video_processor_SetInputType_locked(struct video_processor *impl, DWORD id, IMFMediaType *type,
+        DWORD flags)
+{
     GUID major, subtype;
     UINT64 frame_size;
     HRESULT hr = S_OK;
     ULONG i;
-
-    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
 
     if (!type)
     {
@@ -770,15 +803,26 @@ static HRESULT WINAPI video_processor_SetInputType(IMFTransform *iface, DWORD id
     return hr;
 }
 
-static HRESULT WINAPI video_processor_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
+static HRESULT WINAPI video_processor_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
 {
     struct video_processor *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_SetInputType_locked(impl, id, type, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT video_processor_SetOutputType_locked(struct video_processor *impl, DWORD id, IMFMediaType *type,
+        DWORD flags)
+{
     GUID major, subtype;
     UINT64 frame_size;
     HRESULT hr = S_OK;
     ULONG i;
-
-    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
 
     if (!type)
     {
@@ -832,9 +876,21 @@ static HRESULT WINAPI video_processor_SetOutputType(IMFTransform *iface, DWORD i
     return hr;
 }
 
-static HRESULT WINAPI video_processor_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
+static HRESULT WINAPI video_processor_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
 {
     struct video_processor *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_SetOutputType_locked(impl, id, type, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT video_processor_GetInputCurrentType_locked(struct video_processor *impl, DWORD id, IMFMediaType **type)
+{
     HRESULT hr;
 
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
@@ -845,9 +901,19 @@ static HRESULT WINAPI video_processor_GetInputCurrentType(IMFTransform *iface, D
     return hr;
 }
 
-static HRESULT WINAPI video_processor_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
+static HRESULT WINAPI video_processor_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
 {
     struct video_processor *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_GetInputCurrentType_locked(impl, id, type);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT video_processor_GetOutputCurrentType_locked(struct video_processor *impl, DWORD id, IMFMediaType **type)
+{
     HRESULT hr;
 
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
@@ -858,20 +924,51 @@ static HRESULT WINAPI video_processor_GetOutputCurrentType(IMFTransform *iface, 
     return hr;
 }
 
+static HRESULT WINAPI video_processor_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
+{
+    struct video_processor *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_GetOutputCurrentType_locked(impl, id, type);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT video_processor_GetInputStatus_locked(struct video_processor *impl, DWORD id, DWORD *flags)
+{
+    if (!impl->input_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
+    *flags = impl->input_sample ? 0 : MFT_INPUT_STATUS_ACCEPT_DATA;
+    return S_OK;
+}
+
 static HRESULT WINAPI video_processor_GetInputStatus(IMFTransform *iface, DWORD id, DWORD *flags)
 {
     struct video_processor *impl = impl_from_IMFTransform(iface);
-    if (!impl->input_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
-    *flags = impl->input_sample ? 0 : MFT_INPUT_STATUS_ACCEPT_DATA;
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_GetInputStatus_locked(impl, id, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT video_processor_GetOutputStatus_locked(struct video_processor *impl, DWORD *flags)
+{
+    if (!impl->output_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
+    *flags = impl->input_sample ? MFT_OUTPUT_STATUS_SAMPLE_READY : 0;
     return S_OK;
 }
 
 static HRESULT WINAPI video_processor_GetOutputStatus(IMFTransform *iface, DWORD *flags)
 {
     struct video_processor *impl = impl_from_IMFTransform(iface);
-    if (!impl->output_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
-    *flags = impl->input_sample ? MFT_OUTPUT_STATUS_SAMPLE_READY : 0;
-    return S_OK;
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_GetOutputStatus_locked(impl, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
 }
 
 static HRESULT WINAPI video_processor_SetOutputBounds(IMFTransform *iface, LONGLONG lower, LONGLONG upper)
@@ -884,12 +981,10 @@ static HRESULT WINAPI video_processor_ProcessEvent(IMFTransform *iface, DWORD id
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI video_processor_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
+static HRESULT video_processor_ProcessMessage_locked(struct video_processor *processor, MFT_MESSAGE_TYPE message,
+        ULONG_PTR param)
 {
-    struct video_processor *processor = impl_from_IMFTransform(iface);
     HRESULT hr;
-
-    TRACE("iface %p, message %#x, param %#Ix.\n", iface, message, param);
 
     switch (message)
     {
@@ -923,12 +1018,22 @@ static HRESULT WINAPI video_processor_ProcessMessage(IMFTransform *iface, MFT_ME
     }
 }
 
-static HRESULT WINAPI video_processor_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
+static HRESULT WINAPI video_processor_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
 {
-    struct video_processor *impl = impl_from_IMFTransform(iface);
+    struct video_processor *processor = impl_from_IMFTransform(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, id %#lx, sample %p, flags %#lx.\n", iface, id, sample, flags);
+    TRACE("iface %p, message %#x, param %#Ix.\n", iface, message, param);
 
+    EnterCriticalSection(&processor->cs);
+    hr = video_processor_ProcessMessage_locked(processor, message, param);
+    LeaveCriticalSection(&processor->cs);
+    return hr;
+}
+
+static HRESULT video_processor_ProcessInput_locked(struct video_processor *impl, DWORD id, IMFSample *sample,
+        DWORD flags)
+{
     if (!impl->converter.handle)
         return MF_E_TRANSFORM_TYPE_NOT_SET;
     if (!sample)
@@ -941,15 +1046,25 @@ static HRESULT WINAPI video_processor_ProcessInput(IMFTransform *iface, DWORD id
     return S_OK;
 }
 
-static HRESULT WINAPI video_processor_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
-        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+static HRESULT WINAPI video_processor_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
 {
     struct video_processor *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, sample %p, flags %#lx.\n", iface, id, sample, flags);
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_ProcessInput_locked(impl, id, sample, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT video_processor_ProcessOutput_locked(struct video_processor *impl, DWORD flags, DWORD count,
+        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+{
     IMFSample *output_sample, *input_sample;
     BOOL playback_mode, provide_samples;
     HRESULT hr;
-
-    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
 
     if (count != 1 || !samples || !status)
         return E_INVALIDARG;
@@ -997,6 +1112,20 @@ static HRESULT WINAPI video_processor_ProcessOutput(IMFTransform *iface, DWORD f
 
     IMFSample_Release(output_sample);
     IMFSample_Release(input_sample);
+    return hr;
+}
+
+static HRESULT WINAPI video_processor_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
+        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+{
+    struct video_processor *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
+
+    EnterCriticalSection(&impl->cs);
+    hr = video_processor_ProcessOutput_locked(impl, flags, count, samples, status);
+    LeaveCriticalSection(&impl->cs);
     return hr;
 }
 
@@ -1107,6 +1236,8 @@ static HRESULT WINAPI video_processor_factory_CreateInstance(IClassFactory *ifac
     if (!(impl = calloc(1, sizeof(*impl))))
         return E_OUTOFMEMORY;
 
+    InitializeCriticalSection(&impl->cs);
+
     if (FAILED(hr = MFCreateAttributes(&impl->attributes, 0)))
         goto failed;
     if (FAILED(hr = IMFAttributes_SetUINT32(impl->attributes, &MF_SA_D3D11_AWARE, TRUE)))
@@ -1129,6 +1260,7 @@ failed:
         IMFAttributes_Release(impl->output_attributes);
     if (impl->attributes)
         IMFAttributes_Release(impl->attributes);
+    DeleteCriticalSection(&impl->cs);
     free(impl);
     return hr;
 }

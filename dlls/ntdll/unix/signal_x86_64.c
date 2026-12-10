@@ -2665,23 +2665,34 @@ static inline BOOL check_invalid_gsbase( ucontext_t *ucontext, const void *fault
  * TLS: GS may still point at the Windows TEB until init_handler() restores it.
  * Native faults retain the default action instead of entering Wine handlers.
  */
-static BOOL handle_foreign_thread_fault( int signal )
+static pthread_t wine_main_thread;
+
+static BOOL is_wine_signal_thread( void )
 {
-    struct sigaction sa;
     stack_t stack;
 
     clear_alignment_flag();
     /* GS can still point at the Windows TEB here. Do not use pthread TLS
      * until init_handler() has restored the Unix thread environment. */
-    if (!sigaltstack( NULL, &stack ) && (stack.ss_flags & SS_ONSTACK) &&
-        stack.ss_sp == (char *)get_current_teb() + teb_size &&
-        stack.ss_size == signal_stack_size)
-        return FALSE;
+    return !sigaltstack( NULL, &stack ) && (stack.ss_flags & SS_ONSTACK) &&
+           stack.ss_sp == (char *)get_current_teb() + teb_size &&
+           stack.ss_size == signal_stack_size;
+}
+
+static BOOL handle_foreign_thread_fault( int signal )
+{
+    struct sigaction sa;
+    sigset_t unblock;
+
+    if (is_wine_signal_thread()) return FALSE;
 
     sa.sa_handler = SIG_DFL;
     sa.sa_flags = 0;
     sigemptyset( &sa.sa_mask );
     sigaction( signal, &sa, NULL );
+    sigemptyset( &unblock );
+    sigaddset( &unblock, signal );
+    sigprocmask( SIG_UNBLOCK, &unblock, NULL );
     raise( signal );
     return TRUE;
 }
@@ -2725,15 +2736,20 @@ static BOOL handle_rosetta_wow64_cs_fault( ucontext_t *ucontext, void *fault_add
 
     rip = (const BYTE *)RIP_sig(ucontext);
     if ((ULONG_PTR)rip < 0x10000 || (ULONG_PTR)rip >= 0x100000000ULL) return FALSE;
-    /* Ensure the 16-byte prologue check stays on the already-fetched instruction page. */
-    if (((ULONG_PTR)rip & (page_size - 1)) > page_size - 16) return FALSE;
-    if (rip[0] != 0x8b || rip[1] != 0x15) return FALSE;
-    memcpy( &disp, rip + 2, sizeof(disp) );
-    if ((ULONG_PTR)disp != (ULONG_PTR)fault_addr) return FALSE;
-    if (memcmp( rip + 6, mov_sig, sizeof(mov_sig) )) return FALSE;
-    if (memcmp( rip + 13, xchg_gas, sizeof(xchg_gas) ) &&
-        memcmp( rip + 13, xchg_clang, sizeof(xchg_clang) ))
-        return FALSE;
+    /* Safely read the 16-byte prologue without risking a nested SIGSEGV if
+     * another thread concurrently unmapped or re-protected the code page. */
+    {
+        BYTE instr[16];
+        if (virtual_uninterrupted_read_memory( rip, instr, sizeof(instr) ) < sizeof(instr))
+            return FALSE;
+        if (instr[0] != 0x8b || instr[1] != 0x15) return FALSE;
+        memcpy( &disp, instr + 2, sizeof(disp) );
+        if ((ULONG_PTR)disp != (ULONG_PTR)fault_addr) return FALSE;
+        if (memcmp( instr + 6, mov_sig, sizeof(mov_sig) )) return FALSE;
+        if (memcmp( instr + 13, xchg_gas, sizeof(xchg_gas) ) &&
+            memcmp( instr + 13, xchg_clang, sizeof(xchg_clang) ))
+            return FALSE;
+    }
 
     TRACE_(seh)( "Rosetta WoW64 32->64 CS mismatch at %p (cs=%x -> %x), recovering\n",
                  rip, (unsigned)CS_sig(ucontext), (unsigned)cs64_sel );
@@ -2971,7 +2987,14 @@ static void int_handler( int signal, siginfo_t *siginfo, void *sigcontext )
     HANDLE handle;
 
 #ifdef __APPLE__
-    if (handle_foreign_thread_fault( signal )) return;
+    if (!is_wine_signal_thread())
+    {
+        /* Process-directed SIGINT landed on a native macOS foreign thread
+         * (GCD/CoreAudio/Metal/CFNetwork): forward it to a Wine thread rather
+         * than clobbering the process-wide SIGINT handler with SIG_DFL. */
+        if (wine_main_thread) pthread_kill( wine_main_thread, SIGINT );
+        return;
+    }
 #endif
     ucontext = init_handler( sigcontext );
 
@@ -3298,6 +3321,9 @@ void signal_init_process(void)
     }
 
     signal_alloc_thread( NtCurrentTeb() );
+#ifdef __APPLE__
+    wine_main_thread = pthread_self();
+#endif
 
     sig_act.sa_mask = server_block_set;
     sig_act.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;

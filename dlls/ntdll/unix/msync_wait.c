@@ -99,8 +99,11 @@ static constexpr mach_msg_bits_t msgh_bits_complex_send = MACH_MSGH_BITS_SET(
 
     for (i = 0; i < count; i++)
     {
+        uint32_t gen_tag = msync_alive_gen( wait_objs[i]->alive_gen ) & MSYNC_REG_GEN_MASK;
         is_mutex = wait_objs[i]->type == MSYNC_MUTEX ? 1 : 0;
-        message.shm_idx[i] = wait_objs[i]->shm_idx | (is_mutex << 28);
+        message.shm_idx[i] = wait_objs[i]->shm_idx |
+                             (gen_tag << MSYNC_REG_GEN_SHIFT) |
+                             (is_mutex ? MSYNC_REG_MUTEX_BIT : 0u);
         atomic_fetch_add_explicit( msync_regcount( wait_objs[i] ), 1, memory_order_seq_cst );
     }
 
@@ -120,6 +123,7 @@ static inline void drop_registration( struct msync *obj )
 {
     int old_val, new_val;
 
+    if (!msync_obj_same_gen( obj )) return;
     do
     {
         old_val = atomic_load_explicit( msync_regcount( obj ), memory_order_seq_cst );
@@ -146,11 +150,11 @@ static inline void server_remove_wait( unsigned int msgh_id, struct msync **wait
     message.header.msgh_bits = msgh_bits_send;
     message.header.msgh_id = msgh_id;
 
+    /* regcount is owned and decremented solely by mach_message_pump once a
+     * REGISTER message is enqueued, avoiding double-decrements if this thread
+     * is terminated before UNREGISTER arrives. */
     for (i = 0; i < count; i++)
-    {
-        drop_registration( wait_objs[i] );
         message.shm_idx[i] = wait_objs[i]->shm_idx;
-    }
 
     message.header.msgh_size = sizeof(mach_msg_header_t) + count * sizeof(unsigned int);
 
@@ -189,7 +193,7 @@ static NTSTATUS destroyed_wait( ULONGLONG *end )
     int i;
 
     for (i = 0; i < count; i++)
-        if (atomic_load_explicit( msync_alive( objs[i] ), memory_order_relaxed ))
+        if (msync_obj_is_alive( objs[i] ))
             return false;
 
     return true;
@@ -252,8 +256,7 @@ NTSTATUS msync_run_apcs( BOOLEAN alertable )
 
     for (read_index = 0; read_index < count; read_index++)
     {
-        if (wait_objs[read_index] &&
-            atomic_load_explicit( msync_alive( wait_objs[read_index] ), memory_order_relaxed ))
+        if (wait_objs[read_index] && msync_obj_is_alive( wait_objs[read_index] ))
         {
             objs[write_index++] = wait_objs[read_index];
         }

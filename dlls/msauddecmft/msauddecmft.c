@@ -74,6 +74,7 @@ struct audio_decoder
 {
     IMFTransform IMFTransform_iface;
     LONG refcount;
+    CRITICAL_SECTION cs;
 
     UINT input_type_count;
     const WAVEFORMATEXTENSIBLE *input_types;
@@ -235,6 +236,7 @@ static ULONG WINAPI transform_Release(IMFTransform *iface)
             IMFMediaType_Release(decoder->input_type);
         if (decoder->output_type)
             IMFMediaType_Release(decoder->output_type);
+        DeleteCriticalSection(&decoder->cs);
         free(decoder);
     }
 
@@ -340,16 +342,13 @@ static HRESULT WINAPI transform_GetInputAvailableType(IMFTransform *iface, DWORD
     return count ? MFCreateAudioMediaType(&format->Format, (IMFAudioMediaType **)type) : MF_E_NO_MORE_TYPES;
 }
 
-static HRESULT WINAPI transform_GetOutputAvailableType(IMFTransform *iface, DWORD id, DWORD index,
+static HRESULT transform_GetOutputAvailableType_locked(struct audio_decoder *decoder, DWORD id, DWORD index,
         IMFMediaType **type)
 {
-    struct audio_decoder *decoder = impl_from_IMFTransform(iface);
     UINT32 channel_count, sample_rate;
     WAVEFORMATEXTENSIBLE wfx = {{0}};
     IMFMediaType *media_type;
     HRESULT hr;
-
-    TRACE("iface %p, id %#lx, index %#lx, type %p.\n", iface, id, index, type);
 
     *type = NULL;
 
@@ -411,17 +410,28 @@ done:
     return hr;
 }
 
-static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
+static HRESULT WINAPI transform_GetOutputAvailableType(IMFTransform *iface, DWORD id, DWORD index,
+        IMFMediaType **type)
 {
     struct audio_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, index %#lx, type %p.\n", iface, id, index, type);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetOutputAvailableType_locked(decoder, id, index, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_SetInputType_locked(struct audio_decoder *decoder, DWORD id, IMFMediaType *type, DWORD flags)
+{
     UINT32 size, count = decoder->input_type_count;
     const WAVEFORMATEXTENSIBLE *format;
     WAVEFORMATEXTENSIBLE *wfx_alloc, wfx;
     GUID subtype = {0};
     UINT32 payload_type = 0, user_data_size = 0;
     HRESULT hr;
-
-    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
 
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
@@ -488,15 +498,25 @@ static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFM
     return IMFMediaType_CopyAllItems(type, (IMFAttributes *)decoder->input_type);
 }
 
-static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
+static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
 {
     struct audio_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_SetInputType_locked(decoder, id, type, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_SetOutputType_locked(struct audio_decoder *decoder, DWORD id, IMFMediaType *type, DWORD flags)
+{
     WAVEFORMATEXTENSIBLE *format, wfx;
     UINT32 size;
     HRESULT hr;
     ULONG i;
-
-    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
 
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
@@ -554,13 +574,23 @@ failed:
     return hr;
 }
 
-static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **out)
+static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
 {
     struct audio_decoder *decoder = impl_from_IMFTransform(iface);
-    IMFMediaType *type;
     HRESULT hr;
 
-    TRACE("iface %p, id %#lx, out %p.\n", iface, id, out);
+    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_SetOutputType_locked(decoder, id, type, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_GetInputCurrentType_locked(struct audio_decoder *decoder, DWORD id, IMFMediaType **out)
+{
+    IMFMediaType *type;
+    HRESULT hr;
 
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
@@ -576,13 +606,23 @@ static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD i
     return hr;
 }
 
-static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **out)
+static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **out)
 {
     struct audio_decoder *decoder = impl_from_IMFTransform(iface);
-    IMFMediaType *type;
     HRESULT hr;
 
     TRACE("iface %p, id %#lx, out %p.\n", iface, id, out);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetInputCurrentType_locked(decoder, id, out);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_GetOutputCurrentType_locked(struct audio_decoder *decoder, DWORD id, IMFMediaType **out)
+{
+    IMFMediaType *type;
+    HRESULT hr;
 
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
@@ -598,12 +638,21 @@ static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD 
     return hr;
 }
 
-static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DWORD *flags)
+static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **out)
 {
     struct audio_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, id %#lx, flags %p.\n", iface, id, flags);
+    TRACE("iface %p, id %#lx, out %p.\n", iface, id, out);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetOutputCurrentType_locked(decoder, id, out);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_GetInputStatus_locked(struct audio_decoder *decoder, DWORD id, DWORD *flags)
+{
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
     if (!decoder->decoder.handle)
@@ -611,6 +660,19 @@ static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DW
 
     *flags = MFT_INPUT_STATUS_ACCEPT_DATA;
     return S_OK;
+}
+
+static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DWORD *flags)
+{
+    struct audio_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, flags %p.\n", iface, id, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetInputStatus_locked(decoder, id, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static HRESULT WINAPI transform_GetOutputStatus(IMFTransform *iface, DWORD *flags)
@@ -631,12 +693,9 @@ static HRESULT WINAPI transform_ProcessEvent(IMFTransform *iface, DWORD id, IMFM
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
+static HRESULT transform_ProcessMessage_locked(struct audio_decoder *decoder, MFT_MESSAGE_TYPE message,
+        ULONG_PTR param)
 {
-    struct audio_decoder *decoder = impl_from_IMFTransform(iface);
-
-    TRACE("iface %p, message %#x, param %Ix.\n", iface, message, param);
-
     switch (message)
     {
     case MFT_MESSAGE_COMMAND_DRAIN:
@@ -659,9 +718,21 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
     }
 }
 
-static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
+static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
 {
     struct audio_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, message %#x, param %Ix.\n", iface, message, param);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_ProcessMessage_locked(decoder, message, param);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_ProcessInput_locked(struct audio_decoder *decoder, DWORD id, IMFSample *sample, DWORD flags)
+{
     struct winedmo_decoder_packet pkt = {0};
     IMFMediaBuffer *buffer = NULL;
     BYTE *data = NULL;
@@ -670,8 +741,6 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
     UINT32 discontinuity = 0;
     NTSTATUS status;
     HRESULT hr;
-
-    TRACE("iface %p, id %#lx, sample %p, flags %#lx.\n", iface, id, sample, flags);
 
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
@@ -708,18 +777,28 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
     return status ? E_FAIL : S_OK;
 }
 
-static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
-        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
 {
     struct audio_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, sample %p, flags %#lx.\n", iface, id, sample, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_ProcessInput_locked(decoder, id, sample, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_ProcessOutput_locked(struct audio_decoder *decoder, DWORD flags, DWORD count,
+        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+{
     struct winedmo_decoder_output_info info = {0};
     IMFMediaBuffer *buffer = NULL;
     BYTE *data = NULL;
     DWORD max_len = 0;
     NTSTATUS ntstatus;
     HRESULT hr;
-
-    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
 
     if (count != 1)
         return E_INVALIDARG;
@@ -775,6 +854,20 @@ static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, 
         samples->dwStatus |= MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
 
     return S_OK;
+}
+
+static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
+        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+{
+    struct audio_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_ProcessOutput_locked(decoder, flags, count, samples, status);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static const IMFTransformVtbl transform_vtbl =
@@ -847,6 +940,7 @@ static HRESULT create_audio_decoder(const WAVEFORMATEXTENSIBLE *input_types, UIN
 
     decoder->IMFTransform_iface.lpVtbl = &transform_vtbl;
     decoder->refcount = 1;
+    InitializeCriticalSection(&decoder->cs);
     decoder->input_types = input_types;
     decoder->input_type_count = input_type_count;
 

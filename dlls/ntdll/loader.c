@@ -4752,7 +4752,6 @@ void loader_init( CONTEXT *context, void **entry )
     ULONG_PTR cookie, port = 0;
     WINE_MODREF *wm;
 #ifdef __i386__
-    void *x87_accel_base = NULL;
 #endif
 
     if (process_detaching) NtTerminateThread( GetCurrentThread(), 0 );
@@ -4913,7 +4912,7 @@ void loader_init( CONTEXT *context, void **entry )
         if (port) process_breakpoint();
 #ifdef __i386__
         if (!port && !(wm->ldr.Flags & LDR_WINE_INTERNAL))
-            x87_accel_base = wm->ldr.DllBase;
+            maybe_accelerate_x87_main_module( wm->ldr.DllBase );
 #endif
     }
     else
@@ -4925,9 +4924,6 @@ void loader_init( CONTEXT *context, void **entry )
     }
 
     RtlLeaveCriticalSection( &loader_section );
-#ifdef __i386__
-    if (x87_accel_base) maybe_accelerate_x87_main_module( x87_accel_base );
-#endif
 }
 
 
