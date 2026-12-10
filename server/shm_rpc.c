@@ -71,10 +71,14 @@ static constexpr timeout_t SHM_RPC_QUARANTINE_TICKS = 200 * TICKS_PER_SEC / 1000
 
 /* Time-based adaptive spin window (50 us) while a burst is active:
  * covers inter-RPC Win32 client gaps (1-40 us) with zero syscalls, then drops
- * immediately into kevent() sleep for 0% idle CPU. */
+ * immediately into kevent() sleep for 0% idle CPU. Only spin if multiple RPCs
+ * were already queued or another RPC arrived within the burst window (200 us),
+ * so isolated idle timer RPCs never burn CPU spinning on empty rings. */
 static constexpr uint64_t SHM_RPC_SERVER_SPIN_NS = 50000ULL;
+static constexpr uint64_t SHM_RPC_BURST_WINDOW_NS = 200000ULL;
 /* Bound one burst batch before returning to main_loop so kqueue fds/timers never starve. */
 static constexpr int SHM_RPC_MAX_BATCH = 256;
+static uint64_t last_rpc_ns;
 
 int do_shm_rpc(void)
 {
@@ -470,6 +474,7 @@ int shm_rpc_drain_and_spin(void)
 {
     int total = 0;
     int n;
+    uint64_t now, prev;
 
     if (!shm_rpc_ready || !active_word_limit) return 0;
     if (!shm_rpc_has_pending_fast()) return 0;
@@ -479,12 +484,19 @@ int shm_rpc_drain_and_spin(void)
     if (!n) return 0;
     total += n;
 
+    now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+    prev = last_rpc_ns;
+    last_rpc_ns = now;
+
+    if (n == 1 && (now - prev) > SHM_RPC_BURST_WINDOW_NS)
+        return 1;
+
     /* Time-based adaptive spin while a burst is hot: keeps back-to-back RPCs at ~1 us
      * with zero syscalls, then drops immediately to kevent() when quiet for 50 us. */
     while (total < SHM_RPC_MAX_BATCH)
     {
         int found = 0;
-        uint64_t deadline = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) + SHM_RPC_SERVER_SPIN_NS;
+        uint64_t deadline = now + SHM_RPC_SERVER_SPIN_NS;
         for (;;)
         {
             for (int spin = 0; spin < 64; spin++)
@@ -497,7 +509,8 @@ int shm_rpc_drain_and_spin(void)
                 shm_rpc_cpu_relax();
             }
             if (found) break;
-            if (clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) >= deadline) break;
+            now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+            if (now >= deadline) break;
         }
         if (!found) break;
         if ((total & 15) == 0)
@@ -505,6 +518,8 @@ int shm_rpc_drain_and_spin(void)
         n = shm_rpc_drain_once( SHM_RPC_MAX_BATCH - total );
         if (!n) break;
         total += n;
+        now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+        last_rpc_ns = now;
     }
     return total > 0;
 }
