@@ -1,6 +1,8 @@
 MODULE    = msvproc.dll
 IMPORTS   = combase mfplat mfuuid dmoguids dxguid strmiids wmcodecdspuuid uuid winedmo
+PARENTSRC = ../colorcnv
 
 SOURCES = \
 	msvproc.c \
-	msvproc.idl
+	msvproc.idl \
+	video_transform.c

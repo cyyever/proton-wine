@@ -48,10 +48,9 @@
 #include "uuids.h"
 
 #include "wine/winedmo.h"
-#include "wm_queue.h"
 
-C_ASSERT(WM_SF_CLEANPOINT == FLAGON_WM_SF_CLEANPOINT &&
-         WM_SF_DISCONTINUITY == FLAGON_WM_SF_DISCONTINUITY);
+C_ASSERT(WM_SF_CLEANPOINT == WINEDMO_READER_SAMPLE_FLAG_CLEANPOINT &&
+         WM_SF_DISCONTINUITY == WINEDMO_READER_SAMPLE_FLAG_DISCONTINUITY);
 
 WINE_DEFAULT_DEBUG_CHANNEL(wmvcore);
 
@@ -94,33 +93,6 @@ static HRESULT wm_copy_media_type(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
         IUnknown_AddRef(dst->pUnk);
     }
     return S_OK;
-}
-
-/* ---- Reusable raw byte buffer for winedmo_demuxer_read_raw ---- */
-
-struct demux_raw_buffer
-{
-    BYTE *data;
-    DWORD capacity;
-};
-
-static BOOL demux_buffer_reserve(struct demux_raw_buffer *buf, DWORD needed)
-{
-    BYTE *new_data;
-    DWORD new_cap;
-
-    if (needed <= buf->capacity && buf->data)
-        return TRUE;
-
-    new_cap = buf->capacity ? buf->capacity : 65536;
-    while (new_cap < needed)
-        new_cap *= 2;
-    if (!(new_data = realloc(buf->data, new_cap)))
-        return FALSE;
-
-    buf->data = new_data;
-    buf->capacity = new_cap;
-    return TRUE;
 }
 
 /* ---- Supported uncompressed video output formats ---- */
@@ -222,9 +194,6 @@ struct wm_stream
     GUID major_type;
     WMT_STREAM_SELECTION selection;
     BOOL read_compressed;
-    BOOL eos;
-    BOOL draining;
-    BOOL discontinuity;
     BOOL allocation_started;
 
     /* Compressed / container stream info */
@@ -256,16 +225,6 @@ struct wm_stream
     WORD out_bits_per_sample;
     DWORD out_channel_mask;
 
-    /* Lazily created FFmpeg-backed decoders / converters */
-    struct winedmo_decoder decoder;
-    struct winedmo_video_converter video_converter;
-    struct winedmo_audio_resampler audio_resampler;
-    BOOL decoder_ready;
-    BOOL decoder_failed;
-
-    /* Per-stream decoded/compressed sample FIFO (C++26 RAII queue) */
-    flagon_wm_queue_t *queue;
-
     IWMReaderAllocatorEx *output_allocator;
     IWMReaderAllocatorEx *stream_allocator;
 };
@@ -284,9 +243,6 @@ struct wm_reader
     LONG refcount;
 
     CRITICAL_SECTION cs;
-    QWORD start_time;
-    QWORD stop_time;
-    BOOL has_stop_time;
     QWORD file_size;
     INT64 duration;
 
@@ -296,9 +252,7 @@ struct wm_reader
 
     struct winedmo_stream winedmo_stream;
     struct winedmo_demuxer demuxer;
-    struct demux_raw_buffer demux_buf;
-    BOOL demuxer_eos;
-    BOOL demuxer_started;
+    struct winedmo_reader pipeline;
 
     struct wm_stream *streams;
     WORD stream_count;
@@ -1940,49 +1894,7 @@ static NTSTATUS CDECL wm_stream_read_cb(struct winedmo_stream *winedmo_stream, B
     return STATUS_INVALID_HANDLE;
 }
 
-/* ---- Stream FIFO, decoder, and cleanup helpers ---- */
-
-static DWORD wm_stream_take_flags(struct wm_stream *stream, DWORD flags)
-{
-    if (stream->discontinuity)
-    {
-        flags |= WM_SF_DISCONTINUITY;
-        stream->discontinuity = FALSE;
-    }
-    return flags;
-}
-
-static void wm_stream_destroy_decoders(struct wm_stream *stream)
-{
-    if (stream->decoder.handle)
-    {
-        if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Video))
-            winedmo_video_decoder_destroy(&stream->decoder);
-        else if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Audio))
-            winedmo_audio_decoder_destroy(&stream->decoder);
-    }
-    if (stream->video_converter.handle)
-        winedmo_video_converter_destroy(&stream->video_converter);
-    if (stream->audio_resampler.handle)
-        winedmo_audio_resampler_destroy(&stream->audio_resampler);
-    stream->decoder_ready = FALSE;
-    stream->decoder_failed = FALSE;
-    stream->draining = FALSE;
-}
-
-static void wm_stream_flush_decoders(struct wm_stream *stream)
-{
-    if (stream->decoder.handle)
-    {
-        if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Video))
-            winedmo_video_decoder_flush(stream->decoder);
-        else if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Audio))
-            winedmo_audio_decoder_flush(stream->decoder);
-    }
-    if (stream->audio_resampler.handle)
-        winedmo_audio_resampler_flush(stream->audio_resampler);
-    stream->draining = FALSE;
-}
+/* ---- Unified C++26 reader pipeline configuration & cleanup ---- */
 
 static INT32 wm_stream_video_out_stride(const struct wm_stream *stream)
 {
@@ -1994,406 +1906,74 @@ static INT32 wm_stream_video_out_stride(const struct wm_stream *stream)
     return (INT32)abs_stride;
 }
 
-static HRESULT wm_stream_ensure_decoder(struct wm_stream *stream)
+static NTSTATUS wm_stream_configure_pipeline(struct wm_reader *reader, struct wm_stream *stream,
+                                             UINT32 reset_if_started)
 {
-    NTSTATUS status;
-
-    if (stream->decoder_ready)
-        return S_OK;
-    if (stream->decoder_failed)
-        return E_FAIL;
-
     if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Video))
     {
+        struct winedmo_video_decoder_config cfg = {0};
+        struct winedmo_video_format raw_in = {0};
+        UINT64 default_dur = (stream->fps_num && stream->fps_den)
+                             ? ((UINT64)10000000 * stream->fps_den / stream->fps_num) : 0;
+
+        cfg.subtype = stream->codec_subtype;
+        cfg.width = stream->width;
+        cfg.height = stream->height;
+        cfg.output.subtype = stream->out_video_subtype;
+        cfg.output.width = stream->width;
+        cfg.output.height = stream->height;
+        cfg.output.stride = wm_stream_video_out_stride(stream);
+
         if (stream->is_raw)
         {
-            struct winedmo_video_format in_fmt = {0}, out_fmt = {0};
-
-            in_fmt.subtype = stream->codec_subtype;
-            in_fmt.width = stream->width;
-            in_fmt.height = stream->height;
-            in_fmt.stride = (INT32)video_abs_stride(&stream->codec_subtype, stream->width);
-
-            out_fmt.subtype = stream->out_video_subtype;
-            out_fmt.width = stream->width;
-            out_fmt.height = stream->height;
-            out_fmt.stride = wm_stream_video_out_stride(stream);
-
-            if (!IsEqualGUID(&in_fmt.subtype, &out_fmt.subtype) || in_fmt.stride != out_fmt.stride)
-            {
-                status = winedmo_video_converter_create(&in_fmt, &out_fmt, &stream->video_converter);
-                if (status)
-                {
-                    ERR("Failed to create video converter for stream %u, status %#lx.\n", stream->index, status);
-                    stream->decoder_failed = TRUE;
-                    return E_FAIL;
-                }
-            }
-            stream->decoder_ready = TRUE;
-            return S_OK;
+            raw_in.subtype = stream->codec_subtype;
+            raw_in.width = stream->width;
+            raw_in.height = stream->height;
+            raw_in.stride = (INT32)video_abs_stride(&stream->codec_subtype, stream->width);
         }
-        else
-        {
-            struct winedmo_video_decoder_config cfg = {0};
 
-            cfg.subtype = stream->codec_subtype;
-            cfg.width = stream->width;
-            cfg.height = stream->height;
-            cfg.flags = 0;
-            cfg.output.subtype = stream->out_video_subtype;
-            cfg.output.width = stream->width;
-            cfg.output.height = stream->height;
-            cfg.output.stride = wm_stream_video_out_stride(stream);
-
-            status = winedmo_video_decoder_create(&cfg, stream->extradata, stream->extradata_size, &stream->decoder);
-            if (status)
-            {
-                ERR("Failed to create video decoder for stream %u (subtype %s), status %#lx.\n",
-                    stream->index, debugstr_guid(&cfg.subtype), status);
-                stream->decoder_failed = TRUE;
-                return E_FAIL;
-            }
-            stream->decoder_ready = TRUE;
-            return S_OK;
-        }
+        return winedmo_reader_configure_video(reader->pipeline, stream->demux_index, &cfg,
+                                              stream->extradata, stream->extradata_size,
+                                              stream->is_raw ? 1 : 0, stream->is_raw ? &raw_in : NULL,
+                                              default_dur, reset_if_started);
     }
-    else if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Audio))
+
+    if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Audio))
     {
+        struct winedmo_audio_decoder_config cfg = {0};
+        struct winedmo_audio_format raw_in = {0};
+
+        cfg.subtype = stream->codec_subtype;
+        cfg.channels = stream->in_channels;
+        cfg.sample_rate = stream->in_sample_rate;
+        cfg.bits_per_sample = stream->in_bits_per_sample;
+        cfg.block_align = stream->in_block_align;
+        cfg.avg_bytes_per_sec = stream->in_avg_bytes_per_sec;
+        cfg.payload_type = stream->in_payload_type;
+        cfg.channel_mask = stream->in_channel_mask;
+        cfg.output.format_tag = stream->out_format_tag;
+        cfg.output.channels = stream->out_channels;
+        cfg.output.sample_rate = stream->out_sample_rate;
+        cfg.output.bits_per_sample = stream->out_bits_per_sample;
+        cfg.output.channel_mask = stream->out_channel_mask;
+
         if (stream->is_raw)
         {
-            WORD in_tag = IsEqualGUID(&stream->codec_subtype, &MEDIASUBTYPE_IEEE_FLOAT)
-                          ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
-            if (in_tag != stream->out_format_tag ||
-                stream->in_channels != stream->out_channels ||
-                stream->in_sample_rate != stream->out_sample_rate ||
-                stream->in_bits_per_sample != stream->out_bits_per_sample)
-            {
-                struct winedmo_audio_format in_fmt =
-                {
-                    .format_tag = in_tag,
-                    .channels = stream->in_channels,
-                    .sample_rate = stream->in_sample_rate,
-                    .bits_per_sample = stream->in_bits_per_sample,
-                    .channel_mask = stream->in_channel_mask,
-                };
-                struct winedmo_audio_format out_fmt =
-                {
-                    .format_tag = stream->out_format_tag,
-                    .channels = stream->out_channels,
-                    .sample_rate = stream->out_sample_rate,
-                    .bits_per_sample = stream->out_bits_per_sample,
-                    .channel_mask = stream->out_channel_mask,
-                };
-                status = winedmo_audio_resampler_create(&in_fmt, &out_fmt, &stream->audio_resampler);
-                if (status)
-                {
-                    ERR("Failed to create audio resampler for stream %u, status %#lx.\n", stream->index, status);
-                    stream->decoder_failed = TRUE;
-                    return E_FAIL;
-                }
-            }
-            stream->decoder_ready = TRUE;
-            return S_OK;
+            raw_in.format_tag = IsEqualGUID(&stream->codec_subtype, &MEDIASUBTYPE_IEEE_FLOAT)
+                                ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+            raw_in.channels = stream->in_channels;
+            raw_in.sample_rate = stream->in_sample_rate;
+            raw_in.bits_per_sample = stream->in_bits_per_sample;
+            raw_in.channel_mask = stream->in_channel_mask;
         }
-        else
-        {
-            struct winedmo_audio_decoder_config cfg = {0};
 
-            cfg.subtype = stream->codec_subtype;
-            cfg.channels = stream->in_channels;
-            cfg.sample_rate = stream->in_sample_rate;
-            cfg.bits_per_sample = stream->in_bits_per_sample;
-            cfg.block_align = stream->in_block_align;
-            cfg.avg_bytes_per_sec = stream->in_avg_bytes_per_sec;
-            cfg.payload_type = stream->in_payload_type;
-            cfg.channel_mask = stream->in_channel_mask;
-            cfg.output.format_tag = stream->out_format_tag;
-            cfg.output.channels = stream->out_channels;
-            cfg.output.sample_rate = stream->out_sample_rate;
-            cfg.output.bits_per_sample = stream->out_bits_per_sample;
-            cfg.output.channel_mask = stream->out_channel_mask;
-
-            status = winedmo_audio_decoder_create(&cfg, stream->extradata, stream->extradata_size, &stream->decoder);
-            if (status)
-            {
-                ERR("Failed to create audio decoder for stream %u (subtype %s), status %#lx.\n",
-                    stream->index, debugstr_guid(&cfg.subtype), status);
-                stream->decoder_failed = TRUE;
-                return E_FAIL;
-            }
-            stream->decoder_ready = TRUE;
-            return S_OK;
-        }
+        return winedmo_reader_configure_audio(reader->pipeline, stream->demux_index, &cfg,
+                                              stream->extradata, stream->extradata_size,
+                                              stream->is_raw ? 1 : 0, stream->is_raw ? &raw_in : NULL,
+                                              WM_AUDIO_MAX_CHUNK, reset_if_started);
     }
 
-    stream->decoder_failed = TRUE;
-    return E_FAIL;
-}
-
-static void wm_stream_pull_video_frames(struct wm_stream *stream)
-{
-    UINT32 frame_size = video_frame_size(&stream->out_video_subtype, stream->width, stream->height);
-    INT32 out_stride = wm_stream_video_out_stride(stream);
-    QWORD default_dur = (stream->fps_num && stream->fps_den)
-                        ? ((QWORD)10000000 * stream->fps_den / stream->fps_num) : 0;
-
-    for (;;)
-    {
-        struct winedmo_decoder_output_info info = {0};
-        NTSTATUS status;
-        BYTE *buf;
-
-        if (!(buf = malloc(frame_size ? frame_size : 1)))
-            break;
-
-        status = winedmo_video_decoder_process_output(stream->decoder, buf, frame_size, out_stride, &info);
-        if (status == STATUS_MEDIA_CHANGED)
-        {
-            struct winedmo_video_format out_fmt = {0};
-            free(buf);
-            if (info.width && info.height)
-            {
-                stream->width = info.width;
-                stream->height = info.height;
-                if (stream->out_bi_height < 0)
-                    stream->out_bi_height = -(INT32)stream->height;
-                else
-                    stream->out_bi_height = (INT32)stream->height;
-            }
-            frame_size = video_frame_size(&stream->out_video_subtype, stream->width, stream->height);
-            out_stride = wm_stream_video_out_stride(stream);
-            out_fmt.subtype = stream->out_video_subtype;
-            out_fmt.width = stream->width;
-            out_fmt.height = stream->height;
-            out_fmt.stride = out_stride;
-            winedmo_video_decoder_set_output_format(stream->decoder, &out_fmt);
-            continue;
-        }
-        if (status == STATUS_NO_MORE_ENTRIES)
-        {
-            free(buf);
-            break;
-        }
-        if (status != STATUS_SUCCESS)
-        {
-            WARN("winedmo_video_decoder_process_output failed, status %#lx.\n", status);
-            free(buf);
-            break;
-        }
-
-        {
-            QWORD pts = (info.flags & WINEDMO_DECODER_OUT_FLAG_HAS_PTS) && info.pts >= 0 ? (QWORD)info.pts : 0;
-            QWORD dur = info.duration > 0 ? (QWORD)info.duration : default_dur;
-            DWORD flags = wm_stream_take_flags(stream, (info.flags & WINEDMO_DECODER_OUT_FLAG_KEYFRAME) ? WM_SF_CLEANPOINT : 0);
-            if (!flagon_wm_queue_push_owned(stream->queue, buf, info.size, pts, dur, flags))
-            {
-                free(buf);
-                break;
-            }
-        }
-    }
-}
-
-static void wm_stream_pull_audio_frames(struct wm_stream *stream)
-{
-    DWORD block_align = max(1u, (DWORD)(stream->out_channels * stream->out_bits_per_sample / 8));
-    DWORD avg_bytes = max(1u, (DWORD)stream->out_sample_rate * block_align);
-    DWORD chunk_cap = WM_AUDIO_MAX_CHUNK - (WM_AUDIO_MAX_CHUNK % block_align);
-    if (!chunk_cap) chunk_cap = block_align;
-
-    for (;;)
-    {
-        struct winedmo_decoder_output_info info = {0};
-        NTSTATUS status;
-        BYTE *buf;
-
-        if (!(buf = malloc(chunk_cap)))
-            break;
-
-        status = winedmo_audio_decoder_process_output(stream->decoder, buf, chunk_cap, &info);
-        if (status == STATUS_NO_MORE_ENTRIES || (status == STATUS_SUCCESS && !info.size))
-        {
-            free(buf);
-            break;
-        }
-        if (status != STATUS_SUCCESS)
-        {
-            WARN("winedmo_audio_decoder_process_output failed, status %#lx.\n", status);
-            free(buf);
-            break;
-        }
-
-        {
-            QWORD dur = info.duration > 0 ? (QWORD)info.duration : ((QWORD)info.size * 10000000 / avg_bytes);
-            int has_pts = (info.flags & WINEDMO_DECODER_OUT_FLAG_HAS_PTS) && info.pts >= 0;
-            QWORD pts = has_pts ? (QWORD)info.pts : 0;
-            DWORD flags = wm_stream_take_flags(stream, WM_SF_CLEANPOINT);
-            if (!flagon_wm_queue_push_audio_owned(stream->queue, buf, info.size, has_pts, pts, dur, flags))
-            {
-                free(buf);
-                break;
-            }
-        }
-    }
-}
-
-static void wm_stream_pull_resampler_frames(struct wm_stream *stream)
-{
-    DWORD block_align = max(1u, (DWORD)(stream->out_channels * stream->out_bits_per_sample / 8));
-    DWORD chunk_cap = WM_AUDIO_MAX_CHUNK - (WM_AUDIO_MAX_CHUNK % block_align);
-    if (!chunk_cap) chunk_cap = block_align;
-
-    for (;;)
-    {
-        struct winedmo_decoder_output_info info = {0};
-        NTSTATUS status;
-        BYTE *buf;
-
-        if (!(buf = malloc(chunk_cap)))
-            break;
-
-        status = winedmo_audio_resampler_pull(stream->audio_resampler, buf, chunk_cap, &info);
-        if (status != STATUS_SUCCESS || !info.size)
-        {
-            free(buf);
-            break;
-        }
-
-        {
-            QWORD pts = (info.flags & WINEDMO_DECODER_OUT_FLAG_HAS_PTS) && info.pts >= 0 ? (QWORD)info.pts : 0;
-            QWORD dur = info.duration > 0 ? (QWORD)info.duration : 0;
-            DWORD flags = wm_stream_take_flags(stream, WM_SF_CLEANPOINT);
-            if (!flagon_wm_queue_push_owned(stream->queue, buf, info.size, pts, dur, flags))
-            {
-                free(buf);
-                break;
-            }
-        }
-        if (!info.remaining)
-            break;
-    }
-}
-
-static void wm_stream_process_packet(struct wm_stream *stream, const BYTE *data, DWORD size,
-                                     BOOL has_pts, INT64 pts, INT64 duration, BOOL is_keyframe)
-{
-    QWORD qpts = (has_pts && pts >= 0) ? (QWORD)pts : 0;
-    QWORD qdur = duration > 0 ? (QWORD)duration : 0;
-    DWORD flags = is_keyframe ? WM_SF_CLEANPOINT : 0;
-
-    if (stream->read_compressed)
-    {
-        flagon_wm_queue_push(stream->queue, data, size, qpts, qdur, wm_stream_take_flags(stream, flags));
-        return;
-    }
-
-    if (FAILED(wm_stream_ensure_decoder(stream)))
-        return;
-
-    if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Video))
-    {
-        if (stream->is_raw)
-        {
-            if (stream->video_converter.handle)
-            {
-                UINT32 dst_size = video_frame_size(&stream->out_video_subtype, stream->width, stream->height);
-                BYTE *dst = malloc(dst_size ? dst_size : 1);
-                if (dst)
-                {
-                    if (winedmo_video_converter_convert(stream->video_converter, data, size, dst, dst_size) ||
-                        !flagon_wm_queue_push_owned(stream->queue, dst, dst_size, qpts, qdur,
-                            wm_stream_take_flags(stream, flags)))
-                        free(dst);
-                }
-            }
-            else
-            {
-                flagon_wm_queue_push(stream->queue, data, size, qpts, qdur, wm_stream_take_flags(stream, flags));
-            }
-        }
-        else
-        {
-            struct winedmo_decoder_packet pkt =
-            {
-                .data = data,
-                .size = size,
-                .flags = has_pts ? WINEDMO_DECODER_PKT_FLAG_HAS_PTS : 0,
-                .pts = has_pts ? pts : 0,
-                .duration = duration > 0 ? duration : 0,
-            };
-            NTSTATUS status = winedmo_video_decoder_process_input(stream->decoder, &pkt);
-            if (status == STATUS_DEVICE_BUSY)
-            {
-                wm_stream_pull_video_frames(stream);
-                status = winedmo_video_decoder_process_input(stream->decoder, &pkt);
-            }
-            if (status)
-                WARN("winedmo_video_decoder_process_input returned %#lx.\n", status);
-            wm_stream_pull_video_frames(stream);
-        }
-    }
-    else if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Audio))
-    {
-        if (stream->is_raw)
-        {
-            if (stream->audio_resampler.handle)
-            {
-                struct winedmo_decoder_packet pkt =
-                {
-                    .data = data,
-                    .size = size,
-                    .flags = has_pts ? WINEDMO_DECODER_PKT_FLAG_HAS_PTS : 0,
-                    .pts = has_pts ? pts : 0,
-                    .duration = duration > 0 ? duration : 0,
-                };
-                if (!winedmo_audio_resampler_push(stream->audio_resampler, &pkt))
-                    wm_stream_pull_resampler_frames(stream);
-            }
-            else
-            {
-                flagon_wm_queue_push(stream->queue, data, size, qpts, qdur, wm_stream_take_flags(stream, WM_SF_CLEANPOINT));
-            }
-        }
-        else
-        {
-            struct winedmo_decoder_packet pkt =
-            {
-                .data = data,
-                .size = size,
-                .flags = has_pts ? WINEDMO_DECODER_PKT_FLAG_HAS_PTS : 0,
-                .pts = has_pts ? pts : 0,
-                .duration = duration > 0 ? duration : 0,
-            };
-            if (!winedmo_audio_decoder_process_input(stream->decoder, &pkt))
-                wm_stream_pull_audio_frames(stream);
-        }
-    }
-}
-
-static void wm_stream_drain_decoder(struct wm_stream *stream)
-{
-    if (stream->draining || stream->read_compressed || !stream->decoder_ready)
-        return;
-
-    stream->draining = TRUE;
-    if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Video) && stream->decoder.handle)
-    {
-        winedmo_video_decoder_drain(stream->decoder);
-        wm_stream_pull_video_frames(stream);
-    }
-    else if (IsEqualGUID(&stream->major_type, &MEDIATYPE_Audio))
-    {
-        if (stream->decoder.handle)
-        {
-            winedmo_audio_decoder_drain(stream->decoder);
-            wm_stream_pull_audio_frames(stream);
-        }
-        else if (stream->audio_resampler.handle)
-        {
-            winedmo_audio_resampler_drain(stream->audio_resampler);
-            wm_stream_pull_resampler_frames(stream);
-        }
-    }
+    return STATUS_NOT_SUPPORTED;
 }
 
 static void release_stream_allocators(struct wm_reader *reader)
@@ -2419,14 +1999,13 @@ static void close_demuxer_and_streams(struct wm_reader *reader)
 
     release_stream_allocators(reader);
 
+    if (reader->pipeline.handle)
+        winedmo_reader_destroy(&reader->pipeline);
+
     for (i = 0; i < reader->stream_count; ++i)
     {
-        struct wm_stream *stream = &reader->streams[i];
-        flagon_wm_queue_destroy(stream->queue);
-        stream->queue = NULL;
-        wm_stream_destroy_decoders(stream);
-        free(stream->codec_format);
-        stream->codec_format = NULL;
+        free(reader->streams[i].codec_format);
+        reader->streams[i].codec_format = NULL;
     }
 
     free(reader->streams);
@@ -2435,12 +2014,6 @@ static void close_demuxer_and_streams(struct wm_reader *reader)
 
     if (reader->demuxer.handle)
         winedmo_demuxer_destroy(&reader->demuxer);
-
-    free(reader->demux_buf.data);
-    reader->demux_buf.data = NULL;
-    reader->demux_buf.capacity = 0;
-    reader->demuxer_eos = FALSE;
-    reader->demuxer_started = FALSE;
 }
 
 static HRESULT init_stream(struct wm_reader *reader)
@@ -2469,9 +2042,16 @@ static HRESULT init_stream(struct wm_reader *reader)
         return NS_E_INVALID_DATA;
     }
 
+    if ((status = winedmo_reader_create(reader->demuxer, raw_stream_count, &reader->pipeline)))
+    {
+        ERR("winedmo_reader_create failed, status %#lx.\n", status);
+        winedmo_demuxer_destroy(&reader->demuxer);
+        return E_OUTOFMEMORY;
+    }
+
     if (!(reader->streams = calloc(raw_stream_count, sizeof(*reader->streams))))
     {
-        winedmo_demuxer_destroy(&reader->demuxer);
+        close_demuxer_and_streams(reader);
         return E_OUTOFMEMORY;
     }
 
@@ -2502,15 +2082,7 @@ static HRESULT init_stream(struct wm_reader *reader)
         stream->index = count;
         stream->major_type = major;
         stream->selection = WMT_ON;
-        stream->discontinuity = TRUE;
         stream->codec_format = fmt;
-        if (!(stream->queue = flagon_wm_queue_create()))
-        {
-            free(fmt);
-            reader->stream_count = count;
-            close_demuxer_and_streams(reader);
-            return E_OUTOFMEMORY;
-        }
 
         if (IsEqualGUID(&major, &MFMediaType_Video))
         {
@@ -2586,15 +2158,11 @@ static HRESULT init_stream(struct wm_reader *reader)
             stream->out_channel_mask = stream->in_channel_mask;
         }
 
+        wm_stream_configure_pipeline(reader, stream, 0);
         count++;
     }
 
     reader->stream_count = count;
-    reader->start_time = 0;
-    reader->stop_time = 0;
-    reader->has_stop_time = FALSE;
-    reader->demuxer_eos = FALSE;
-    reader->demuxer_started = FALSE;
 
     if (!count)
     {
@@ -2607,7 +2175,7 @@ static HRESULT init_stream(struct wm_reader *reader)
     return S_OK;
 }
 
-/* ---- Sample allocation & demuxing ---- */
+/* ---- Sample allocation ---- */
 
 static HRESULT wm_allocate_sample_unlocked(IWMReaderAllocatorEx *allocator,
         WORD stream_index, BOOL read_compressed, DWORD size, INSSBuffer **sample)
@@ -2631,103 +2199,6 @@ static HRESULT wm_allocate_sample_unlocked(IWMReaderAllocatorEx *allocator,
 
     *sample = &buffer->INSSBuffer_iface;
     return S_OK;
-}
-
-static HRESULT wm_reader_demux_one_packet(struct wm_reader *reader)
-{
-    struct winedmo_demux_packet pkt = {0};
-    struct wm_stream *stream;
-    NTSTATUS status;
-
-    if (!demux_buffer_reserve(&reader->demux_buf, 65536))
-        return E_OUTOFMEMORY;
-
-    for (;;)
-    {
-        status = winedmo_demuxer_read_raw(reader->demuxer, reader->demux_buf.data,
-                                          reader->demux_buf.capacity, &pkt);
-        if (status == STATUS_BUFFER_TOO_SMALL)
-        {
-            if (!demux_buffer_reserve(&reader->demux_buf, pkt.size))
-                return E_OUTOFMEMORY;
-            continue;
-        }
-        break;
-    }
-
-    if (status == STATUS_END_OF_FILE)
-    {
-        reader->demuxer_eos = TRUE;
-        return S_FALSE;
-    }
-    if (status != STATUS_SUCCESS)
-    {
-        ERR("winedmo_demuxer_read_raw failed, status %#lx.\n", status);
-        reader->demuxer_eos = TRUE;
-        return S_FALSE;
-    }
-
-    reader->demuxer_started = TRUE;
-
-    if (!(stream = get_stream_by_demux_index(reader, pkt.stream)))
-        return S_OK;
-    if (stream->selection == WMT_OFF)
-        return S_OK;
-
-    if (reader->has_stop_time && (pkt.flags & WINEDMO_DEMUX_FLAG_HAS_PTS) &&
-        pkt.pts >= (INT64)reader->stop_time)
-    {
-        BOOL all_eos = TRUE;
-        WORD i;
-
-        stream->eos = TRUE;
-        for (i = 0; i < reader->stream_count; ++i)
-        {
-            if (reader->streams[i].selection != WMT_OFF && !reader->streams[i].eos)
-            {
-                all_eos = FALSE;
-                break;
-            }
-        }
-        if (all_eos)
-        {
-            reader->demuxer_eos = TRUE;
-            return S_FALSE;
-        }
-        return S_OK;
-    }
-
-    wm_stream_process_packet(stream, reader->demux_buf.data, pkt.size,
-                             (pkt.flags & WINEDMO_DEMUX_FLAG_HAS_PTS) != 0,
-                             pkt.pts,
-                             (pkt.flags & WINEDMO_DEMUX_FLAG_HAS_DURATION) ? pkt.duration : 0,
-                             (pkt.flags & WINEDMO_DEMUX_FLAG_SYNC_POINT) != 0);
-    return S_OK;
-}
-
-static struct wm_stream *wm_reader_pick_ready_stream(struct wm_reader *reader, struct wm_stream *target)
-{
-    struct wm_stream *best = NULL;
-    QWORD best_pts = 0;
-    WORD i;
-
-    if (target)
-        return flagon_wm_queue_empty(target->queue) ? NULL : target;
-
-    for (i = 0; i < reader->stream_count; ++i)
-    {
-        struct wm_stream *s = &reader->streams[i];
-        uint64_t head_pts = 0;
-
-        if (s->selection == WMT_OFF || !flagon_wm_queue_peek_pts(s->queue, &head_pts))
-            continue;
-        if (!best || head_pts < best_pts)
-        {
-            best = s;
-            best_pts = head_pts;
-        }
-    }
-    return best;
 }
 
 /* ---- Inner IUnknown ---- */
@@ -2911,9 +2382,12 @@ static HRESULT WINAPI reader_GetNextSample(IWMSyncReader2 *iface,
         DWORD *flags, DWORD *output_number, WORD *ret_stream_number)
 {
     struct wm_reader *reader = impl_from_IWMSyncReader2(iface);
+    struct winedmo_reader_sample_info info = {0};
     struct wm_stream *target = NULL, *ready = NULL;
+    UINT32 buf_cap = 65536;
+    BYTE *buf = NULL;
+    NTSTATUS status;
     HRESULT hr = S_OK;
-    WORD i;
 
     TRACE("reader %p, stream_number %u, sample %p, pts %p, duration %p,"
             " flags %p, output_number %p, ret_stream_number %p.\n",
@@ -2922,11 +2396,15 @@ static HRESULT WINAPI reader_GetNextSample(IWMSyncReader2 *iface,
     if (!stream_number && !output_number && !ret_stream_number)
         return E_INVALIDARG;
 
+    if (!(buf = malloc(buf_cap)))
+        return E_OUTOFMEMORY;
+
     EnterCriticalSection(&reader->cs);
 
-    if (!reader->demuxer.handle)
+    if (!reader->pipeline.handle)
     {
         LeaveCriticalSection(&reader->cs);
+        free(buf);
         return NS_E_INVALID_REQUEST;
     }
 
@@ -2942,82 +2420,68 @@ static HRESULT WINAPI reader_GetNextSample(IWMSyncReader2 *iface,
             hr = NS_E_INVALID_REQUEST;
             goto done;
         }
-        if (target->eos && flagon_wm_queue_empty(target->queue))
-        {
-            hr = NS_E_NO_MORE_SAMPLES;
-            goto done;
-        }
     }
 
-    while (!(ready = wm_reader_pick_ready_stream(reader, target)))
+    for (;;)
     {
-        if (reader->demuxer_eos)
+        status = winedmo_reader_read_sample(reader->pipeline,
+                                            target ? (INT32)target->demux_index : -1,
+                                            buf, buf_cap, &info);
+        if (status == STATUS_BUFFER_TOO_SMALL)
         {
-            if (target)
-                wm_stream_drain_decoder(target);
-            else
+            BYTE *new_buf = realloc(buf, info.size ? info.size : 1);
+            if (!new_buf)
             {
-                for (i = 0; i < reader->stream_count; ++i)
-                    if (reader->streams[i].selection != WMT_OFF)
-                        wm_stream_drain_decoder(&reader->streams[i]);
-            }
-
-            ready = wm_reader_pick_ready_stream(reader, target);
-            if (!ready)
-            {
-                hr = NS_E_NO_MORE_SAMPLES;
-                if (target) target->eos = TRUE;
+                hr = E_OUTOFMEMORY;
                 goto done;
             }
-            break;
+            buf = new_buf;
+            buf_cap = info.size;
+            continue;
         }
+        break;
+    }
 
-        hr = wm_reader_demux_one_packet(reader);
-        if (FAILED(hr))
-            goto done;
+    if (status == STATUS_END_OF_FILE)
+    {
+        hr = NS_E_NO_MORE_SAMPLES;
+        goto done;
+    }
+    if (status != STATUS_SUCCESS || !(ready = get_stream_by_demux_index(reader, info.stream)))
+    {
+        hr = NS_E_NO_MORE_SAMPLES;
+        goto done;
+    }
+
+    if (info.video_width && info.video_height &&
+        (info.video_width != ready->width || info.video_height != ready->height))
+    {
+        ready->width = info.video_width;
+        ready->height = info.video_height;
+        ready->out_bi_height = (ready->out_bi_height < 0)
+                               ? -(INT32)ready->height : (INT32)ready->height;
     }
 
     {
-        flagon_wm_chunk_t chunk = {0};
         WORD stream_index = ready->index;
         BOOL read_compressed = ready->read_compressed;
         IWMReaderAllocatorEx *allocator = read_compressed ? ready->stream_allocator : ready->output_allocator;
-        uint32_t max_chunk = 0;
-        uint32_t block_align = 1;
-        int detach_res;
         BYTE *dst = NULL;
         DWORD max_len = 0;
 
-        if (IsEqualGUID(&ready->major_type, &MEDIATYPE_Audio) && !read_compressed)
-        {
-            max_chunk = WM_AUDIO_MAX_CHUNK;
-            block_align = max(1u, (DWORD)(ready->out_channels * ready->out_bits_per_sample / 8));
-        }
-
-        detach_res = flagon_wm_queue_detach_head(ready->queue, max_chunk, block_align, &chunk);
-        if (detach_res == 1)
-        {
-            /* Freeze allocator selection before the unlocked callback can
-             * reenter the reader. A new Open creates fresh stream state. */
-            ready->allocation_started = TRUE;
-            if (allocator)
-                IWMReaderAllocatorEx_AddRef(allocator);
-        }
+        /* Freeze allocator selection before the unlocked callback can
+         * reenter the reader. A new Open creates fresh stream state. */
+        ready->allocation_started = TRUE;
+        if (allocator)
+            IWMReaderAllocatorEx_AddRef(allocator);
         LeaveCriticalSection(&reader->cs);
-
-        if (detach_res != 1)
-        {
-            if (ret_stream_number && stream_number)
-                *ret_stream_number = stream_number;
-            return detach_res == 0 ? NS_E_NO_MORE_SAMPLES : E_OUTOFMEMORY;
-        }
 
         /* Allocate sample OUTSIDE reader->cs: custom allocators (qasf) block in
          * IMemAllocator::GetBuffer() when downstream is full, and holding
          * reader->cs across that call AB-BA deadlocks the other stream's read
          * thread. */
         hr = wm_allocate_sample_unlocked(allocator, stream_index,
-                read_compressed, chunk.size, sample);
+                read_compressed, info.size, sample);
         if (allocator)
             IWMReaderAllocatorEx_Release(allocator);
 
@@ -3025,29 +2489,27 @@ static HRESULT WINAPI reader_GetNextSample(IWMSyncReader2 *iface,
         {
             if (FAILED(INSSBuffer_GetBufferAndLength(*sample, &dst, &max_len)))
                 ERR("Failed to get sample buffer.\n");
-            if (dst && chunk.data && chunk.size)
-                memcpy(dst, chunk.data, chunk.size);
-            if (FAILED(INSSBuffer_SetLength(*sample, chunk.size)))
-                ERR("Failed to set sample length %lu.\n", (unsigned long)chunk.size);
+            if (dst && info.size)
+                memcpy(dst, buf, info.size);
+            if (FAILED(INSSBuffer_SetLength(*sample, info.size)))
+                ERR("Failed to set sample length %lu.\n", (unsigned long)info.size);
 
-            if (pts) *pts = chunk.pts;
-            if (duration) *duration = chunk.duration;
-            if (flags) *flags = chunk.flags;
+            if (pts) *pts = info.pts;
+            if (duration) *duration = info.duration;
+            if (flags) *flags = info.flags;
             stream_number = stream_index + 1;
             if (output_number) *output_number = stream_index;
             if (ret_stream_number) *ret_stream_number = stream_number;
         }
         else
         {
-            /* WM readers report an unavailable sample, rather than exposing
-             * the allocator's HRESULT. The detached payload is released below. */
-            WARN("Failed to allocate sample of %u bytes, hr %#lx.\n", chunk.size, hr);
+            WARN("Failed to allocate sample of %u bytes, hr %#lx.\n", info.size, hr);
             hr = NS_E_NO_MORE_SAMPLES;
             if (ret_stream_number && stream_number)
                 *ret_stream_number = stream_number;
         }
 
-        flagon_wm_chunk_free(&chunk);
+        free(buf);
         return hr;
     }
 
@@ -3058,6 +2520,7 @@ done:
         *ret_stream_number = stream_number;
 
     LeaveCriticalSection(&reader->cs);
+    free(buf);
     return hr;
 }
 
@@ -3493,24 +2956,8 @@ static HRESULT WINAPI reader_SetOutputProps(IWMSyncReader2 *iface, DWORD output,
         goto out;
     }
 
-    /* Rebuild decoder lazily with the new output format. */
-    wm_stream_destroy_decoders(stream);
-    flagon_wm_queue_clear(stream->queue);
-
-    if (reader->demuxer_started)
-    {
-        WORD i;
-        for (i = 0; i < reader->stream_count; ++i)
-        {
-            flagon_wm_queue_clear(reader->streams[i].queue);
-            wm_stream_flush_decoders(&reader->streams[i]);
-            reader->streams[i].eos = FALSE;
-            reader->streams[i].discontinuity = TRUE;
-        }
-        winedmo_demuxer_seek(reader->demuxer, (INT64)reader->start_time);
-        reader->demuxer_eos = FALSE;
-        reader->demuxer_started = FALSE;
-    }
+    /* Rebuild decoder lazily with the new output format (resetting if mid-stream). */
+    wm_stream_configure_pipeline(reader, stream, 1);
 
 out:
     LeaveCriticalSection(&reader->cs);
@@ -3550,36 +2997,22 @@ static HRESULT WINAPI reader_SetRange(IWMSyncReader2 *iface, QWORD start, LONGLO
 {
     struct wm_reader *reader = impl_from_IWMSyncReader2(iface);
     NTSTATUS status;
-    WORD i;
 
     TRACE("reader %p, start %I64u, duration %I64d.\n", reader, start, duration);
 
     EnterCriticalSection(&reader->cs);
 
-    if (!reader->demuxer.handle)
+    if (!reader->pipeline.handle)
     {
         LeaveCriticalSection(&reader->cs);
         return NS_E_INVALID_REQUEST;
     }
 
-    reader->start_time = start;
-    reader->has_stop_time = duration > 0;
-    reader->stop_time = duration > 0 ? start + (QWORD)duration : 0;
-
-    for (i = 0; i < reader->stream_count; ++i)
-    {
-        flagon_wm_queue_clear(reader->streams[i].queue);
-        wm_stream_flush_decoders(&reader->streams[i]);
-        reader->streams[i].eos = FALSE;
-        reader->streams[i].discontinuity = TRUE;
-    }
-
-    status = winedmo_demuxer_seek(reader->demuxer, (INT64)start);
+    status = winedmo_reader_seek(reader->pipeline, (INT64)start,
+                                 duration > 0 ? 1 : 0,
+                                 duration > 0 ? (INT64)(start + (QWORD)duration) : 0);
     if (status)
-        WARN("winedmo_demuxer_seek(%I64u) returned status %#lx.\n", start, status);
-
-    reader->demuxer_eos = FALSE;
-    reader->demuxer_started = FALSE;
+        WARN("winedmo_reader_seek(%I64u) returned status %#lx.\n", start, status);
 
     LeaveCriticalSection(&reader->cs);
     return S_OK;
@@ -3631,8 +3064,8 @@ static HRESULT WINAPI reader_SetReadStreamSamples(IWMSyncReader2 *iface, WORD st
     if (stream->read_compressed != (compressed != FALSE))
     {
         stream->read_compressed = (compressed != FALSE);
-        flagon_wm_queue_clear(stream->queue);
-        wm_stream_flush_decoders(stream);
+        winedmo_reader_set_stream_mode(reader->pipeline, stream->demux_index, -1,
+                                       stream->read_compressed ? 1 : 0);
     }
 
     LeaveCriticalSection(&reader->cs);
@@ -3671,7 +3104,7 @@ static HRESULT WINAPI reader_SetStreamsSelected(IWMSyncReader2 *iface,
         if (selections[i] == WMT_OFF)
         {
             TRACE("Disabling stream %u.\n", stream_numbers[i]);
-            flagon_wm_queue_clear(stream->queue);
+            winedmo_reader_set_stream_mode(reader->pipeline, stream->demux_index, 0, -1);
         }
         else
         {
@@ -3679,6 +3112,7 @@ static HRESULT WINAPI reader_SetStreamsSelected(IWMSyncReader2 *iface,
                 FIXME("Ignoring selection %#x for stream %u; treating as enabled.\n",
                         selections[i], stream_numbers[i]);
             TRACE("Enabling stream %u.\n", stream_numbers[i]);
+            winedmo_reader_set_stream_mode(reader->pipeline, stream->demux_index, 1, -1);
         }
     }
 

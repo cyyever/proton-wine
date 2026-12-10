@@ -1,6 +1,7 @@
 MODULE    = colorcnv.dll
-IMPORTS   = combase mfplat msdmo mfuuid dmoguids strmiids wmcodecdspuuid uuid winedmo
+IMPORTS   = combase mfplat msdmo mfuuid dmoguids dxguid strmiids wmcodecdspuuid uuid winedmo
 
 SOURCES = \
 	colorcnv.c \
-	colorcnv.idl
+	colorcnv.idl \
+	video_transform.c

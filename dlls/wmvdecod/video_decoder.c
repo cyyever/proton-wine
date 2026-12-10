@@ -36,6 +36,7 @@
 
 #include "wine/debug.h"
 #include "wine/winedmo.h"
+#include "wine/winedmo_com.h"
 
 #include "initguid.h"
 
@@ -2158,113 +2159,10 @@ static const IMediaObjectVtbl media_object_vtbl =
     media_object_Lock,
 };
 
-/* ---------------- IPropertyBag ---------------- */
+/* ---------------- IPropertyBag / IPropertyStore ---------------- */
 
-static inline struct video_decoder *impl_from_IPropertyBag(IPropertyBag *iface)
-{
-    return CONTAINING_RECORD(iface, struct video_decoder, IPropertyBag_iface);
-}
-
-static HRESULT WINAPI property_bag_QueryInterface(IPropertyBag *iface, REFIID iid, void **out)
-{
-    return IUnknown_QueryInterface(impl_from_IPropertyBag(iface)->outer, iid, out);
-}
-
-static ULONG WINAPI property_bag_AddRef(IPropertyBag *iface)
-{
-    return IUnknown_AddRef(impl_from_IPropertyBag(iface)->outer);
-}
-
-static ULONG WINAPI property_bag_Release(IPropertyBag *iface)
-{
-    return IUnknown_Release(impl_from_IPropertyBag(iface)->outer);
-}
-
-static HRESULT WINAPI property_bag_Read(IPropertyBag *iface, const WCHAR *prop_name, VARIANT *value,
-        IErrorLog *error_log)
-{
-    FIXME("iface %p, prop_name %s, value %p, error_log %p stub!\n", iface, debugstr_w(prop_name), value, error_log);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI property_bag_Write(IPropertyBag *iface, const WCHAR *prop_name, VARIANT *value)
-{
-    FIXME("iface %p, prop_name %s, value %p stub!\n", iface, debugstr_w(prop_name), value);
-    return S_OK;
-}
-
-static const IPropertyBagVtbl property_bag_vtbl =
-{
-    property_bag_QueryInterface,
-    property_bag_AddRef,
-    property_bag_Release,
-    property_bag_Read,
-    property_bag_Write,
-};
-
-/* ---------------- IPropertyStore ---------------- */
-
-static inline struct video_decoder *impl_from_IPropertyStore(IPropertyStore *iface)
-{
-    return CONTAINING_RECORD(iface, struct video_decoder, IPropertyStore_iface);
-}
-
-static HRESULT WINAPI property_store_QueryInterface(IPropertyStore *iface, REFIID iid, void **out)
-{
-    return IUnknown_QueryInterface(impl_from_IPropertyStore(iface)->outer, iid, out);
-}
-
-static ULONG WINAPI property_store_AddRef(IPropertyStore *iface)
-{
-    return IUnknown_AddRef(impl_from_IPropertyStore(iface)->outer);
-}
-
-static ULONG WINAPI property_store_Release(IPropertyStore *iface)
-{
-    return IUnknown_Release(impl_from_IPropertyStore(iface)->outer);
-}
-
-static HRESULT WINAPI property_store_GetCount(IPropertyStore *iface, DWORD *count)
-{
-    FIXME("iface %p, count %p stub!\n", iface, count);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI property_store_GetAt(IPropertyStore *iface, DWORD index, PROPERTYKEY *key)
-{
-    FIXME("iface %p, index %lu, key %p stub!\n", iface, index, key);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI property_store_GetValue(IPropertyStore *iface, REFPROPERTYKEY key, PROPVARIANT *value)
-{
-    FIXME("iface %p, key %p, value %p stub!\n", iface, key, value);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI property_store_SetValue(IPropertyStore *iface, REFPROPERTYKEY key, REFPROPVARIANT value)
-{
-    FIXME("iface %p, key %p, value %p stub!\n", iface, key, value);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI property_store_Commit(IPropertyStore *iface)
-{
-    FIXME("iface %p stub!\n", iface);
-    return E_NOTIMPL;
-}
-
-static const IPropertyStoreVtbl property_store_vtbl =
-{
-    property_store_QueryInterface,
-    property_store_AddRef,
-    property_store_Release,
-    property_store_GetCount,
-    property_store_GetAt,
-    property_store_GetValue,
-    property_store_SetValue,
-    property_store_Commit,
-};
+WINEDMO_DEFINE_PROPERTY_BAG_STUB(video_decoder, IPropertyBag_iface, outer);
+WINEDMO_DEFINE_PROPERTY_STORE_STUB(video_decoder, IPropertyStore_iface, outer);
 
 /* ---------------- Factory & Constructors ---------------- */
 
@@ -2380,16 +2278,8 @@ static HRESULT WINAPI h264_decoder_factory_CreateInstance(IClassFactory *iface, 
     return hr;
 }
 
-static const IClassFactoryVtbl h264_decoder_factory_vtbl =
-{
-    class_factory_QueryInterface,
-    class_factory_AddRef,
-    class_factory_Release,
-    h264_decoder_factory_CreateInstance,
-    class_factory_LockServer,
-};
-
-IClassFactory h264_decoder_factory = {&h264_decoder_factory_vtbl};
+WINEDMO_DEFINE_CLASS_FACTORY_BASE()
+WINEDMO_DEFINE_EXPORTED_CLASS_FACTORY(h264_decoder_factory, h264_decoder_factory_CreateInstance);
 
 static HRESULT WINAPI wmv_decoder_factory_CreateInstance(IClassFactory *iface, IUnknown *outer,
         REFIID riid, void **out)
@@ -2421,13 +2311,4 @@ static HRESULT WINAPI wmv_decoder_factory_CreateInstance(IClassFactory *iface, I
     return hr;
 }
 
-static const IClassFactoryVtbl wmv_decoder_factory_vtbl =
-{
-    class_factory_QueryInterface,
-    class_factory_AddRef,
-    class_factory_Release,
-    wmv_decoder_factory_CreateInstance,
-    class_factory_LockServer,
-};
-
-IClassFactory wmv_decoder_factory = {&wmv_decoder_factory_vtbl};
+WINEDMO_DEFINE_EXPORTED_CLASS_FACTORY(wmv_decoder_factory, wmv_decoder_factory_CreateInstance);

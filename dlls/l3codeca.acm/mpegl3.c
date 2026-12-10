@@ -21,9 +21,11 @@
 
 #include <assert.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
-#include <mpg123.h>
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "wingdi.h"
@@ -34,8 +36,17 @@
 #include "msacm.h"
 #include "msacmdrv.h"
 #include "wine/debug.h"
+#include "wine/winedmo.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(mpeg3);
+
+static const GUID guid_mp3  = {0x00000055, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+static const GUID guid_mpeg = {0x00000050, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+
+struct mpeg3_stream
+{
+    struct winedmo_decoder decoder;
+};
 
 /* table to list all supported formats... those are the basic ones. this
  * also helps given a unique index to each of the supported formats
@@ -112,7 +123,6 @@ static	DWORD	MPEG3_GetFormatIndex(LPWAVEFORMATEX wfx)
  */
 static LRESULT MPEG3_drvOpen(LPCSTR str)
 {
-    mpg123_init();
     return 1;
 }
 
@@ -121,50 +131,47 @@ static LRESULT MPEG3_drvOpen(LPCSTR str)
  */
 static LRESULT MPEG3_drvClose(DWORD_PTR dwDevID)
 {
-    mpg123_exit();
     return 1;
 }
 
 
-static void mp3_horse(mpg123_handle *handle, const unsigned char *src,
-        DWORD *nsrc, unsigned char *dst, DWORD *ndst)
+static void mp3_horse(struct mpeg3_stream *stream, const unsigned char *src,
+        DWORD *nsrc, unsigned char *dst, DWORD *ndst, BOOL drain)
 {
-    int                 ret;
-    size_t              size;
-    DWORD               dpos = 0;
-
+    struct winedmo_decoder_output_info info;
+    DWORD dpos = 0;
+    NTSTATUS status;
 
     if (*nsrc > 0)
     {
-        ret = mpg123_feed(handle, src, *nsrc);
-        if (ret != MPG123_OK)
+        struct winedmo_decoder_packet pkt = { .data = src, .size = *nsrc };
+        status = winedmo_audio_decoder_process_input(stream->decoder, &pkt);
+        if (status)
         {
-            ERR("Error feeding data\n");
+            ERR("Error feeding data (status %#lx)\n", (unsigned long)status);
             *ndst = *nsrc = 0;
             return;
         }
     }
 
-    do {
-        size = 0;
-        ret = mpg123_read(handle, dst + dpos, *ndst - dpos, &size);
-        if (ret == MPG123_ERR)
+    if (drain)
+        winedmo_audio_decoder_drain(stream->decoder);
+
+    while (dpos < *ndst)
+    {
+        status = winedmo_audio_decoder_process_output(stream->decoder, dst + dpos, *ndst - dpos, &info);
+        if (status == STATUS_NO_MORE_ENTRIES || status == STATUS_BUFFER_TOO_SMALL)
+            break;
+        if (status)
         {
-            FIXME("Error occurred during decoding!\n");
+            FIXME("Error occurred during decoding (status %#lx)!\n", (unsigned long)status);
             *ndst = *nsrc = 0;
             return;
         }
-
-        if (ret == MPG123_NEW_FORMAT)
-        {
-            long rate;
-            int channels, enc;
-            mpg123_getformat(handle, &rate, &channels, &enc);
-            TRACE("New format: %li Hz, %i channels, encoding value %i\n", rate, channels, enc);
-        }
-        dpos += size;
-        if (dpos >= *ndst) break;
-    } while (ret != MPG123_ERR && ret != MPG123_NEED_MORE);
+        dpos += info.size;
+        if (!info.remaining)
+            break;
+    }
     *ndst = dpos;
 }
 
@@ -174,8 +181,9 @@ static void mp3_horse(mpg123_handle *handle, const unsigned char *src,
  */
 static LRESULT MPEG3_StreamOpen(ACMDRVSTREAMINSTANCE *instance)
 {
-    mpg123_handle *handle;
-    int err;
+    struct winedmo_audio_decoder_config cfg = {0};
+    struct mpeg3_stream *stream;
+    NTSTATUS status;
 
     assert(!(instance->fdwOpen & ACM_STREAMOPENF_ASYNC));
 
@@ -204,17 +212,26 @@ static LRESULT MPEG3_StreamOpen(ACMDRVSTREAMINSTANCE *instance)
             || instance->pwfxDst->wBitsPerSample != 16)
         return MMSYSERR_NOTSUPPORTED;
 
-    handle = mpg123_new(NULL, &err);
-    instance->dwDriver = (DWORD_PTR)handle;
-    mpg123_open_feed(handle);
+    if (!(stream = calloc(1, sizeof(*stream))))
+        return MMSYSERR_NOMEM;
 
-    /* mpg123 may find a XING header in the mp3 and use that information
-     * to ask for seeks in order to read specific frames in the file.
-     * We cannot allow that since the caller application is feeding us.
-     * This fixes problems for mp3 files encoded with LAME (bug 42361)
-     */
-    mpg123_param(handle, MPG123_ADD_FLAGS, MPG123_IGNORE_INFOFRAME, 0);
+    cfg.subtype = (instance->pwfxSrc->wFormatTag == WAVE_FORMAT_MPEGLAYER3) ? guid_mp3 : guid_mpeg;
+    cfg.channels = instance->pwfxSrc->nChannels;
+    cfg.sample_rate = instance->pwfxSrc->nSamplesPerSec;
+    cfg.flags = WINEDMO_AUDIO_DECODER_FLAG_PARSE_STREAM;
+    cfg.output.format_tag = WAVE_FORMAT_PCM;
+    cfg.output.channels = instance->pwfxDst->nChannels;
+    cfg.output.sample_rate = instance->pwfxDst->nSamplesPerSec;
+    cfg.output.bits_per_sample = instance->pwfxDst->wBitsPerSample;
 
+    if ((status = winedmo_audio_decoder_create(&cfg, NULL, 0, &stream->decoder)))
+    {
+        ERR("Failed to create winedmo MP3 decoder (status %#lx)\n", (unsigned long)status);
+        free(stream);
+        return ACMERR_NOTPOSSIBLE;
+    }
+
+    instance->dwDriver = (DWORD_PTR)stream;
     return MMSYSERR_NOERROR;
 }
 
@@ -224,10 +241,14 @@ static LRESULT MPEG3_StreamOpen(ACMDRVSTREAMINSTANCE *instance)
  */
 static LRESULT MPEG3_StreamClose(ACMDRVSTREAMINSTANCE *instance)
 {
-    mpg123_handle *handle = (mpg123_handle *)instance->dwDriver;
+    struct mpeg3_stream *stream = (struct mpeg3_stream *)instance->dwDriver;
 
-    mpg123_close(handle);
-    mpg123_delete(handle);
+    if (stream)
+    {
+        winedmo_audio_decoder_destroy(&stream->decoder);
+        free(stream);
+        instance->dwDriver = 0;
+    }
     return MMSYSERR_NOERROR;
 }
 
@@ -500,9 +521,9 @@ static	LRESULT MPEG3_StreamSize(PACMDRVSTREAMINSTANCE adsi, PACMDRVSTREAMSIZE ad
  */
 static LRESULT MPEG3_StreamConvert(ACMDRVSTREAMINSTANCE *instance, ACMDRVSTREAMHEADER *adsh)
 {
-    mpg123_handle *handle = (mpg123_handle *)instance->dwDriver;
-    DWORD		nsrc = adsh->cbSrcLength;
-    DWORD		ndst = adsh->cbDstLength;
+    struct mpeg3_stream *stream = (struct mpeg3_stream *)instance->dwDriver;
+    DWORD nsrc = adsh->cbSrcLength;
+    DWORD ndst = adsh->cbDstLength;
 
     if (adsh->fdwConvert &
 	~(ACM_STREAMCONVERTF_BLOCKALIGN|
@@ -511,19 +532,11 @@ static LRESULT MPEG3_StreamConvert(ACMDRVSTREAMINSTANCE *instance, ACMDRVSTREAMH
     {
 	FIXME("Unsupported fdwConvert (%08lx), ignoring it\n", adsh->fdwConvert);
     }
-    /* ACM_STREAMCONVERTF_BLOCKALIGN
-     *	currently all conversions are block aligned, so do nothing for this flag
-     * ACM_STREAMCONVERTF_END
-     *	no pending data, so do nothing for this flag
-     */
     if ((adsh->fdwConvert & ACM_STREAMCONVERTF_START))
-    {
-        mpg123_feedseek(handle, 0, SEEK_SET, NULL);
-        mpg123_close(handle);
-        mpg123_open_feed(handle);
-    }
+        winedmo_audio_decoder_flush(stream->decoder);
 
-    mp3_horse(handle, adsh->pbSrc, &nsrc, adsh->pbDst, &ndst);
+    mp3_horse(stream, adsh->pbSrc, &nsrc, adsh->pbDst, &ndst,
+              (adsh->fdwConvert & ACM_STREAMCONVERTF_END) != 0);
     adsh->cbSrcLengthUsed = nsrc;
     adsh->cbDstLengthUsed = ndst;
 

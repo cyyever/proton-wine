@@ -41,6 +41,7 @@
 
 #include "wine/debug.h"
 #include "wine/winedmo.h"
+#include "wine/winedmo_com.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(dmo);
 
@@ -1215,102 +1216,8 @@ static const IMediaObjectVtbl media_object_vtbl =
     media_object_Lock,
 };
 
-static inline struct resampler *impl_from_IPropertyBag(IPropertyBag *iface)
-{
-    return CONTAINING_RECORD(iface, struct resampler, IPropertyBag_iface);
-}
-
-static HRESULT WINAPI property_bag_QueryInterface(IPropertyBag *iface, REFIID iid, void **out)
-{
-    return IUnknown_QueryInterface(impl_from_IPropertyBag(iface)->outer, iid, out);
-}
-
-static ULONG WINAPI property_bag_AddRef(IPropertyBag *iface)
-{
-    return IUnknown_AddRef(impl_from_IPropertyBag(iface)->outer);
-}
-
-static ULONG WINAPI property_bag_Release(IPropertyBag *iface)
-{
-    return IUnknown_Release(impl_from_IPropertyBag(iface)->outer);
-}
-
-static HRESULT WINAPI property_bag_Read(IPropertyBag *iface, const WCHAR *prop_name, VARIANT *value,
-        IErrorLog *error_log)
-{
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI property_bag_Write(IPropertyBag *iface, const WCHAR *prop_name, VARIANT *value)
-{
-    return S_OK;
-}
-
-static const IPropertyBagVtbl property_bag_vtbl =
-{
-    property_bag_QueryInterface,
-    property_bag_AddRef,
-    property_bag_Release,
-    property_bag_Read,
-    property_bag_Write,
-};
-
-static inline struct resampler *impl_from_IPropertyStore(IPropertyStore *iface)
-{
-    return CONTAINING_RECORD(iface, struct resampler, IPropertyStore_iface);
-}
-
-static HRESULT WINAPI property_store_QueryInterface(IPropertyStore *iface, REFIID iid, void **out)
-{
-    return IUnknown_QueryInterface(impl_from_IPropertyStore(iface)->outer, iid, out);
-}
-
-static ULONG WINAPI property_store_AddRef(IPropertyStore *iface)
-{
-    return IUnknown_AddRef(impl_from_IPropertyStore(iface)->outer);
-}
-
-static ULONG WINAPI property_store_Release(IPropertyStore *iface)
-{
-    return IUnknown_Release(impl_from_IPropertyStore(iface)->outer);
-}
-
-static HRESULT WINAPI property_store_GetCount(IPropertyStore *iface, DWORD *count)
-{
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI property_store_GetAt(IPropertyStore *iface, DWORD index, PROPERTYKEY *key)
-{
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI property_store_GetValue(IPropertyStore *iface, REFPROPERTYKEY key, PROPVARIANT *value)
-{
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI property_store_SetValue(IPropertyStore *iface, REFPROPERTYKEY key, REFPROPVARIANT value)
-{
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI property_store_Commit(IPropertyStore *iface)
-{
-    return E_NOTIMPL;
-}
-
-static const IPropertyStoreVtbl property_store_vtbl =
-{
-    property_store_QueryInterface,
-    property_store_AddRef,
-    property_store_Release,
-    property_store_GetCount,
-    property_store_GetAt,
-    property_store_GetValue,
-    property_store_SetValue,
-    property_store_Commit,
-};
+WINEDMO_DEFINE_PROPERTY_BAG_STUB(resampler, IPropertyBag_iface, outer);
+WINEDMO_DEFINE_PROPERTY_STORE_STUB(resampler, IPropertyStore_iface, outer);
 
 static inline struct resampler *impl_from_IWMResamplerProps(IWMResamplerProps *iface)
 {
@@ -1389,34 +1296,8 @@ static HRESULT WINAPI resampler_factory_CreateInstance(IClassFactory *iface, IUn
     return hr;
 }
 
-static HRESULT WINAPI class_factory_QueryInterface(IClassFactory *iface, REFIID riid, void **out)
-{
-    *out = IsEqualGUID(riid, &IID_IClassFactory) || IsEqualGUID(riid, &IID_IUnknown) ? iface : NULL;
-    return *out ? S_OK : E_NOINTERFACE;
-}
-static ULONG WINAPI class_factory_AddRef(IClassFactory *iface)
-{
-    return 2;
-}
-static ULONG WINAPI class_factory_Release(IClassFactory *iface)
-{
-    return 1;
-}
-static HRESULT WINAPI class_factory_LockServer(IClassFactory *iface, BOOL dolock)
-{
-    return S_OK;
-}
-
-static const IClassFactoryVtbl resampler_factory_vtbl =
-{
-    class_factory_QueryInterface,
-    class_factory_AddRef,
-    class_factory_Release,
-    resampler_factory_CreateInstance,
-    class_factory_LockServer,
-};
-
-static IClassFactory resampler_factory = {&resampler_factory_vtbl};
+WINEDMO_DEFINE_CLASS_FACTORY_BASE()
+WINEDMO_DEFINE_CLASS_FACTORY(resampler_factory, resampler_factory_CreateInstance);
 
 /***********************************************************************
  *              DllGetClassObject (resampledmo.@)
