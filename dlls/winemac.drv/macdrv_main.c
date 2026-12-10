@@ -410,6 +410,8 @@ static void load_strings(struct localized_string *str)
                 CFDictionarySetValue(dict, key, value);
             else
                 ERR("Failed to add string ID 0x%04x %s\n", str->id, debugstr_wn(ptr, str->len));
+            if (key) CFRelease(key);
+            if (value) CFRelease(value);
         }
         else
             ERR("Failed to load string ID 0x%04x\n", str->id);

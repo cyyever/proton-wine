@@ -897,7 +897,10 @@ static HRESULT video_processor_GetInputCurrentType_locked(struct video_processor
     if (!impl->input_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
     if (FAILED(hr = MFCreateMediaType(type))) return hr;
     if (FAILED(hr = IMFMediaType_CopyAllItems(impl->input_type, (IMFAttributes *)*type)))
+    {
         IMFMediaType_Release(*type);
+        *type = NULL;
+    }
     return hr;
 }
 
@@ -920,7 +923,10 @@ static HRESULT video_processor_GetOutputCurrentType_locked(struct video_processo
     if (!impl->output_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
     if (FAILED(hr = MFCreateMediaType(type))) return hr;
     if (FAILED(hr = IMFMediaType_CopyAllItems(impl->output_type, (IMFAttributes *)*type)))
+    {
         IMFMediaType_Release(*type);
+        *type = NULL;
+    }
     return hr;
 }
 

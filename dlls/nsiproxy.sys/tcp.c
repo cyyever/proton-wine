@@ -334,6 +334,11 @@ static NTSTATUS tcp_conns_enumerate_all( UINT filter, struct nsi_tcp_conn_key *k
             free( connections );
             return STATUS_BUFFER_OVERFLOW;
         }
+        else
+        {
+            free( connections );
+            return ret;
+        }
     }
     SERVER_END_REQ;
 

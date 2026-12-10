@@ -2689,13 +2689,15 @@ static struct smbios_prologue *get_smbios_from_iokit(void)
 
 static void cf_to_string( CFTypeRef type_ref, char *buffer, size_t buffer_size )
 {
+    if (!buffer_size)
+        return;
     buffer[0] = 0;
     if (!type_ref)
         return;
 
     if (CFGetTypeID(type_ref) == CFDataGetTypeID())
     {
-        size_t length = MIN(CFDataGetLength(type_ref), buffer_size);
+        size_t length = MIN((size_t)CFDataGetLength(type_ref), buffer_size - 1);
         CFDataGetBytes(type_ref, CFRangeMake(0, length), (UInt8*)buffer);
         buffer[length] = 0;
     }

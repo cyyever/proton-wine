@@ -1588,16 +1588,20 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
             req->handle = wine_server_obj_handle( handle );
             req->win32  = (class == ProcessImageFileNameWin32);
             wine_server_set_reply( req, str ? str + 1 : NULL,
-                                   size > min_size ? size - min_size : 0 );
+                                   (str && size > min_size) ? size - min_size : 0 );
             ret = wine_server_call( req );
             if (ret == STATUS_BUFFER_TOO_SMALL) ret = STATUS_INFO_LENGTH_MISMATCH;
             len = min_size + reply->len;
             if (ret == STATUS_SUCCESS)
             {
-                str->Length = reply->len;
-                str->MaximumLength = str->Length + sizeof(WCHAR);
-                str->Buffer = (PWSTR)(str + 1);
-                str->Buffer[str->Length / sizeof(WCHAR)] = 0;
+                if (!str) ret = STATUS_INFO_LENGTH_MISMATCH;
+                else
+                {
+                    str->Length = reply->len;
+                    str->MaximumLength = str->Length + sizeof(WCHAR);
+                    str->Buffer = (PWSTR)(str + 1);
+                    str->Buffer[str->Length / sizeof(WCHAR)] = 0;
+                }
             }
         }
         SERVER_END_REQ;

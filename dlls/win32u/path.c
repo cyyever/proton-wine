@@ -1673,6 +1673,8 @@ static struct gdi_path *PATH_WidenPath(DC *dc)
             ERR("Expected PT_MOVETO %s, got path flag %c\n",
                 i == 0 ? "as first point" : "after PT_CLOSEFIGURE",
                 flat_path->flags[i]);
+            for (j = 0; j < numStrokes; j++) free_gdi_path( pStrokes[j] );
+            free( pStrokes );
             free_gdi_path( flat_path );
             return NULL;
         }
@@ -1683,6 +1685,7 @@ static struct gdi_path *PATH_WidenPath(DC *dc)
                 new_strokes = realloc( pStrokes, numStrokes * sizeof(*pStrokes) );
                 if (!new_strokes)
                 {
+                    for (j = 0; j < numStrokes - 1; j++) free_gdi_path( pStrokes[j] );
                     free_gdi_path(flat_path);
                     free(pStrokes);
                     return NULL;

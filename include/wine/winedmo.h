@@ -42,11 +42,29 @@ struct winedmo_stream
 
 struct winedmo_demuxer { UINT64 handle; };
 
+#define WINEDMO_DEMUX_FLAG_HAS_PTS      1
+#define WINEDMO_DEMUX_FLAG_HAS_DTS      2
+#define WINEDMO_DEMUX_FLAG_HAS_DURATION 4
+#define WINEDMO_DEMUX_FLAG_SYNC_POINT   8
+
+struct winedmo_demux_packet
+{
+    UINT32 stream;
+    UINT32 size;
+    UINT32 flags;
+    UINT32 pad;
+    INT64 pts;
+    INT64 dts;
+    INT64 duration;
+};
+
 NTSTATUS CDECL winedmo_demuxer_check( const char *mime_type );
 NTSTATUS CDECL winedmo_demuxer_create( const WCHAR *url, struct winedmo_stream *stream, UINT64 stream_size, INT64 *duration,
                                        UINT *stream_count, WCHAR *mime_type, struct winedmo_demuxer *demuxer );
 NTSTATUS CDECL winedmo_demuxer_destroy( struct winedmo_demuxer *demuxer );
 NTSTATUS CDECL winedmo_demuxer_read( struct winedmo_demuxer demuxer, UINT *stream, DMO_OUTPUT_DATA_BUFFER *buffer, UINT *buffer_size );
+NTSTATUS CDECL winedmo_demuxer_read_raw( struct winedmo_demuxer demuxer, void *dst, UINT32 capacity,
+                                         struct winedmo_demux_packet *pkt );
 NTSTATUS CDECL winedmo_demuxer_seek( struct winedmo_demuxer demuxer, INT64 timestamp );
 NTSTATUS CDECL winedmo_demuxer_stream_lang( struct winedmo_demuxer demuxer, UINT stream, WCHAR *buffer, UINT len );
 NTSTATUS CDECL winedmo_demuxer_stream_name( struct winedmo_demuxer demuxer, UINT stream, WCHAR *buffer, UINT len );
@@ -84,15 +102,18 @@ struct winedmo_audio_format
     UINT32 channel_mask;    /* 0 = default layout for channel count */
 };
 
+struct winedmo_decoder_packet;
+struct winedmo_decoder_output_info;
+
 NTSTATUS CDECL winedmo_audio_resampler_create( const struct winedmo_audio_format *input,
                                                const struct winedmo_audio_format *output,
                                                struct winedmo_audio_resampler *resampler );
 NTSTATUS CDECL winedmo_audio_resampler_destroy( struct winedmo_audio_resampler *resampler );
 NTSTATUS CDECL winedmo_audio_resampler_push( struct winedmo_audio_resampler resampler,
-                                             const void *src, UINT32 src_size );
+                                             const struct winedmo_decoder_packet *pkt );
 NTSTATUS CDECL winedmo_audio_resampler_pull( struct winedmo_audio_resampler resampler,
                                              void *dst, UINT32 dst_capacity,
-                                             UINT32 *dst_size, UINT32 *remaining );
+                                             struct winedmo_decoder_output_info *info );
 NTSTATUS CDECL winedmo_audio_resampler_drain( struct winedmo_audio_resampler resampler );
 NTSTATUS CDECL winedmo_audio_resampler_flush( struct winedmo_audio_resampler resampler );
 

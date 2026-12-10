@@ -104,18 +104,19 @@ struct demuxer_check_params
 
 struct demuxer_create_params
 {
-    const char *url;
-    struct stream_context *context;
+    UINT64 url;
+    UINT64 context;
     struct winedmo_demuxer demuxer;
     char mime_type[256];
     UINT32 stream_count;
+    UINT32 pad;
     INT64 duration;
 };
 
 struct demuxer_destroy_params
 {
     struct winedmo_demuxer demuxer;
-    struct stream_context *context;
+    UINT64 context;
 };
 
 struct demuxer_read_params
@@ -191,7 +192,9 @@ struct audio_resampler_push_params
     struct winedmo_audio_resampler resampler;
     UINT64 src;
     UINT32 src_size;
-    UINT32 pad;
+    UINT32 flags;
+    INT64 pts;
+    INT64 duration;
 };
 
 struct audio_resampler_pull_params
@@ -199,9 +202,8 @@ struct audio_resampler_pull_params
     struct winedmo_audio_resampler resampler;
     UINT64 dst;
     UINT32 dst_capacity;
-    UINT32 dst_size;
-    UINT32 remaining;
     UINT32 pad;
+    struct winedmo_decoder_output_info info;
 };
 
 struct audio_resampler_op_params

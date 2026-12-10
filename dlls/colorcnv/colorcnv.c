@@ -587,7 +587,10 @@ static HRESULT transform_GetInputCurrentType_locked(struct color_convert *impl, 
     if (FAILED(hr = MFCreateMediaType(type)))
         return hr;
     if (FAILED(hr = IMFMediaType_CopyAllItems(impl->input_type, (IMFAttributes *)*type)))
+    {
         IMFMediaType_Release(*type);
+        *type = NULL;
+    }
     return hr;
 }
 
@@ -613,7 +616,10 @@ static HRESULT transform_GetOutputCurrentType_locked(struct color_convert *impl,
     if (FAILED(hr = MFCreateMediaType(type)))
         return hr;
     if (FAILED(hr = IMFMediaType_CopyAllItems(impl->output_type, (IMFAttributes *)*type)))
+    {
         IMFMediaType_Release(*type);
+        *type = NULL;
+    }
     return hr;
 }
 
@@ -1147,16 +1153,23 @@ static HRESULT media_object_ProcessOutput_locked(struct color_convert *impl, DWO
         return S_OK;
     }
 
-    if (FAILED(hr = IMediaBuffer_GetBufferAndLength(in_buf, &src_data, &src_len)) ||
-        FAILED(hr = IMediaBuffer_GetBufferAndLength(buffers[0].pBuffer, &dst_data, NULL)) ||
-        FAILED(hr = IMediaBuffer_GetMaxLength(buffers[0].pBuffer, &dst_max)))
     {
-        IMediaBuffer_Release(in_buf);
-        return hr;
+        DWORD src_max = 0;
+        if (FAILED(hr = IMediaBuffer_GetBufferAndLength(in_buf, &src_data, &src_len)) ||
+            FAILED(hr = IMediaBuffer_GetMaxLength(in_buf, &src_max)) ||
+            FAILED(hr = IMediaBuffer_GetBufferAndLength(buffers[0].pBuffer, &dst_data, NULL)) ||
+            FAILED(hr = IMediaBuffer_GetMaxLength(buffers[0].pBuffer, &dst_max)))
+        {
+            IMediaBuffer_Release(in_buf);
+            return hr;
+        }
+        if (!src_len) src_len = src_max;
     }
 
     ntstatus = winedmo_video_converter_convert(impl->converter, src_data, src_len, dst_data, dst_max);
     IMediaBuffer_Release(in_buf);
+    if (ntstatus == STATUS_BUFFER_TOO_SMALL)
+        return E_INVALIDARG;
     if (ntstatus)
         return E_FAIL;
 

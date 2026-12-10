@@ -4851,7 +4851,7 @@ static NTSTATUS resolve_reparse_point( int fd, int root_fd, OBJECT_ATTRIBUTES *a
 
             if (remainder_len)
             {
-                if (new_nt_name[collapsed_len - 1] != '\\')
+                if (collapsed_len && new_nt_name[collapsed_len - 1] != '\\')
                     new_nt_name[collapsed_len++] = '\\';
                 memcpy( new_nt_name + collapsed_len, remainder, remainder_len * sizeof(WCHAR) );
             }
@@ -6890,14 +6890,15 @@ static void *async_file_read_thread(void *dummy)
         async_file_read_running = job;
         pthread_mutex_unlock( &async_file_read_mutex );
 
-        if (!buffer_length)
+        if (buffer_length < job->length)
         {
-            buffer = malloc(job->length);
-            buffer_length = job->length;
-        }
-        else if (buffer_length < job->length)
-        {
-            buffer = realloc(buffer, job->length);
+            void *new_buf = realloc( buffer, job->length );
+            if (!new_buf)
+            {
+                status = STATUS_NO_MEMORY;
+                goto done;
+            }
+            buffer = new_buf;
             buffer_length = job->length;
         }
 

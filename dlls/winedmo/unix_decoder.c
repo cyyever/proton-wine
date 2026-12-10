@@ -54,28 +54,6 @@ static const GUID guid_mp42   = {MAKEFOURCC('M','P','4','2'), 0x0000, 0x0010, {0
 static const GUID guid_mp4s   = {MAKEFOURCC('M','P','4','S'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID guid_m4s2   = {MAKEFOURCC('M','4','S','2'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 
-static const GUID guid_dmo_rgb32  = {D3DFMT_X8R8G8B8, 0x524f, 0x11ce, {0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70}};
-static const GUID guid_dmo_rgb24  = {D3DFMT_R8G8B8,   0x524f, 0x11ce, {0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70}};
-static const GUID guid_dmo_rgb565 = {D3DFMT_R5G6B5,   0x524f, 0x11ce, {0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70}};
-static const GUID guid_dmo_rgb555 = {D3DFMT_X1R5G5B5, 0x524f, 0x11ce, {0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70}};
-static const GUID guid_dmo_rgb8   = {D3DFMT_P8,       0x524f, 0x11ce, {0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70}};
-
-static NTSTATUS ntstatus_from_flagon( flagon_status_t st )
-{
-    switch (st)
-    {
-    case FLAGON_OK:                   return STATUS_SUCCESS;
-    case FLAGON_ERR_INVALID_ARG:      return STATUS_INVALID_PARAMETER;
-    case FLAGON_ERR_NOT_SUPPORTED:    return STATUS_NOT_SUPPORTED;
-    case FLAGON_ERR_NO_MEMORY:        return STATUS_NO_MEMORY;
-    case FLAGON_ERR_BUFFER_TOO_SMALL: return STATUS_BUFFER_TOO_SMALL;
-    case FLAGON_ERR_NEED_MORE_INPUT:  return STATUS_NO_MORE_ENTRIES;
-    case FLAGON_ERR_BUSY:             return STATUS_DEVICE_BUSY;
-    case FLAGON_ERR_MEDIA_CHANGED:    return STATUS_MEDIA_CHANGED;
-    default:                          return STATUS_UNSUCCESSFUL;
-    }
-}
-
 static flagon_audio_codec_t audio_codec_from_subtype( const GUID *subtype, UINT32 payload_type )
 {
     if (IsEqualGUID( subtype, &MFAudioFormat_AAC ))
@@ -144,80 +122,6 @@ static flagon_video_codec_t video_codec_from_subtype( const GUID *subtype )
         return FLAGON_VIDEO_CODEC_MPEG4;
 
     return FLAGON_VIDEO_CODEC_NONE;
-}
-
-static flagon_pix_fmt_t video_pix_fmt_from_guid( const GUID *subtype )
-{
-    if (IsEqualGUID( subtype, &MFVideoFormat_NV12 ))
-        return FLAGON_PIX_FMT_NV12;
-    if (IsEqualGUID( subtype, &MFVideoFormat_I420 ) ||
-        IsEqualGUID( subtype, &MFVideoFormat_IYUV ) ||
-        IsEqualGUID( subtype, &MFVideoFormat_420O ))
-        return FLAGON_PIX_FMT_I420;
-    if (IsEqualGUID( subtype, &MFVideoFormat_YV12 ))
-        return FLAGON_PIX_FMT_YV12;
-    if (IsEqualGUID( subtype, &MFVideoFormat_YUY2 ))
-        return FLAGON_PIX_FMT_YUY2;
-    if (IsEqualGUID( subtype, &MFVideoFormat_UYVY ))
-        return FLAGON_PIX_FMT_UYVY;
-    if (IsEqualGUID( subtype, &MFVideoFormat_YVYU ))
-        return FLAGON_PIX_FMT_YVYU;
-    if (IsEqualGUID( subtype, &MFVideoFormat_RGB32 ) ||
-        IsEqualGUID( subtype, &MEDIASUBTYPE_RGB32 ) ||
-        IsEqualGUID( subtype, &guid_dmo_rgb32 ) ||
-        IsEqualGUID( subtype, &MFVideoFormat_ARGB32 ) ||
-        IsEqualGUID( subtype, &MEDIASUBTYPE_ARGB32 ))
-        return FLAGON_PIX_FMT_BGRA;
-    if (IsEqualGUID( subtype, &MFVideoFormat_RGB24 ) ||
-        IsEqualGUID( subtype, &MEDIASUBTYPE_RGB24 ) ||
-        IsEqualGUID( subtype, &guid_dmo_rgb24 ))
-        return FLAGON_PIX_FMT_BGR24;
-    if (IsEqualGUID( subtype, &MFVideoFormat_RGB565 ) ||
-        IsEqualGUID( subtype, &MEDIASUBTYPE_RGB565 ) ||
-        IsEqualGUID( subtype, &guid_dmo_rgb565 ))
-        return FLAGON_PIX_FMT_RGB565;
-    if (IsEqualGUID( subtype, &MFVideoFormat_RGB555 ) ||
-        IsEqualGUID( subtype, &MEDIASUBTYPE_RGB555 ) ||
-        IsEqualGUID( subtype, &guid_dmo_rgb555 ))
-        return FLAGON_PIX_FMT_RGB555;
-    if (IsEqualGUID( subtype, &MFVideoFormat_RGB8 ) ||
-        IsEqualGUID( subtype, &MEDIASUBTYPE_RGB8 ) ||
-        IsEqualGUID( subtype, &guid_dmo_rgb8 ))
-        return FLAGON_PIX_FMT_GRAY8;
-
-    return FLAGON_PIX_FMT_NONE;
-}
-
-static flagon_sample_fmt_t sample_fmt_from_winedmo( const struct winedmo_audio_format *fmt )
-{
-    if (fmt->format_tag == WAVE_FORMAT_IEEE_FLOAT)
-    {
-        if (fmt->bits_per_sample == 32) return FLAGON_SAMPLE_FMT_F32;
-        if (fmt->bits_per_sample == 64) return FLAGON_SAMPLE_FMT_F64;
-        return FLAGON_SAMPLE_FMT_NONE;
-    }
-    if (fmt->format_tag == WAVE_FORMAT_PCM)
-    {
-        switch (fmt->bits_per_sample)
-        {
-        case 8:  return FLAGON_SAMPLE_FMT_U8;
-        case 16: return FLAGON_SAMPLE_FMT_S16;
-        case 24: return FLAGON_SAMPLE_FMT_S24;
-        case 32: return FLAGON_SAMPLE_FMT_S32;
-        default: return FLAGON_SAMPLE_FMT_NONE;
-        }
-    }
-    return FLAGON_SAMPLE_FMT_NONE;
-}
-
-static void fill_video_format( struct flagon_video_format *dst, const struct winedmo_video_format *src )
-{
-    dst->pix_fmt = video_pix_fmt_from_guid( &src->subtype );
-    dst->width = src->width;
-    dst->height = src->height;
-    dst->stride = src->stride;
-    dst->color_range = src->color_range;
-    dst->color_space = src->color_space;
 }
 
 /* ---------------- Audio Decoder ---------------- */

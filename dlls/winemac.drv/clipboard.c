@@ -1054,7 +1054,10 @@ struct format_entry *get_format_entries(CFTypeRef pasteboard, UINT *entries_size
         if (!(format = format_for_type(type))) continue;
 
         data = macdrv_copy_pasteboard_data(pasteboard, type);
+        if (!data) continue;
         import = format->import_func(data, &import_size);
+        CFRelease(data);
+        if (!import) continue;
 
         if ((tmp = realloc(entries, size + sizeof(*entries) + import_size)))
         {
