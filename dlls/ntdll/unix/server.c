@@ -306,17 +306,21 @@ static struct wine_rpc_shm_header *shm_rpc_hdr;
 static mach_port_t shm_rpc_doorbell_port = MACH_PORT_NULL;
 static _Thread_local struct wine_rpc_slot *tls_rpc_slot;
 static _Thread_local int tls_rpc_slot_id = -1;
+static _Thread_local uint32_t tls_rpc_gen;
 
 static void shm_rpc_attach_current_thread( unsigned int tid )
 {
     uint32_t tid_idx;
     uint16_t entry;
     uint32_t slot_id;
+    uint64_t sg;
     struct wine_rpc_slot *slot;
 
     tls_rpc_slot = NULL;
     tls_rpc_slot_id = -1;
+    tls_rpc_gen = 0;
     if (!shm_rpc_hdr || shm_rpc_doorbell_port == MACH_PORT_NULL) return;
+    if (atomic_load_explicit( &shm_rpc_hdr->srv_dead, memory_order_acquire ) != WINE_RPC_SRV_ALIVE) return;
 
     tid_idx = tid >> 2;
     if (tid_idx >= WINE_RPC_TID_TABLE_SIZE) return;
@@ -328,10 +332,13 @@ static void shm_rpc_attach_current_thread( unsigned int tid )
     if (slot_id >= WINE_RPC_MAX_SLOTS) return;
 
     slot = shm_rpc_slot_ptr( shm_rpc_hdr, slot_id );
-    if (slot->owner_tid != tid) return;
+    sg = atomic_load_explicit( &slot->state_gen, memory_order_acquire );
+    if (shm_rpc_state_of( sg ) != WINE_RPC_SLOT_IDLE || !shm_rpc_gen_of( sg )) return;
+    if (atomic_load_explicit( &slot->owner_tid, memory_order_acquire ) != tid) return;
 
     tls_rpc_slot = slot;
     tls_rpc_slot_id = (int)slot_id;
+    tls_rpc_gen = shm_rpc_gen_of( sg );
 }
 
 static void shm_rpc_client_init( unsigned int tid )
@@ -359,7 +366,8 @@ static void shm_rpc_client_init( unsigned int tid )
 
     hdr = (struct wine_rpc_shm_header *)mapped;
     if (atomic_load_explicit( &hdr->magic, memory_order_acquire ) != WINE_RPC_SHM_MAGIC ||
-        atomic_load_explicit( &hdr->version, memory_order_relaxed ) != WINE_RPC_SHM_VERSION)
+        atomic_load_explicit( &hdr->version, memory_order_relaxed ) != WINE_RPC_SHM_VERSION ||
+        atomic_load_explicit( &hdr->srv_dead, memory_order_acquire ) != WINE_RPC_SRV_ALIVE)
     {
         munmap( mapped, WINE_RPC_SHM_TOTAL_SIZE );
         return;
@@ -400,11 +408,19 @@ static int shm_rpc_try_call( struct __server_request_info *req, unsigned int *re
 {
     struct wine_rpc_slot *slot = tls_rpc_slot;
     int slot_id = tls_rpc_slot_id;
+    uint32_t gen = tls_rpc_gen;
     data_size_t req_size, max_reply_size;
-    uint32_t word, state;
-    uint64_t bit;
+    uint32_t word;
+    uint64_t bit, expected_sg, writing_sg, req_ready_sg, reply_ready_sg, sg;
 
-    if (!slot || slot_id < 0) return 0;
+    if (!slot || slot_id < 0 || !gen) return 0;
+    if (atomic_load_explicit( &shm_rpc_hdr->srv_dead, memory_order_acquire ) == WINE_RPC_SRV_FALLBACK)
+    {
+        tls_rpc_slot = NULL;
+        tls_rpc_slot_id = -1;
+        tls_rpc_gen = 0;
+        return 0;
+    }
 
     req_size = req->u.req.request_header.request_size;
     max_reply_size = req->u.req.request_header.reply_size;
@@ -413,16 +429,42 @@ static int shm_rpc_try_call( struct __server_request_info *req, unsigned int *re
 
     if (req_size)
     {
-        unsigned char *dst = slot->payload;
-        size_t copied = 0;
+        size_t total_size = 0;
         for (unsigned int i = 0; i < req->data_count; i++)
         {
             if (req->data[i].size)
             {
-                if (!req->data[i].ptr || copied + req->data[i].size > WINE_RPC_PAYLOAD_MAX) return 0;
+                if (!req->data[i].ptr || total_size + req->data[i].size > WINE_RPC_PAYLOAD_MAX) return 0;
+                total_size += req->data[i].size;
+            }
+        }
+    }
+
+    expected_sg = shm_rpc_pack_state( gen, WINE_RPC_SLOT_IDLE );
+    writing_sg = shm_rpc_pack_state( gen, WINE_RPC_SLOT_WRITING );
+    if (!atomic_compare_exchange_strong_explicit( &slot->state_gen, &expected_sg, writing_sg,
+                                                  memory_order_acq_rel, memory_order_acquire ))
+    {
+        if (shm_rpc_state_of( expected_sg ) == WINE_RPC_SLOT_FALLBACK ||
+            atomic_load_explicit( &shm_rpc_hdr->srv_dead, memory_order_acquire ) == WINE_RPC_SRV_FALLBACK)
+        {
+            tls_rpc_slot = NULL;
+            tls_rpc_slot_id = -1;
+            tls_rpc_gen = 0;
+            return 0;
+        }
+        abort_thread( 0 );
+    }
+
+    if (req_size)
+    {
+        unsigned char *dst = slot->payload;
+        for (unsigned int i = 0; i < req->data_count; i++)
+        {
+            if (req->data[i].size)
+            {
                 memcpy( dst, req->data[i].ptr, req->data[i].size );
                 dst += req->data[i].size;
-                copied += req->data[i].size;
             }
         }
     }
@@ -431,7 +473,21 @@ static int shm_rpc_try_call( struct __server_request_info *req, unsigned int *re
     slot->max_reply_size = max_reply_size;
     memcpy( slot->req_buf, &req->u.req, sizeof(req->u.req) );
 
-    atomic_store_explicit( &slot->state, WINE_RPC_SLOT_REQ_READY, memory_order_release );
+    req_ready_sg = shm_rpc_pack_state( gen, WINE_RPC_SLOT_REQ_READY );
+    expected_sg = writing_sg;
+    if (!atomic_compare_exchange_strong_explicit( &slot->state_gen, &expected_sg, req_ready_sg,
+                                                  memory_order_acq_rel, memory_order_acquire ))
+    {
+        if (shm_rpc_state_of( expected_sg ) == WINE_RPC_SLOT_FALLBACK ||
+            atomic_load_explicit( &shm_rpc_hdr->srv_dead, memory_order_acquire ) == WINE_RPC_SRV_FALLBACK)
+        {
+            tls_rpc_slot = NULL;
+            tls_rpc_slot_id = -1;
+            tls_rpc_gen = 0;
+            return 0;
+        }
+        abort_thread( 0 );
+    }
 
     word = (uint32_t)slot_id >> 6;
     bit = 1ULL << ((uint32_t)slot_id & 63u);
@@ -443,8 +499,8 @@ static int shm_rpc_try_call( struct __server_request_info *req, unsigned int *re
      * in userspace without paying os_sync_wait/wake syscalls. */
     for (int spin = 0; spin < 64; spin++)
     {
-        state = atomic_load_explicit( &slot->state, memory_order_acquire );
-        if (state != WINE_RPC_SLOT_REQ_READY) goto done;
+        sg = atomic_load_explicit( &slot->state_gen, memory_order_acquire );
+        if (sg != req_ready_sg) goto done;
         shm_rpc_cpu_relax();
     }
     {
@@ -453,8 +509,8 @@ static int shm_rpc_try_call( struct __server_request_info *req, unsigned int *re
         {
             for (int spin = 0; spin < 32; spin++)
             {
-                state = atomic_load_explicit( &slot->state, memory_order_acquire );
-                if (state != WINE_RPC_SLOT_REQ_READY) goto done;
+                sg = atomic_load_explicit( &slot->state_gen, memory_order_acquire );
+                if (sg != req_ready_sg) goto done;
                 shm_rpc_cpu_relax();
             }
             if (clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) >= deadline) break;
@@ -465,20 +521,28 @@ static int shm_rpc_try_call( struct __server_request_info *req, unsigned int *re
     {
         int wret;
         atomic_store_explicit( &slot->cli_sleeping, 1u, memory_order_seq_cst );
-        state = atomic_load_explicit( &slot->state, memory_order_seq_cst );
-        if (state != WINE_RPC_SLOT_REQ_READY)
+        sg = atomic_load_explicit( &slot->state_gen, memory_order_seq_cst );
+        if (sg != req_ready_sg)
         {
             atomic_store_explicit( &slot->cli_sleeping, 0u, memory_order_relaxed );
             break;
         }
         wret = os_sync_wait_on_address_with_timeout(
-            &slot->state, WINE_RPC_SLOT_REQ_READY, sizeof(uint32_t),
+            &slot->state_gen, req_ready_sg, sizeof(uint64_t),
             OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, 50000000ULL );
         atomic_store_explicit( &slot->cli_sleeping, 0u, memory_order_relaxed );
         if (wret == -1 && errno == ETIMEDOUT)
         {
             struct pollfd pfd = { .fd = ntdll_get_thread_data()->reply_fd, .events = POLLIN };
-            if (atomic_load_explicit( &shm_rpc_hdr->srv_dead, memory_order_acquire ))
+            uint32_t srv_status = atomic_load_explicit( &shm_rpc_hdr->srv_dead, memory_order_acquire );
+            if (srv_status == WINE_RPC_SRV_FALLBACK)
+            {
+                tls_rpc_slot = NULL;
+                tls_rpc_slot_id = -1;
+                tls_rpc_gen = 0;
+                return 0;
+            }
+            if (srv_status == WINE_RPC_SRV_DEAD)
                 abort_thread( 0 );
             if (poll( &pfd, 1, 0 ) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)))
                 abort_thread( 0 );
@@ -486,10 +550,21 @@ static int shm_rpc_try_call( struct __server_request_info *req, unsigned int *re
     }
 
 done:
+    reply_ready_sg = shm_rpc_pack_state( gen, WINE_RPC_SLOT_REPLY_READY );
+    if (sg != reply_ready_sg)
+    {
+        if (shm_rpc_gen_of( sg ) == gen && shm_rpc_state_of( sg ) == WINE_RPC_SLOT_FALLBACK)
+        {
+            tls_rpc_slot = NULL;
+            tls_rpc_slot_id = -1;
+            tls_rpc_gen = 0;
+            return 0;
+        }
+        abort_thread( 0 );
+    }
+
     {
         data_size_t rep_size;
-        if (state == WINE_RPC_SLOT_CLOSED)
-            abort_thread( 0 );
 
         memcpy( &req->u.reply, slot->rep_buf, sizeof(req->u.reply) );
         rep_size = req->u.reply.reply_header.reply_size;
@@ -497,7 +572,10 @@ done:
             memcpy( req->reply_data, slot->payload, rep_size );
     }
 
-    atomic_store_explicit( &slot->state, WINE_RPC_SLOT_IDLE, memory_order_relaxed );
+    expected_sg = reply_ready_sg;
+    atomic_compare_exchange_strong_explicit( &slot->state_gen, &expected_sg,
+                                             shm_rpc_pack_state( gen, WINE_RPC_SLOT_IDLE ),
+                                             memory_order_release, memory_order_relaxed );
     *ret_out = req->u.reply.reply_header.error;
     return 1;
 }

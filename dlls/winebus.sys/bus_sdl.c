@@ -454,15 +454,24 @@ static NTSTATUS sdl_device_start(struct unix_device *iface)
 static void sdl_device_stop(struct unix_device *iface)
 {
     struct sdl_device *impl = impl_from_unix_device(iface);
-
-    pSDL_JoystickClose(impl->sdl_joystick);
-    if (impl->sdl_controller) pSDL_GameControllerClose(impl->sdl_controller);
-    if (impl->sdl_haptic) pSDL_HapticClose(impl->sdl_haptic);
+    SDL_Joystick *joystick;
+    SDL_GameController *controller;
+    SDL_Haptic *haptic;
 
     pthread_mutex_lock(&sdl_cs);
     impl->started = FALSE;
     list_remove(&impl->unix_device.entry);
+    joystick = impl->sdl_joystick;
+    controller = impl->sdl_controller;
+    haptic = impl->sdl_haptic;
+    impl->sdl_joystick = NULL;
+    impl->sdl_controller = NULL;
+    impl->sdl_haptic = NULL;
     pthread_mutex_unlock(&sdl_cs);
+
+    if (haptic) pSDL_HapticClose(haptic);
+    if (controller) pSDL_GameControllerClose(controller);
+    if (joystick) pSDL_JoystickClose(joystick);
 }
 
 static NTSTATUS sdl_device_haptics_start(struct unix_device *iface, UINT duration_ms,
@@ -476,33 +485,50 @@ static NTSTATUS sdl_device_haptics_start(struct unix_device *iface, UINT duratio
 
     if (!(impl->effect_support & EFFECT_SUPPORT_HAPTICS)) return STATUS_NOT_SUPPORTED;
 
+    pthread_mutex_lock(&sdl_cs);
+    if (!impl->started)
+    {
+        pthread_mutex_unlock(&sdl_cs);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
     if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
     {
-        pSDL_JoystickRumble(impl->sdl_joystick, rumble_intensity, buzz_intensity, duration_ms);
-        if (pSDL_JoystickRumbleTriggers)
-            pSDL_JoystickRumbleTriggers(impl->sdl_joystick, left_intensity, right_intensity, duration_ms);
+        if (impl->sdl_joystick)
+        {
+            pSDL_JoystickRumble(impl->sdl_joystick, rumble_intensity, buzz_intensity, duration_ms);
+            if (pSDL_JoystickRumbleTriggers)
+                pSDL_JoystickRumbleTriggers(impl->sdl_joystick, left_intensity, right_intensity, duration_ms);
+        }
     }
     else if (impl->effect_support & SDL_HAPTIC_LEFTRIGHT)
     {
-        SDL_HapticEffect effect;
+        if (impl->sdl_haptic)
+        {
+            SDL_HapticEffect effect;
 
-        memset(&effect, 0, sizeof(SDL_HapticEffect));
-        effect.type = SDL_HAPTIC_LEFTRIGHT;
-        effect.leftright.length = duration_ms;
-        effect.leftright.large_magnitude = rumble_intensity;
-        effect.leftright.small_magnitude = buzz_intensity;
+            memset(&effect, 0, sizeof(SDL_HapticEffect));
+            effect.type = SDL_HAPTIC_LEFTRIGHT;
+            effect.leftright.length = duration_ms;
+            effect.leftright.large_magnitude = rumble_intensity;
+            effect.leftright.small_magnitude = buzz_intensity;
 
-        if (impl->haptic_effect_id >= 0)
-            pSDL_HapticDestroyEffect(impl->sdl_haptic, impl->haptic_effect_id);
-        impl->haptic_effect_id = pSDL_HapticNewEffect(impl->sdl_haptic, &effect);
-        if (impl->haptic_effect_id >= 0)
-            pSDL_HapticRunEffect(impl->sdl_haptic, impl->haptic_effect_id, 1);
+            if (impl->haptic_effect_id >= 0)
+                pSDL_HapticDestroyEffect(impl->sdl_haptic, impl->haptic_effect_id);
+            impl->haptic_effect_id = pSDL_HapticNewEffect(impl->sdl_haptic, &effect);
+            if (impl->haptic_effect_id >= 0)
+                pSDL_HapticRunEffect(impl->sdl_haptic, impl->haptic_effect_id, 1);
+        }
     }
     else if (impl->effect_support & WINE_SDL_HAPTIC_RUMBLE)
     {
-        float magnitude = (rumble_intensity + buzz_intensity) / 2.0 / 32767.0;
-        pSDL_HapticRumblePlay(impl->sdl_haptic, magnitude, duration_ms);
+        if (impl->sdl_haptic)
+        {
+            float magnitude = (rumble_intensity + buzz_intensity) / 2.0 / 32767.0;
+            pSDL_HapticRumblePlay(impl->sdl_haptic, magnitude, duration_ms);
+        }
     }
+    pthread_mutex_unlock(&sdl_cs);
 
     return STATUS_SUCCESS;
 }
@@ -513,16 +539,28 @@ static NTSTATUS sdl_device_haptics_stop(struct unix_device *iface)
 
     TRACE("iface %p.\n", iface);
 
-    if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
+    pthread_mutex_lock(&sdl_cs);
+    if (impl->started)
     {
-        pSDL_JoystickRumble(impl->sdl_joystick, 0, 0, 0);
-        if (pSDL_JoystickRumbleTriggers)
-            pSDL_JoystickRumbleTriggers(impl->sdl_joystick, 0, 0, 0);
+        if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
+        {
+            if (impl->sdl_joystick)
+            {
+                pSDL_JoystickRumble(impl->sdl_joystick, 0, 0, 0);
+                if (pSDL_JoystickRumbleTriggers)
+                    pSDL_JoystickRumbleTriggers(impl->sdl_joystick, 0, 0, 0);
+            }
+        }
+        else if (impl->effect_support & SDL_HAPTIC_LEFTRIGHT)
+        {
+            if (impl->sdl_haptic) pSDL_HapticStopAll(impl->sdl_haptic);
+        }
+        else if (impl->effect_support & WINE_SDL_HAPTIC_RUMBLE)
+        {
+            if (impl->sdl_haptic) pSDL_HapticRumbleStop(impl->sdl_haptic);
+        }
     }
-    else if (impl->effect_support & SDL_HAPTIC_LEFTRIGHT)
-        pSDL_HapticStopAll(impl->sdl_haptic);
-    else if (impl->effect_support & WINE_SDL_HAPTIC_RUMBLE)
-        pSDL_HapticRumbleStop(impl->sdl_haptic);
+    pthread_mutex_unlock(&sdl_cs);
 
     return STATUS_SUCCESS;
 }
@@ -530,23 +568,31 @@ static NTSTATUS sdl_device_haptics_stop(struct unix_device *iface)
 static NTSTATUS sdl_device_physical_device_control(struct unix_device *iface, USAGE control)
 {
     struct sdl_device *impl = impl_from_unix_device(iface);
+    NTSTATUS status = STATUS_SUCCESS;
     unsigned int i;
 
     TRACE("iface %p, control %#04x.\n", iface, control);
+
+    pthread_mutex_lock(&sdl_cs);
+    if (!impl->started || !impl->sdl_haptic)
+    {
+        pthread_mutex_unlock(&sdl_cs);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
 
     switch (control)
     {
     case PID_USAGE_DC_ENABLE_ACTUATORS:
         pSDL_HapticSetGain(impl->sdl_haptic, 100);
         InterlockedOr(&impl->effect_flags, EFFECT_STATE_ACTUATORS_ENABLED);
-        return STATUS_SUCCESS;
+        break;
     case PID_USAGE_DC_DISABLE_ACTUATORS:
         pSDL_HapticSetGain(impl->sdl_haptic, 0);
         InterlockedAnd(&impl->effect_flags, ~EFFECT_STATE_ACTUATORS_ENABLED);
-        return STATUS_SUCCESS;
+        break;
     case PID_USAGE_DC_STOP_ALL_EFFECTS:
         pSDL_HapticStopAll(impl->sdl_haptic);
-        return STATUS_SUCCESS;
+        break;
     case PID_USAGE_DC_DEVICE_RESET:
         pSDL_HapticStopAll(impl->sdl_haptic);
         for (i = 0; i < ARRAY_SIZE(impl->effect_ids); ++i)
@@ -555,18 +601,22 @@ static NTSTATUS sdl_device_physical_device_control(struct unix_device *iface, US
             pSDL_HapticDestroyEffect(impl->sdl_haptic, impl->effect_ids[i]);
             impl->effect_ids[i] = -1;
         }
-        return STATUS_SUCCESS;
+        break;
     case PID_USAGE_DC_DEVICE_PAUSE:
         pSDL_HapticPause(impl->sdl_haptic);
         InterlockedOr(&impl->effect_flags, EFFECT_STATE_DEVICE_PAUSED);
-        return STATUS_SUCCESS;
+        break;
     case PID_USAGE_DC_DEVICE_CONTINUE:
         pSDL_HapticUnpause(impl->sdl_haptic);
         InterlockedAnd(&impl->effect_flags, ~EFFECT_STATE_DEVICE_PAUSED);
-        return STATUS_SUCCESS;
+        break;
+    default:
+        status = STATUS_NOT_SUPPORTED;
+        break;
     }
+    pthread_mutex_unlock(&sdl_cs);
 
-    return STATUS_NOT_SUPPORTED;
+    return status;
 }
 
 static NTSTATUS sdl_device_physical_device_set_gain(struct unix_device *iface, BYTE percent)
@@ -575,7 +625,10 @@ static NTSTATUS sdl_device_physical_device_set_gain(struct unix_device *iface, B
 
     TRACE("iface %p, percent %#x.\n", iface, percent);
 
-    pSDL_HapticSetGain(impl->sdl_haptic, percent);
+    pthread_mutex_lock(&sdl_cs);
+    if (impl->started && impl->sdl_haptic)
+        pSDL_HapticSetGain(impl->sdl_haptic, percent);
+    pthread_mutex_unlock(&sdl_cs);
 
     return STATUS_SUCCESS;
 }
@@ -584,24 +637,33 @@ static NTSTATUS sdl_device_physical_effect_control(struct unix_device *iface, BY
                                                    USAGE control, BYTE iterations)
 {
     struct sdl_device *impl = impl_from_unix_device(iface);
-    int id = impl->effect_ids[index];
+    int id;
 
     TRACE("iface %p, index %u, control %04x, iterations %u.\n", iface, index, control, iterations);
 
-    if (id < 0) return STATUS_SUCCESS;
-
-    switch (control)
+    pthread_mutex_lock(&sdl_cs);
+    if (!impl->started || !impl->sdl_haptic)
     {
-    case PID_USAGE_OP_EFFECT_START_SOLO:
-        pSDL_HapticStopAll(impl->sdl_haptic);
-        /* fallthrough */
-    case PID_USAGE_OP_EFFECT_START:
-        pSDL_HapticRunEffect(impl->sdl_haptic, id, (iterations == 0xff ? SDL_HAPTIC_INFINITY : iterations));
-        break;
-    case PID_USAGE_OP_EFFECT_STOP:
-        pSDL_HapticStopEffect(impl->sdl_haptic, id);
-        break;
+        pthread_mutex_unlock(&sdl_cs);
+        return STATUS_SUCCESS;
     }
+    id = impl->effect_ids[index];
+    if (id >= 0)
+    {
+        switch (control)
+        {
+        case PID_USAGE_OP_EFFECT_START_SOLO:
+            pSDL_HapticStopAll(impl->sdl_haptic);
+            /* fallthrough */
+        case PID_USAGE_OP_EFFECT_START:
+            pSDL_HapticRunEffect(impl->sdl_haptic, id, (iterations == 0xff ? SDL_HAPTIC_INFINITY : iterations));
+            break;
+        case PID_USAGE_OP_EFFECT_STOP:
+            pSDL_HapticStopEffect(impl->sdl_haptic, id);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&sdl_cs);
 
     return STATUS_SUCCESS;
 }
@@ -652,7 +714,7 @@ static NTSTATUS sdl_device_physical_effect_update(struct unix_device *iface, BYT
                                                   struct effect_params *params)
 {
     struct sdl_device *impl = impl_from_unix_device(iface);
-    int id = impl->effect_ids[index];
+    int id;
     SDL_HapticEffect effect = {0};
     int i;
     INT32 direction;
@@ -760,8 +822,14 @@ static NTSTATUS sdl_device_physical_effect_update(struct unix_device *iface, BYT
         break;
     }
 
-    if (id < 0) impl->effect_ids[index] = pSDL_HapticNewEffect(impl->sdl_haptic, &effect);
-    else pSDL_HapticUpdateEffect(impl->sdl_haptic, id, &effect);
+    pthread_mutex_lock(&sdl_cs);
+    if (impl->started && impl->sdl_haptic)
+    {
+        id = impl->effect_ids[index];
+        if (id < 0) impl->effect_ids[index] = pSDL_HapticNewEffect(impl->sdl_haptic, &effect);
+        else pSDL_HapticUpdateEffect(impl->sdl_haptic, id, &effect);
+    }
+    pthread_mutex_unlock(&sdl_cs);
 
     return STATUS_SUCCESS;
 }
@@ -791,9 +859,10 @@ static void check_device_effects_state(struct sdl_device *impl)
 
     for (i = 0; i < ARRAY_SIZE(impl->effect_ids); ++i)
     {
-        if (impl->effect_ids[i] == -1) continue;
+        int id = impl->effect_ids[i];
+        if (id == -1) continue;
         if (!(impl->effect_support & SDL_HAPTIC_STATUS)) ret = 1;
-        else ret = pSDL_HapticGetEffectStatus(impl->sdl_haptic, impl->effect_ids[i]);
+        else ret = pSDL_HapticGetEffectStatus(impl->sdl_haptic, id);
         if (impl->effect_state[i] == ret) continue;
         impl->effect_state[i] = ret;
         hid_device_set_effect_state(iface, i, effect_flags | (ret == 1 ? EFFECT_STATE_EFFECT_PLAYING : 0));

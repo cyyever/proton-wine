@@ -98,6 +98,7 @@ struct msync
     enum msync_type type;
     unsigned int shm_idx;
     unsigned int access;
+    uint32_t alive_gen;
 };
 
 struct semaphore
@@ -142,6 +143,35 @@ static_assert( offsetof(struct mutex, tid) == 0 );
 [[nodiscard]] static inline atomic_int *msync_alive( const struct msync *obj )    { return msync_shm_alive( obj->shm ); }
 [[nodiscard]] static inline atomic_int *msync_regcount( const struct msync *obj ) { return msync_shm_regcount( obj->shm ); }
 
+[[nodiscard]] static inline bool msync_obj_is_alive( const struct msync *obj )
+{
+    uint32_t cur = (uint32_t)atomic_load_explicit( msync_alive( obj ), memory_order_acquire );
+    return msync_alive_is_live( cur ) && cur == obj->alive_gen;
+}
+
+[[nodiscard]] static inline bool msync_obj_same_gen( const struct msync *obj )
+{
+    uint32_t cur = (uint32_t)atomic_load_explicit( msync_alive( obj ), memory_order_acquire );
+    return msync_alive_gen( cur ) == msync_alive_gen( obj->alive_gen );
+}
+
+#ifdef __APPLE__
+static constexpr mach_msg_bits_t msgh_bits_send = MACH_MSGH_BITS_REMOTE( MACH_MSG_TYPE_COPY_SEND );
+[[nodiscard]] extern semaphore_t *msync_thread_semaphore(void);
+extern mach_port_t msync_server_port;
+
+static inline void msync_signal_all_obj( const struct msync *obj )
+{
+    __thread static mach_msg_header_t send_header;
+
+    if (!msync_signal_wake( &send_header, obj->shm_idx, obj->shm, msync_server_port ))
+        return;
+
+    mach_msg2( &send_header, MACH_SEND_MSG, send_header.msgh_size, 0,
+               MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, 0 );
+}
+#endif
+
 static inline LONGLONG update_timeout( ULONGLONG end )
 {
     LARGE_INTEGER now;
@@ -161,6 +191,9 @@ static inline int msync_wait_value( const struct msync *obj, int tid )
 
 [[nodiscard]] static inline bool msync_ready( const struct msync *obj, int tid )
 {
+    if (!msync_obj_same_gen( obj ))
+        return false;
+
     auto val = atomic_load_explicit( (const atomic_int *)obj->shm, memory_order_seq_cst );
 
     if (obj->type == MSYNC_MUTEX)
@@ -171,15 +204,22 @@ static inline int msync_wait_value( const struct msync *obj, int tid )
 
 [[nodiscard]] static inline NTSTATUS msync_try_grab( struct msync *obj, int tid )
 {
+    if (!msync_obj_same_gen( obj ))
+        return STATUS_PENDING;
+
     switch (obj->type)
     {
     case MSYNC_SEMAPHORE:
     {
         auto semaphore = (struct semaphore *)obj->shm;
-        auto current = atomic_load_explicit( &semaphore->count, memory_order_acquire );
+        auto current = atomic_load_explicit( &semaphore->count, memory_order_relaxed );
 
-        if (current && atomic_compare_exchange_strong_explicit( &semaphore->count, &current, current - 1, memory_order_release, memory_order_relaxed ))
-            return STATUS_SUCCESS;
+        while (current > 0)
+        {
+            if (atomic_compare_exchange_weak_explicit( &semaphore->count, &current, current - 1,
+                                                       memory_order_acq_rel, memory_order_relaxed ))
+                return STATUS_SUCCESS;
+        }
         return STATUS_PENDING;
     }
     case MSYNC_MUTEX:
@@ -189,17 +229,17 @@ static inline int msync_wait_value( const struct msync *obj, int tid )
 
         if (atomic_load_explicit( &mutex->tid, memory_order_acquire ) == tid)
         {
-            mutex->count++;
+            atomic_fetch_add_explicit( &mutex->count, 1, memory_order_relaxed );
             return STATUS_SUCCESS;
         }
         if (atomic_compare_exchange_strong_explicit( &mutex->tid, &owner, tid, memory_order_acq_rel, memory_order_relaxed ))
         {
-            mutex->count = 1;
+            atomic_store_explicit( &mutex->count, 1, memory_order_release );
             return STATUS_SUCCESS;
         }
         if (owner == ~0 && atomic_compare_exchange_strong_explicit( &mutex->tid, &owner, tid, memory_order_acq_rel, memory_order_relaxed ))
         {
-            mutex->count = 1;
+            atomic_store_explicit( &mutex->count, 1, memory_order_release );
             return STATUS_ABANDONED;
         }
         return STATUS_PENDING;
@@ -228,19 +268,30 @@ static inline int msync_wait_value( const struct msync *obj, int tid )
     }
 }
 
-static inline void msync_ungrab( struct msync *obj )
+static inline void msync_ungrab( struct msync *obj, int tid, bool was_abandoned )
 {
+    if (!msync_obj_same_gen( obj ))
+        return;
+
     switch (obj->type)
     {
     case MSYNC_MUTEX:
     {
         auto mutex = (struct mutex *)obj->shm;
-        if (mutex->count > 1)
-            mutex->count--;
+        int count = atomic_load_explicit( &mutex->count, memory_order_relaxed );
+        if (count > 1)
+            atomic_store_explicit( &mutex->count, count - 1, memory_order_relaxed );
         else
         {
-            mutex->count = 0;
-            atomic_store_explicit( &mutex->tid, 0, memory_order_seq_cst );
+            int expected = tid;
+            if (atomic_compare_exchange_strong_explicit( &mutex->tid, &expected,
+                                                         was_abandoned ? ~0 : 0,
+                                                         memory_order_seq_cst, memory_order_relaxed ))
+            {
+#ifdef __APPLE__
+                msync_signal_all_obj( obj );
+#endif
+            }
         }
         break;
     }
@@ -248,6 +299,9 @@ static inline void msync_ungrab( struct msync *obj )
     {
         auto semaphore = (struct semaphore *)obj->shm;
         atomic_fetch_add_explicit( &semaphore->count, 1, memory_order_seq_cst );
+#ifdef __APPLE__
+        msync_signal_all_obj( obj );
+#endif
         break;
     }
     case MSYNC_AUTO_EVENT:
@@ -255,18 +309,15 @@ static inline void msync_ungrab( struct msync *obj )
     {
         auto event = (struct event *)obj->shm;
         atomic_store_explicit( &event->signaled, 1, memory_order_seq_cst );
+#ifdef __APPLE__
+        msync_signal_all_obj( obj );
+#endif
         break;
     }
     default:
         break;
     }
 }
-
-#ifdef __APPLE__
-static constexpr mach_msg_bits_t msgh_bits_send = MACH_MSGH_BITS_REMOTE( MACH_MSG_TYPE_COPY_SEND );
-[[nodiscard]] extern semaphore_t *msync_thread_semaphore(void);
-extern mach_port_t msync_server_port;
-#endif
 
 [[nodiscard]] extern void *msync_get_shm( unsigned int idx );
 [[nodiscard]] extern NTSTATUS msync_get_object( HANDLE handle, struct msync *out );

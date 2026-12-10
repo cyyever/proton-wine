@@ -23,7 +23,8 @@ extern void shm_rpc_enter_sleep(void);
 extern void shm_rpc_leave_sleep(void);
 extern int shm_rpc_has_pending(void);
 extern int shm_rpc_drain_and_spin(void);
-extern void handle_shm_request( struct thread *thread, struct wine_rpc_slot *slot );
+extern void shm_rpc_disable_fallback(void);
+extern void handle_shm_request( struct thread *thread, struct wine_rpc_slot *slot, uint32_t gen );
 #else
 static inline int do_shm_rpc(void) { return 0; }
 static inline void shm_rpc_init(void) {}
@@ -35,6 +36,7 @@ static inline void shm_rpc_enter_sleep(void) {}
 static inline void shm_rpc_leave_sleep(void) {}
 static inline int shm_rpc_has_pending(void) { return 0; }
 static inline int shm_rpc_drain_and_spin(void) { return 0; }
+static inline void shm_rpc_disable_fallback(void) {}
 #endif
 
 #endif /* __WINE_SERVER_SHM_RPC_H */

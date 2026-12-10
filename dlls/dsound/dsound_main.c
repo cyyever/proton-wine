@@ -399,11 +399,49 @@ HRESULT get_mmdevice(EDataFlow flow, const GUID *tgt, IMMDevice **device)
     return DSERR_INVALIDPARAM;
 }
 
-static BOOL send_device(IMMDevice *device, GUID *guid,
+struct dsound_guid_entry
+{
+    struct dsound_guid_entry *next;
+    GUID guid;
+};
+
+static CRITICAL_SECTION dsound_guid_cs;
+static CRITICAL_SECTION_DEBUG dsound_guid_cs_debug =
+{
+    0, 0, &dsound_guid_cs,
+    { &dsound_guid_cs_debug.ProcessLocksList, &dsound_guid_cs_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": dsound_guid_cs") }
+};
+static CRITICAL_SECTION dsound_guid_cs = { &dsound_guid_cs_debug, -1, 0, 0, 0, 0 };
+static struct dsound_guid_entry *dsound_guid_pool;
+
+static GUID *intern_device_guid(const GUID *src)
+{
+    struct dsound_guid_entry *entry;
+
+    EnterCriticalSection(&dsound_guid_cs);
+    for(entry = dsound_guid_pool; entry; entry = entry->next){
+        if(IsEqualGUID(&entry->guid, src)){
+            LeaveCriticalSection(&dsound_guid_cs);
+            return &entry->guid;
+        }
+    }
+    entry = malloc(sizeof(*entry));
+    if(entry){
+        entry->guid = *src;
+        entry->next = dsound_guid_pool;
+        dsound_guid_pool = entry;
+    }
+    LeaveCriticalSection(&dsound_guid_cs);
+    return entry ? &entry->guid : NULL;
+}
+
+static BOOL send_device(IMMDevice *device, BOOL persist_guid,
         LPDSENUMCALLBACKW cb, void *user)
 {
     IPropertyStore *ps;
     PROPVARIANT pv;
+    GUID local_guid, *cb_guid;
     BOOL keep_going;
     HRESULT hr;
     WCHAR *id;
@@ -416,11 +454,14 @@ static BOOL send_device(IMMDevice *device, GUID *guid,
         return TRUE;
     }
 
-    hr = get_mmdevice_guid(device, ps, guid);
+    hr = get_mmdevice_guid(device, ps, &local_guid);
     if(FAILED(hr)){
         IPropertyStore_Release(ps);
         return TRUE;
     }
+
+    cb_guid = persist_guid ? intern_device_guid(&local_guid) : &local_guid;
+    if(!cb_guid) cb_guid = &local_guid;
 
     hr = IPropertyStore_GetValue(ps,
             (const PROPERTYKEY *)&DEVPKEY_Device_FriendlyName, &pv);
@@ -430,11 +471,11 @@ static BOOL send_device(IMMDevice *device, GUID *guid,
         return TRUE;
     }
 
-    TRACE("Calling back with %s (%s)\n", wine_dbgstr_guid(guid),
+    TRACE("Calling back with %s (%s)\n", wine_dbgstr_guid(cb_guid),
             wine_dbgstr_w(pv.pwszVal));
 
     hr = IMMDevice_GetId(device, &id);
-    keep_going = cb(guid, pv.pwszVal, id, user);
+    keep_going = cb(cb_guid, pv.pwszVal, id, user);
 
     CoTaskMemFree(id);
     PropVariantClear(&pv);
@@ -451,8 +492,8 @@ HRESULT enumerate_mmdevices(EDataFlow flow, GUID **ret_guids,
     IMMDeviceEnumerator *devenum;
     IMMDeviceCollection *coll;
     IMMDevice *defdev = NULL;
-    GUID *guids;
-    UINT count, i, n;
+    BOOL persist_guid = (ret_guids != NULL);
+    UINT count, i;
     BOOL keep_going;
     HRESULT hr, init_hr;
 
@@ -479,14 +520,7 @@ HRESULT enumerate_mmdevices(EDataFlow flow, GUID **ret_guids,
     if(count == 0){
         IMMDeviceCollection_Release(coll);
         release_mmdevenum(devenum, init_hr);
-        free(InterlockedExchangePointer((void **)ret_guids, NULL));
         return DS_OK;
-    }
-    guids = malloc((count + 1) * sizeof(GUID));
-    if(!guids){
-        IMMDeviceCollection_Release(coll);
-        release_mmdevenum(devenum, init_hr);
-        return E_OUTOFMEMORY;
     }
 
     TRACE("Calling back with NULL (Primary Sound Driver)\n");
@@ -498,10 +532,8 @@ HRESULT enumerate_mmdevices(EDataFlow flow, GUID **ret_guids,
                 eMultimedia, &defdev);
         if(FAILED(hr)){
             defdev = NULL;
-            n = 0;
         }else{
-            keep_going = send_device(defdev, &guids[0], cb, user);
-            n = 1;
+            keep_going = send_device(defdev, persist_guid, cb, user);
         }
     }
 
@@ -515,8 +547,7 @@ HRESULT enumerate_mmdevices(EDataFlow flow, GUID **ret_guids,
         }
 
         if(device != defdev){
-            keep_going = send_device(device, &guids[n], cb, user);
-            ++n;
+            keep_going = send_device(device, persist_guid, cb, user);
         }
 
         IMMDevice_Release(device);
@@ -527,9 +558,6 @@ HRESULT enumerate_mmdevices(EDataFlow flow, GUID **ret_guids,
     IMMDeviceCollection_Release(coll);
 
     release_mmdevenum(devenum, init_hr);
-
-    /* Callbacks may enumerate recursively, so publish the array only after they finish. */
-    free(InterlockedExchangePointer((void **)ret_guids, guids));
 
     return keep_going ? S_OK : S_FALSE;
 }

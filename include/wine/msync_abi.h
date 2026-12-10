@@ -92,10 +92,37 @@ static_assert( MSYNC_MAX_INDEX <= (1u << 24) );
 /* One 16-byte slot per object:
  *   [0..1] type-specific payload; word [0] is always the readiness word
  *          (__ulock_wait2 parks on it, mach_message_pump re-checks it).
- *   [2]    alive flag (1 = live, 0 = free/destroyed).
+ *   [2]    packed (gen << 1) | alive: bit 0 is 1 while live and 0 once
+ *          destroyed/free; bits 1..31 hold a monotonic per-slot generation
+ *          bumped on every allocation so stale handles / late Mach REGISTER
+ *          messages never alias a reallocated object.
  *   [3]    registered multi-waiter count on the server's mach message pump. */
+static constexpr uint32_t MSYNC_ALIVE_BIT     = 1u;
+static constexpr uint32_t MSYNC_GEN_MASK      = 0x7fff'ffffu;
+static constexpr uint32_t MSYNC_REG_GEN_SHIFT = 20u;
+static constexpr uint32_t MSYNC_REG_GEN_MASK  = 0xffu;
+static constexpr uint32_t MSYNC_REG_MUTEX_BIT = 1u << 28;
+static_assert( (MSYNC_MAX_INDEX - 1u) < (1u << MSYNC_REG_GEN_SHIFT) );
+
 [[nodiscard]] static inline atomic_int *msync_shm_alive( void *shm )    { return (atomic_int *)shm + 2; }
 [[nodiscard]] static inline atomic_int *msync_shm_regcount( void *shm ) { return (atomic_int *)shm + 3; }
+
+[[nodiscard]] static inline bool msync_alive_is_live( uint32_t alive_gen )
+{
+    return (alive_gen & MSYNC_ALIVE_BIT) != 0;
+}
+
+[[nodiscard]] static inline uint32_t msync_alive_gen( uint32_t alive_gen )
+{
+    return alive_gen >> 1;
+}
+
+[[nodiscard]] static inline uint32_t msync_next_alive_gen( uint32_t prev_alive_gen )
+{
+    uint32_t next_gen = (msync_alive_gen( prev_alive_gen ) + 1u) & MSYNC_GEN_MASK;
+    if (!next_gen) next_gen = 1u;
+    return (next_gen << 1) | MSYNC_ALIVE_BIT;
+}
 
 struct msync_shm_map
 {
@@ -190,7 +217,7 @@ extern int __ulock_wake( uint32_t operation, void *addr, uint64_t wake_value );
 {
     __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, shm, 0 );
 
-    if (!atomic_load_explicit( msync_shm_regcount( shm ), memory_order_acquire ))
+    if (!atomic_load_explicit( msync_shm_regcount( shm ), memory_order_seq_cst ))
         return false;
 
     header->msgh_bits = MACH_MSGH_BITS_REMOTE( MACH_MSG_TYPE_COPY_SEND );

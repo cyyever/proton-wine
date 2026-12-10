@@ -2543,38 +2543,50 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
         if (!when) return NtYieldExecution();
 
 #ifdef __APPLE__
-        if (when < 0)
         {
-            ULONGLONG rel_100ns = (ULONGLONG)(-when);
-            if (rel_100ns <= 30 * (ULONGLONG)TICKSPERSEC)
-            {
-                static mach_timebase_info_data_t tb;
-                uint64_t ticks, deadline;
+            static mach_timebase_info_data_t mach_tb;
+            uint32_t denom = __atomic_load_n( &mach_tb.denom, __ATOMIC_ACQUIRE );
+            uint32_t numer;
 
-                if (!tb.denom) mach_timebase_info( &tb );
-                ticks = (uint64_t)(((__uint128_t)rel_100ns * 100 * tb.denom + tb.numer - 1) / tb.numer);
-                deadline = mach_absolute_time() + ticks;
-                while (mach_wait_until( deadline ) == KERN_ABORTED && mach_absolute_time() < deadline) {}
-                return STATUS_SUCCESS;
+            if (!denom)
+            {
+                mach_timebase_info_data_t local_tb = {0, 0};
+                mach_timebase_info( &local_tb );
+                __atomic_store_n( &mach_tb.numer, local_tb.numer, __ATOMIC_RELAXED );
+                __atomic_store_n( &mach_tb.denom, local_tb.denom, __ATOMIC_RELEASE );
+                numer = local_tb.numer;
+                denom = local_tb.denom;
             }
-            NtQuerySystemTime( &now );
-            when = now.QuadPart - when;
-        }
-        else
-        {
-            NtQuerySystemTime( &now );
-            diff = when - now.QuadPart;
-            if (diff <= 0) return STATUS_SUCCESS;
-            if (diff <= 30 * (timeout_t)TICKSPERSEC)
+            else
             {
-                static mach_timebase_info_data_t tb;
-                uint64_t ticks, deadline;
+                numer = __atomic_load_n( &mach_tb.numer, __ATOMIC_RELAXED );
+            }
 
-                if (!tb.denom) mach_timebase_info( &tb );
-                ticks = (uint64_t)(((__uint128_t)(ULONGLONG)diff * 100 * tb.denom + tb.numer - 1) / tb.numer);
-                deadline = mach_absolute_time() + ticks;
-                while (mach_wait_until( deadline ) == KERN_ABORTED && mach_absolute_time() < deadline) {}
-                return STATUS_SUCCESS;
+            if (when < 0)
+            {
+                ULONGLONG rel_100ns = (ULONGLONG)(-when);
+                if (rel_100ns <= 30 * (ULONGLONG)TICKSPERSEC && numer)
+                {
+                    uint64_t ticks = (uint64_t)(((__uint128_t)rel_100ns * 100 * denom + numer - 1) / numer);
+                    uint64_t deadline = mach_absolute_time() + ticks;
+                    while (mach_wait_until( deadline ) == KERN_ABORTED && mach_absolute_time() < deadline) {}
+                    return STATUS_SUCCESS;
+                }
+                NtQuerySystemTime( &now );
+                when = now.QuadPart - when;
+            }
+            else
+            {
+                NtQuerySystemTime( &now );
+                diff = when - now.QuadPart;
+                if (diff <= 0) return STATUS_SUCCESS;
+                if (diff <= 30 * (timeout_t)TICKSPERSEC && numer)
+                {
+                    uint64_t ticks = (uint64_t)(((__uint128_t)(ULONGLONG)diff * 100 * denom + numer - 1) / numer);
+                    uint64_t deadline = mach_absolute_time() + ticks;
+                    while (mach_wait_until( deadline ) == KERN_ABORTED && mach_absolute_time() < deadline) {}
+                    return STATUS_SUCCESS;
+                }
             }
         }
         goto do_select;

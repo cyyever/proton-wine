@@ -99,6 +99,7 @@ struct color_convert
     IPropertyStore IPropertyStore_iface;
     IUnknown *outer;
     LONG refcount;
+    CRITICAL_SECTION cs;
 
     IMFMediaType *input_type;
     MFT_INPUT_STREAM_INFO input_info;
@@ -238,6 +239,7 @@ static ULONG WINAPI unknown_Release(IUnknown *iface)
             IMFMediaType_Release(impl->input_type);
         if (impl->output_type)
             IMFMediaType_Release(impl->output_type);
+        DeleteCriticalSection(&impl->cs);
         free(impl);
     }
 
@@ -290,10 +292,9 @@ static HRESULT WINAPI transform_GetStreamIDs(IMFTransform *iface, DWORD input_si
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI transform_GetInputStreamInfo(IMFTransform *iface, DWORD id, MFT_INPUT_STREAM_INFO *info)
+static HRESULT transform_GetInputStreamInfo_locked(struct color_convert *impl, DWORD id,
+        MFT_INPUT_STREAM_INFO *info)
 {
-    struct color_convert *impl = impl_from_IMFTransform(iface);
-
     if (!impl->input_type || !impl->output_type)
     {
         memset(info, 0, sizeof(*info));
@@ -304,10 +305,20 @@ static HRESULT WINAPI transform_GetInputStreamInfo(IMFTransform *iface, DWORD id
     return S_OK;
 }
 
-static HRESULT WINAPI transform_GetOutputStreamInfo(IMFTransform *iface, DWORD id, MFT_OUTPUT_STREAM_INFO *info)
+static HRESULT WINAPI transform_GetInputStreamInfo(IMFTransform *iface, DWORD id, MFT_INPUT_STREAM_INFO *info)
 {
     struct color_convert *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
 
+    EnterCriticalSection(&impl->cs);
+    hr = transform_GetInputStreamInfo_locked(impl, id, info);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT transform_GetOutputStreamInfo_locked(struct color_convert *impl, DWORD id,
+        MFT_OUTPUT_STREAM_INFO *info)
+{
     if (!impl->input_type || !impl->output_type)
     {
         memset(info, 0, sizeof(*info));
@@ -316,6 +327,17 @@ static HRESULT WINAPI transform_GetOutputStreamInfo(IMFTransform *iface, DWORD i
 
     *info = impl->output_info;
     return S_OK;
+}
+
+static HRESULT WINAPI transform_GetOutputStreamInfo(IMFTransform *iface, DWORD id, MFT_OUTPUT_STREAM_INFO *info)
+{
+    struct color_convert *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = transform_GetOutputStreamInfo_locked(impl, id, info);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
 }
 
 static HRESULT WINAPI transform_GetAttributes(IMFTransform *iface, IMFAttributes **attributes)
@@ -390,16 +412,13 @@ static HRESULT WINAPI transform_GetOutputAvailableType(IMFTransform *iface, DWOR
     return create_available_video_type(output_types[index], type);
 }
 
-static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
+static HRESULT transform_SetInputType_locked(struct color_convert *impl, DWORD id, IMFMediaType *type, DWORD flags)
 {
-    struct color_convert *impl = impl_from_IMFTransform(iface);
     GUID major, subtype;
     UINT64 frame_size;
     UINT32 stride;
     HRESULT hr;
     ULONG i;
-
-    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
 
     if (!type)
     {
@@ -462,16 +481,26 @@ static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFM
     return hr;
 }
 
-static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
+static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
 {
     struct color_convert *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
+
+    EnterCriticalSection(&impl->cs);
+    hr = transform_SetInputType_locked(impl, id, type, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT transform_SetOutputType_locked(struct color_convert *impl, DWORD id, IMFMediaType *type, DWORD flags)
+{
     GUID major, subtype;
     UINT64 frame_size;
     UINT32 stride;
     HRESULT hr;
     ULONG i;
-
-    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
 
     if (!type)
     {
@@ -534,9 +563,21 @@ static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMF
     return hr;
 }
 
-static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
+static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
 {
     struct color_convert *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
+
+    EnterCriticalSection(&impl->cs);
+    hr = transform_SetOutputType_locked(impl, id, type, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT transform_GetInputCurrentType_locked(struct color_convert *impl, DWORD id, IMFMediaType **type)
+{
     HRESULT hr;
 
     if (id != 0)
@@ -550,9 +591,19 @@ static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD i
     return hr;
 }
 
-static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
+static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
 {
     struct color_convert *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = transform_GetInputCurrentType_locked(impl, id, type);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT transform_GetOutputCurrentType_locked(struct color_convert *impl, DWORD id, IMFMediaType **type)
+{
     HRESULT hr;
 
     if (id != 0)
@@ -566,23 +617,52 @@ static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD 
     return hr;
 }
 
-static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DWORD *flags)
+static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
 {
     struct color_convert *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
 
+    EnterCriticalSection(&impl->cs);
+    hr = transform_GetOutputCurrentType_locked(impl, id, type);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT transform_GetInputStatus_locked(struct color_convert *impl, DWORD id, DWORD *flags)
+{
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
     if (!impl->input_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
     *flags = impl->input_sample ? 0 : MFT_INPUT_STATUS_ACCEPT_DATA;
     return S_OK;
 }
 
-static HRESULT WINAPI transform_GetOutputStatus(IMFTransform *iface, DWORD *flags)
+static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DWORD *flags)
 {
     struct color_convert *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
 
+    EnterCriticalSection(&impl->cs);
+    hr = transform_GetInputStatus_locked(impl, id, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT transform_GetOutputStatus_locked(struct color_convert *impl, DWORD *flags)
+{
     if (!impl->output_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
     *flags = impl->input_sample ? MFT_OUTPUT_STATUS_SAMPLE_READY : 0;
     return S_OK;
+}
+
+static HRESULT WINAPI transform_GetOutputStatus(IMFTransform *iface, DWORD *flags)
+{
+    struct color_convert *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = transform_GetOutputStatus_locked(impl, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
 }
 
 static HRESULT WINAPI transform_SetOutputBounds(IMFTransform *iface, LONGLONG lower, LONGLONG upper)
@@ -601,18 +681,16 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
 
     TRACE("iface %p, message %#x, param %#Ix.\n", iface, message, param);
 
+    EnterCriticalSection(&impl->cs);
     if (message == MFT_MESSAGE_COMMAND_FLUSH)
         color_convert_clear_pending(impl);
+    LeaveCriticalSection(&impl->cs);
 
     return S_OK;
 }
 
-static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
+static HRESULT transform_ProcessInput_locked(struct color_convert *impl, DWORD id, IMFSample *sample, DWORD flags)
 {
-    struct color_convert *impl = impl_from_IMFTransform(iface);
-
-    TRACE("iface %p, id %#lx, sample %p, flags %#lx.\n", iface, id, sample, flags);
-
     if (id != 0)
         return MF_E_INVALIDSTREAMNUMBER;
     if (!impl->converter.handle)
@@ -627,10 +705,22 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
     return S_OK;
 }
 
-static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
-        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
 {
     struct color_convert *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %#lx, sample %p, flags %#lx.\n", iface, id, sample, flags);
+
+    EnterCriticalSection(&impl->cs);
+    hr = transform_ProcessInput_locked(impl, id, sample, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT transform_ProcessOutput_locked(struct color_convert *impl, DWORD flags, DWORD count,
+        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+{
     IMFMediaBuffer *src_buf = NULL, *dst_buf = NULL;
     BYTE *src_data = NULL, *dst_data = NULL;
     DWORD src_max = 0, src_len = 0, dst_max = 0;
@@ -639,8 +729,6 @@ static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, 
     DWORD sample_flags;
     NTSTATUS ntstatus;
     HRESULT hr;
-
-    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
 
     if (count != 1 || !samples || !status)
         return E_INVALIDARG;
@@ -697,6 +785,20 @@ done:
     if (dst_buf) IMFMediaBuffer_Release(dst_buf);
     if (src_buf) IMFMediaBuffer_Release(src_buf);
     IMFSample_Release(input_sample);
+    return hr;
+}
+
+static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
+        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+{
+    struct color_convert *impl = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
+
+    EnterCriticalSection(&impl->cs);
+    hr = transform_ProcessOutput_locked(impl, flags, count, samples, status);
+    LeaveCriticalSection(&impl->cs);
     return hr;
 }
 
@@ -840,9 +942,9 @@ static HRESULT WINAPI media_object_SetOutputType(IMediaObject *iface, DWORD inde
     return dmo_set_video_type(impl_from_IMediaObject(iface), TRUE, type, flags);
 }
 
-static HRESULT WINAPI media_object_GetInputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
+static HRESULT media_object_GetInputCurrentType_locked(struct color_convert *impl, DWORD index,
+        DMO_MEDIA_TYPE *type)
 {
-    struct color_convert *impl = impl_from_IMediaObject(iface);
     AM_MEDIA_TYPE *am_type;
     HRESULT hr;
 
@@ -856,9 +958,20 @@ static HRESULT WINAPI media_object_GetInputCurrentType(IMediaObject *iface, DWOR
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_GetOutputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
+static HRESULT WINAPI media_object_GetInputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
 {
     struct color_convert *impl = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = media_object_GetInputCurrentType_locked(impl, index, type);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT media_object_GetOutputCurrentType_locked(struct color_convert *impl, DWORD index,
+        DMO_MEDIA_TYPE *type)
+{
     AM_MEDIA_TYPE *am_type;
     HRESULT hr;
 
@@ -872,11 +985,20 @@ static HRESULT WINAPI media_object_GetOutputCurrentType(IMediaObject *iface, DWO
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_GetInputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size,
-        DWORD *lookahead, DWORD *alignment)
+static HRESULT WINAPI media_object_GetOutputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
 {
     struct color_convert *impl = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
+    EnterCriticalSection(&impl->cs);
+    hr = media_object_GetOutputCurrentType_locked(impl, index, type);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT media_object_GetInputSizeInfo_locked(struct color_convert *impl, DWORD index, DWORD *size,
+        DWORD *lookahead, DWORD *alignment)
+{
     if (index != 0) return DMO_E_INVALIDSTREAMINDEX;
     if (!impl->input_type || !impl->output_type) return DMO_E_TYPE_NOT_SET;
     if (size) *size = impl->input_info.cbSize;
@@ -885,15 +1007,37 @@ static HRESULT WINAPI media_object_GetInputSizeInfo(IMediaObject *iface, DWORD i
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_GetOutputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size, DWORD *alignment)
+static HRESULT WINAPI media_object_GetInputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size,
+        DWORD *lookahead, DWORD *alignment)
 {
     struct color_convert *impl = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
+    EnterCriticalSection(&impl->cs);
+    hr = media_object_GetInputSizeInfo_locked(impl, index, size, lookahead, alignment);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT media_object_GetOutputSizeInfo_locked(struct color_convert *impl, DWORD index, DWORD *size,
+        DWORD *alignment)
+{
     if (index != 0) return DMO_E_INVALIDSTREAMINDEX;
     if (!impl->input_type || !impl->output_type) return DMO_E_TYPE_NOT_SET;
     if (size) *size = impl->output_info.cbSize;
     if (alignment) *alignment = 1;
     return S_OK;
+}
+
+static HRESULT WINAPI media_object_GetOutputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size, DWORD *alignment)
+{
+    struct color_convert *impl = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = media_object_GetOutputSizeInfo_locked(impl, index, size, alignment);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
 }
 
 static HRESULT WINAPI media_object_GetInputMaxLatency(IMediaObject *iface, DWORD index, REFERENCE_TIME *latency)
@@ -908,7 +1052,11 @@ static HRESULT WINAPI media_object_SetInputMaxLatency(IMediaObject *iface, DWORD
 
 static HRESULT WINAPI media_object_Flush(IMediaObject *iface)
 {
-    color_convert_clear_pending(impl_from_IMediaObject(iface));
+    struct color_convert *impl = impl_from_IMediaObject(iface);
+
+    EnterCriticalSection(&impl->cs);
+    color_convert_clear_pending(impl);
+    LeaveCriticalSection(&impl->cs);
     return S_OK;
 }
 
@@ -928,10 +1076,8 @@ static HRESULT WINAPI media_object_FreeStreamingResources(IMediaObject *iface)
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_GetInputStatus(IMediaObject *iface, DWORD index, DWORD *flags)
+static HRESULT media_object_GetInputStatus_locked(struct color_convert *impl, DWORD index, DWORD *flags)
 {
-    struct color_convert *impl = impl_from_IMediaObject(iface);
-
     if (index != 0) return DMO_E_INVALIDSTREAMINDEX;
     if (!flags) return E_POINTER;
     if (!impl->input_type || !impl->output_type) return DMO_E_TYPE_NOT_SET;
@@ -939,11 +1085,20 @@ static HRESULT WINAPI media_object_GetInputStatus(IMediaObject *iface, DWORD ind
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_ProcessInput(IMediaObject *iface, DWORD index,
-        IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
+static HRESULT WINAPI media_object_GetInputStatus(IMediaObject *iface, DWORD index, DWORD *flags)
 {
     struct color_convert *impl = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
+    EnterCriticalSection(&impl->cs);
+    hr = media_object_GetInputStatus_locked(impl, index, flags);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT media_object_ProcessInput_locked(struct color_convert *impl, DWORD index,
+        IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
+{
     if (index != 0) return DMO_E_INVALIDSTREAMINDEX;
     if (!impl->converter.handle) return DMO_E_TYPE_NOT_SET;
     if (!buffer) return E_POINTER;
@@ -957,10 +1112,21 @@ static HRESULT WINAPI media_object_ProcessInput(IMediaObject *iface, DWORD index
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_ProcessOutput(IMediaObject *iface, DWORD flags, DWORD count,
-        DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+static HRESULT WINAPI media_object_ProcessInput(IMediaObject *iface, DWORD index,
+        IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
 {
     struct color_convert *impl = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = media_object_ProcessInput_locked(impl, index, buffer, flags, timestamp, timelength);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
+static HRESULT media_object_ProcessOutput_locked(struct color_convert *impl, DWORD flags, DWORD count,
+        DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+{
     BYTE *src_data = NULL, *dst_data = NULL;
     DWORD src_len = 0, dst_max = 0;
     IMediaBuffer *in_buf;
@@ -1012,8 +1178,26 @@ static HRESULT WINAPI media_object_ProcessOutput(IMediaObject *iface, DWORD flag
     return S_OK;
 }
 
+static HRESULT WINAPI media_object_ProcessOutput(IMediaObject *iface, DWORD flags, DWORD count,
+        DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+{
+    struct color_convert *impl = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    EnterCriticalSection(&impl->cs);
+    hr = media_object_ProcessOutput_locked(impl, flags, count, buffers, status);
+    LeaveCriticalSection(&impl->cs);
+    return hr;
+}
+
 static HRESULT WINAPI media_object_Lock(IMediaObject *iface, LONG lock)
 {
+    struct color_convert *impl = impl_from_IMediaObject(iface);
+
+    if (lock)
+        EnterCriticalSection(&impl->cs);
+    else
+        LeaveCriticalSection(&impl->cs);
     return S_OK;
 }
 
@@ -1163,6 +1347,7 @@ static HRESULT WINAPI color_converter_factory_CreateInstance(IClassFactory *ifac
     impl->IPropertyStore_iface.lpVtbl = &property_store_vtbl;
     impl->refcount = 1;
     impl->outer = outer ? outer : &impl->IUnknown_inner;
+    InitializeCriticalSection(&impl->cs);
     impl->input_info.cbAlignment = 1;
     impl->output_info.cbAlignment = 1;
 

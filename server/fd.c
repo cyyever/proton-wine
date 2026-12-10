@@ -751,7 +751,10 @@ static inline void main_loop_epoll(void)
         struct kevent ev;
         EV_SET( &ev, shm_rpc_get_doorbell_pset(), EVFILT_MACHPORT, EV_ADD | EV_ENABLE, 0, 0, (void *)(long)-1 );
         if (kevent( kqueue_fd, &ev, 1, NULL, 0, NULL ) == -1)
+        {
             fprintf( stderr, "wineserver: failed to add shm_rpc doorbell to kqueue: %s\n", strerror( errno ));
+            shm_rpc_disable_fallback();
+        }
     }
 #endif
 
@@ -1099,6 +1102,10 @@ void main_loop(void)
 
     main_loop_epoll();
     /* fall through to normal poll loop */
+#ifdef __APPLE__
+    if (shm_rpc_is_ready())
+        shm_rpc_disable_fallback();
+#endif
 
     while (active_users)
     {

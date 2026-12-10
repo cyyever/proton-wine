@@ -530,9 +530,12 @@ static HRESULT WINAPI parser_seeking_SetPositions(IMediaSeeking *iface,
 
     TRACE("pin %p, current %p (%#lx), stop %p (%#lx).\n", pin, current, current_flags, stop, stop_flags);
 
+    EnterCriticalSection(&filter->filter.filter_cs);
+
     if (!filter->streaming)
     {
         SourceSeekingImpl_SetPositions(iface, current, current_flags, stop, stop_flags);
+        LeaveCriticalSection(&filter->filter.filter_cs);
         return S_OK;
     }
 
@@ -541,7 +544,11 @@ static HRESULT WINAPI parser_seeking_SetPositions(IMediaSeeking *iface,
         for (i = 0; i < filter->source_count; ++i)
         {
             if (filter->sources[i]->pin.pin.peer)
+            {
                 IPin_BeginFlush(filter->sources[i]->pin.pin.peer);
+                if (filter->sources[i]->pin.pAllocator)
+                    IMemAllocator_Decommit(filter->sources[i]->pin.pAllocator);
+            }
         }
         if (filter->reader)
             IAsyncReader_BeginFlush(filter->reader);
@@ -571,19 +578,26 @@ static HRESULT WINAPI parser_seeking_SetPositions(IMediaSeeking *iface,
         for (i = 0; i < filter->source_count; ++i)
         {
             if (filter->sources[i]->pin.pin.peer)
+            {
                 IPin_EndFlush(filter->sources[i]->pin.pin.peer);
+                if (filter->sources[i]->pin.pAllocator)
+                    IMemAllocator_Commit(filter->sources[i]->pin.pAllocator);
+            }
         }
         if (filter->reader)
             IAsyncReader_EndFlush(filter->reader);
     }
 
-    LeaveCriticalSection(&filter->demux_cs);
-
+    /* Clear eos/flushing under demux_cs -> streaming_cs so parser_stream_thread
+     * cannot overwrite eos = true after a seek has already reset it. */
     EnterCriticalSection(&filter->streaming_cs);
     filter->eos = false;
     filter->flushing = false;
     WakeAllConditionVariable(&filter->flushing_cv);
     LeaveCriticalSection(&filter->streaming_cs);
+
+    LeaveCriticalSection(&filter->demux_cs);
+    LeaveCriticalSection(&filter->filter.filter_cs);
 
     return S_OK;
 }
@@ -910,16 +924,25 @@ static DWORD WINAPI parser_stream_thread(void *arg)
 
         if (status == STATUS_END_OF_FILE)
         {
-            for (i = 0; i < filter->source_count; ++i)
+            bool send_eos;
+
+            /* Consistent lock order: demux_cs -> streaming_cs. Skip EOS if a
+             * concurrent seek/stop already set flushing or cleared streaming. */
+            EnterCriticalSection(&filter->streaming_cs);
+            send_eos = filter->streaming && !filter->flushing;
+            if (send_eos)
+                filter->eos = true;
+            LeaveCriticalSection(&filter->streaming_cs);
+
+            if (send_eos)
             {
-                if (filter->sources[i]->pin.pin.peer)
-                    IPin_EndOfStream(filter->sources[i]->pin.pin.peer);
+                for (i = 0; i < filter->source_count; ++i)
+                {
+                    if (filter->sources[i]->pin.pin.peer)
+                        IPin_EndOfStream(filter->sources[i]->pin.pin.peer);
+                }
             }
             LeaveCriticalSection(&filter->demux_cs);
-
-            EnterCriticalSection(&filter->streaming_cs);
-            filter->eos = true;
-            LeaveCriticalSection(&filter->streaming_cs);
             continue;
         }
 
@@ -1055,7 +1078,9 @@ static void parser_sink_disconnect(struct strmbase_sink *iface)
     struct parser *filter = impl_from_strmbase_sink(iface);
 
     parser_remove_output_pins(filter);
+    EnterCriticalSection(&filter->demux_cs);
     winedmo_demuxer_destroy(&filter->demuxer);
+    LeaveCriticalSection(&filter->demux_cs);
     if (filter->reader)
     {
         IAsyncReader_Release(filter->reader);
@@ -1169,7 +1194,12 @@ static HRESULT parser_cleanup_stream(struct strmbase_filter *iface)
     for (i = 0; i < filter->source_count; ++i)
     {
         if (filter->sources[i]->pin.pin.peer)
+        {
             IPin_BeginFlush(filter->sources[i]->pin.pin.peer);
+            /* Decommit BEFORE joining stream_thread so a blocked GetBuffer() wakes up. */
+            if (filter->sources[i]->pin.pAllocator)
+                IMemAllocator_Decommit(filter->sources[i]->pin.pAllocator);
+        }
     }
     if (filter->reader)
         IAsyncReader_BeginFlush(filter->reader);
@@ -1190,11 +1220,7 @@ static HRESULT parser_cleanup_stream(struct strmbase_filter *iface)
     for (i = 0; i < filter->source_count; ++i)
     {
         if (filter->sources[i]->pin.pin.peer)
-        {
             IPin_EndFlush(filter->sources[i]->pin.pin.peer);
-            if (filter->sources[i]->pin.pAllocator)
-                IMemAllocator_Decommit(filter->sources[i]->pin.pAllocator);
-        }
     }
     if (filter->reader)
         IAsyncReader_EndFlush(filter->reader);
@@ -1235,7 +1261,9 @@ static HRESULT WINAPI stream_select_Count(IAMStreamSelect *iface, DWORD *count)
     struct parser *filter = impl_from_IAMStreamSelect(iface);
     if (!count)
         return E_POINTER;
+    EnterCriticalSection(&filter->filter.filter_cs);
     *count = filter->source_count;
+    LeaveCriticalSection(&filter->filter.filter_cs);
     return S_OK;
 }
 
@@ -1245,8 +1273,12 @@ static HRESULT WINAPI stream_select_Info(IAMStreamSelect *iface, LONG index, AM_
     struct parser *filter = impl_from_IAMStreamSelect(iface);
     struct parser_source *pin;
 
+    EnterCriticalSection(&filter->filter.filter_cs);
     if (index < 0 || (unsigned int)index >= filter->source_count)
+    {
+        LeaveCriticalSection(&filter->filter.filter_cs);
         return S_FALSE;
+    }
 
     pin = filter->sources[index];
 
@@ -1272,15 +1304,19 @@ static HRESULT WINAPI stream_select_Info(IAMStreamSelect *iface, LONG index, AM_
     if (unk)
         *unk = NULL;
 
+    LeaveCriticalSection(&filter->filter.filter_cs);
     return S_OK;
 }
 
 static HRESULT WINAPI stream_select_Enable(IAMStreamSelect *iface, LONG index, DWORD flags)
 {
     struct parser *filter = impl_from_IAMStreamSelect(iface);
-    if (index < 0 || (unsigned int)index >= filter->source_count)
-        return E_INVALIDARG;
-    return S_OK;
+    HRESULT hr;
+
+    EnterCriticalSection(&filter->filter.filter_cs);
+    hr = (index < 0 || (unsigned int)index >= filter->source_count) ? E_INVALIDARG : S_OK;
+    LeaveCriticalSection(&filter->filter.filter_cs);
+    return hr;
 }
 
 static const IAMStreamSelectVtbl stream_select_vtbl =

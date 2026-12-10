@@ -302,6 +302,7 @@ extern void start_watchdog(void);
 extern void stop_watchdog(void);
 extern int watchdog_triggered(void);
 extern void init_signals(void);
+extern void disable_signals(void);
 
 /* atom functions */
 

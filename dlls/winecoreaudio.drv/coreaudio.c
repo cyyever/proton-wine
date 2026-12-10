@@ -101,8 +101,10 @@ struct coreaudio_stream
     AUDCLNT_SHAREMODE share;
     HANDLE event;
 
-    BOOL playing, please_quit, unit_started;
+    BOOL playing, unit_started;
+    _Atomic BOOL please_quit;
     BOOL follow_default, invalidated, alive_listener_added;
+    struct coreaudio_stream *alive_next;
     semaphore_t cb_sem;
     BOOL cb_sem_valid, cb_pending;
     UINT32 cb_frames_accum;
@@ -535,21 +537,20 @@ struct ca_thread_wg_tls
 
 static constexpr uint8_t CA_WG_MAX_ATTEMPTS = 4;
 
+static mach_timebase_info_data_t ca_timebase;
+
 /* Promote a dedicated audio thread into XNU's real-time deadline band (PRI 97R)
  * so os_workgroup_join() places it inside CoreAudio HAL's RT AudioWorkgroup
  * instead of competing with game/compiler threads in timeshare QoS. */
 static void ca_promote_thread_realtime(REFERENCE_TIME period_100ns)
 {
-    static mach_timebase_info_data_t tb;
     thread_time_constraint_policy_data_t pol = {};
     uint64_t period_ns = period_100ns > 0 ? (uint64_t)period_100ns * 100ULL : 10'000'000ULL;
 
     if (period_ns <  2'000'000ULL) period_ns =  2'000'000ULL;
     if (period_ns > 25'000'000ULL) period_ns = 25'000'000ULL;
 
-    if (!tb.denom)
-        mach_timebase_info(&tb);
-    if (!tb.denom || !tb.numer)
+    if (!ca_timebase.denom || !ca_timebase.numer)
         return;
 
     uint64_t comp_ns  = period_ns / 4;          /* 2.5 ms @ 10 ms period */
@@ -557,9 +558,9 @@ static void ca_promote_thread_realtime(REFERENCE_TIME period_100ns)
     if (comp_ns < 1'000'000ULL) comp_ns = 1'000'000ULL;
     if (const_ns <= comp_ns)    const_ns = comp_ns + 1'000'000ULL;
 
-    pol.period      = (uint32_t)(((__uint128_t)period_ns * tb.denom) / tb.numer);
-    pol.computation = (uint32_t)(((__uint128_t)comp_ns   * tb.denom) / tb.numer);
-    pol.constraint  = (uint32_t)(((__uint128_t)const_ns  * tb.denom) / tb.numer);
+    pol.period      = (uint32_t)(((__uint128_t)period_ns * ca_timebase.denom) / ca_timebase.numer);
+    pol.computation = (uint32_t)(((__uint128_t)comp_ns   * ca_timebase.denom) / ca_timebase.numer);
+    pol.constraint  = (uint32_t)(((__uint128_t)const_ns  * ca_timebase.denom) / ca_timebase.numer);
     pol.preemptible = 1;
 
     thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
@@ -583,6 +584,7 @@ static void ca_thread_wg_destructor(void *ptr)
 
 static void ca_thread_wg_init_key(void)
 {
+    mach_timebase_info(&ca_timebase);
     pthread_key_create(&ca_thread_wg_key, ca_thread_wg_destructor);
 }
 
@@ -710,28 +712,74 @@ static UINT32 ca_query_hal_buffer_frames(AudioDeviceID dev_id, EDataFlow flow, D
     return (UINT32)muldiv((int)hal_frames, (int)stream_rate, (int)(dev_rate + 0.5));
 }
 
+/* Registry of streams with an active ca_device_alive_cb listener.
+ * AudioObjectRemovePropertyListener() does not wait for already-queued HAL
+ * callbacks, so ca_alive_list_lock serializes callback dereference +
+ * semaphore_signal against unix_release_stream's semaphore_destroy + free.
+ * Lock order: ca_alive_list_lock -> stream->lock (never reversed). */
+static os_unfair_lock ca_alive_list_lock = OS_UNFAIR_LOCK_INIT;
+static struct coreaudio_stream *ca_alive_list;
+
+static void ca_alive_list_add(struct coreaudio_stream *stream)
+{
+    os_unfair_lock_lock(&ca_alive_list_lock);
+    stream->alive_next = ca_alive_list;
+    ca_alive_list = stream;
+    os_unfair_lock_unlock(&ca_alive_list_lock);
+}
+
+static void ca_alive_list_remove(struct coreaudio_stream *stream)
+{
+    os_unfair_lock_lock(&ca_alive_list_lock);
+    for (struct coreaudio_stream **pp = &ca_alive_list; *pp; pp = &(*pp)->alive_next)
+    {
+        if (*pp == stream)
+        {
+            *pp = stream->alive_next;
+            stream->alive_next = nullptr;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&ca_alive_list_lock);
+}
+
 /* Native CoreAudio dispatch callback: MUST NOT call Wine Nt* syscalls. */
 static OSStatus ca_device_alive_cb(AudioObjectID obj, UInt32,
         const AudioObjectPropertyAddress *, void *user)
 {
-    auto stream = (struct coreaudio_stream *)user;
     UInt32 alive = 1, size = sizeof(alive);
     auto sc = AudioObjectGetPropertyData(obj, &ca_device_alive_addr, 0, nullptr, &size, &alive);
 
     if (sc != noErr || !alive)
     {
-        bool wake = false;
-        os_unfair_lock_lock(&stream->lock);
-        stream->invalidated = TRUE;
-        stream->playing = FALSE;
-        if (stream->cb_sem_valid && !stream->cb_pending)
+        os_unfair_lock_lock(&ca_alive_list_lock);
+        struct coreaudio_stream *found = nullptr;
+        for (struct coreaudio_stream *it = ca_alive_list; it; it = it->alive_next)
         {
-            stream->cb_pending = TRUE;
-            wake = true;
+            if (it == user)
+            {
+                found = it;
+                break;
+            }
         }
-        os_unfair_lock_unlock(&stream->lock);
-        if (wake)
-            semaphore_signal(stream->cb_sem);
+        if (found)
+        {
+            bool wake = false;
+            semaphore_t cb_sem = MACH_PORT_NULL;
+            os_unfair_lock_lock(&found->lock);
+            found->invalidated = TRUE;
+            found->playing = FALSE;
+            if (found->cb_sem_valid && !found->cb_pending)
+            {
+                found->cb_pending = TRUE;
+                cb_sem = found->cb_sem;
+                wake = true;
+            }
+            os_unfair_lock_unlock(&found->lock);
+            if (wake)
+                semaphore_signal(cb_sem);
+        }
+        os_unfair_lock_unlock(&ca_alive_list_lock);
     }
     return noErr;
 }
@@ -1275,16 +1323,21 @@ static NTSTATUS unix_create_stream(void *args)
     }
 
     if(!stream->follow_default && stream->dev_id != kAudioObjectUnknown){
+        ca_alive_list_add(stream);
         if(AudioObjectAddPropertyListener(stream->dev_id, &ca_device_alive_addr, ca_device_alive_cb, stream) == noErr)
             stream->alive_listener_added = TRUE;
+        else
+            ca_alive_list_remove(stream);
     }
 
     params->result = S_OK;
 
 end:
     if(FAILED(params->result)){
-        if(stream->alive_listener_added)
+        if(stream->alive_listener_added){
             AudioObjectRemovePropertyListener(stream->dev_id, &ca_device_alive_addr, ca_device_alive_cb, stream);
+            ca_alive_list_remove(stream);
+        }
         if(stream->converter) AudioConverterDispose(stream->converter);
         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
         if(stream->cb_sem_valid) semaphore_destroy(mach_task_self(), stream->cb_sem);
@@ -1313,8 +1366,10 @@ static NTSTATUS unix_release_stream( void *args )
         NtClose(params->timer_thread);
     }
 
-    if(stream->alive_listener_added)
+    if(stream->alive_listener_added){
         AudioObjectRemovePropertyListener(stream->dev_id, &ca_device_alive_addr, ca_device_alive_cb, stream);
+        ca_alive_list_remove(stream);
+    }
 
     pthread_mutex_lock(&stream->unit_lock);
     if(stream->unit){
@@ -1858,6 +1913,10 @@ static NTSTATUS unix_get_latency(void *args)
     struct get_latency_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
     AudioDeviceID dev_id;
+    BOOL follow_default;
+    EDataFlow flow;
+    DWORD sample_rate;
+    REFERENCE_TIME period;
     UInt32 latency, stream_latency, size;
     AudioObjectPropertyAddress addr;
     OSStatus sc;
@@ -1871,12 +1930,21 @@ static NTSTATUS unix_get_latency(void *args)
     }
 
     dev_id = stream->dev_id;
-    if(stream->follow_default){
+    follow_default = stream->follow_default;
+    flow = stream->flow;
+    sample_rate = stream->fmt->nSamplesPerSec;
+    period = stream->period;
+
+    /* Drop real-time stream->lock before synchronous CoreAudio HAL IPC so
+     * RT IOProc callbacks never block on coreaudiod or invert HAL lock order. */
+    os_unfair_lock_unlock(&stream->lock);
+
+    if(follow_default){
         AudioDeviceID live_def = get_default_device(eRender);
         if(live_def != kAudioObjectUnknown) dev_id = live_def;
     }
 
-    addr.mScope = get_scope(stream->flow);
+    addr.mScope = get_scope(flow);
     addr.mSelector = kAudioDevicePropertyLatency;
     addr.mElement = 0;
 
@@ -1884,23 +1952,19 @@ static NTSTATUS unix_get_latency(void *args)
     sc = AudioObjectGetPropertyData(dev_id, &addr, 0, NULL, &size, &latency);
     if(sc != noErr){
         WARN("Couldn't get _Latency property: %x\n", (int)sc);
-        os_unfair_lock_unlock(&stream->lock);
         params->result = osstatus_to_hresult(sc);
         return STATUS_SUCCESS;
     }
 
-    params->result = ca_get_max_stream_latency(dev_id, stream->flow, &stream_latency);
-    if(FAILED(params->result)){
-        os_unfair_lock_unlock(&stream->lock);
+    params->result = ca_get_max_stream_latency(dev_id, flow, &stream_latency);
+    if(FAILED(params->result))
         return STATUS_SUCCESS;
-    }
 
     latency += stream_latency;
     /* pretend we process audio in Period chunks, so max latency includes
      * the period time */
-    *params->latency = muldiv(latency, 10000000, stream->fmt->nSamplesPerSec) + stream->period;
+    *params->latency = muldiv(latency, 10000000, sample_rate) + period;
 
-    os_unfair_lock_unlock(&stream->lock);
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -2452,12 +2516,13 @@ static NTSTATUS unix_is_started(void *args)
 {
     struct is_started_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+    BOOL playing;
 
-    if(stream->playing)
-        params->result = S_OK;
-    else
-        params->result = S_FALSE;
+    os_unfair_lock_lock(&stream->lock);
+    playing = stream->playing;
+    os_unfair_lock_unlock(&stream->lock);
 
+    params->result = playing ? S_OK : S_FALSE;
     return STATUS_SUCCESS;
 }
 

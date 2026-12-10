@@ -134,10 +134,10 @@ static HRESULT DSPROPERTY_WaveDeviceMappingW(
     search.found_guid = &ppd->DeviceId;
 
     if (ppd->DataFlow == DIRECTSOUNDDEVICE_DATAFLOW_RENDER)
-        hr = enumerate_mmdevices(eRender, &DSOUND_renderer_guids,
+        hr = enumerate_mmdevices(eRender, NULL,
                 search_callback, &search);
     else if (ppd->DataFlow == DIRECTSOUNDDEVICE_DATAFLOW_CAPTURE)
-        hr = enumerate_mmdevices(eCapture, &DSOUND_capture_guids,
+        hr = enumerate_mmdevices(eCapture, NULL,
                 search_callback, &search);
     else
         return DSERR_INVALIDPARAM;
@@ -327,13 +327,13 @@ static HRESULT DSPROPERTY_EnumerateW(LPVOID pd, ULONG size, PULONG out_size)
         return E_INVALIDARG;
 
     ctx.flow = eRender;
-    hr = enumerate_mmdevices(eRender, &DSOUND_renderer_guids, enum_callback, &ctx);
+    hr = enumerate_mmdevices(eRender, NULL, enum_callback, &ctx);
 
     if (hr == S_OK)
     {
         ctx.flow = eCapture;
         ctx.id = 0;
-        hr = enumerate_mmdevices(eCapture, &DSOUND_capture_guids, enum_callback, &ctx);
+        hr = enumerate_mmdevices(eCapture, NULL, enum_callback, &ctx);
     }
 
     return SUCCEEDED(hr) ? DS_OK : hr;

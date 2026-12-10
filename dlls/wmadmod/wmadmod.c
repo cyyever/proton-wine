@@ -72,6 +72,7 @@ struct wma_decoder
     IPropertyBag IPropertyBag_iface;
     IUnknown *outer;
     LONG refcount;
+    CRITICAL_SECTION cs;
 
     DMO_MEDIA_TYPE input_type;
     DMO_MEDIA_TYPE output_type;
@@ -206,6 +207,7 @@ static ULONG WINAPI unknown_Release(IUnknown *iface)
         winedmo_audio_decoder_destroy(&decoder->decoder);
         MoFreeMediaType(&decoder->input_type);
         MoFreeMediaType(&decoder->output_type);
+        DeleteCriticalSection(&decoder->cs);
         free(decoder);
     }
 
@@ -266,12 +268,9 @@ static HRESULT WINAPI transform_GetStreamIDs(IMFTransform *iface, DWORD input_si
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI transform_GetInputStreamInfo(IMFTransform *iface, DWORD id, MFT_INPUT_STREAM_INFO *info)
+static HRESULT transform_GetInputStreamInfo_locked(struct wma_decoder *decoder, DWORD id,
+        MFT_INPUT_STREAM_INFO *info)
 {
-    struct wma_decoder *decoder = impl_from_IMFTransform(iface);
-
-    TRACE("iface %p, id %lu, info %p.\n", iface, id, info);
-
     if (IsEqualGUID(&decoder->input_type.majortype, &GUID_NULL)
             || IsEqualGUID(&decoder->output_type.majortype, &GUID_NULL))
     {
@@ -287,12 +286,22 @@ static HRESULT WINAPI transform_GetInputStreamInfo(IMFTransform *iface, DWORD id
     return S_OK;
 }
 
-static HRESULT WINAPI transform_GetOutputStreamInfo(IMFTransform *iface, DWORD id, MFT_OUTPUT_STREAM_INFO *info)
+static HRESULT WINAPI transform_GetInputStreamInfo(IMFTransform *iface, DWORD id, MFT_INPUT_STREAM_INFO *info)
 {
     struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
 
     TRACE("iface %p, id %lu, info %p.\n", iface, id, info);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetInputStreamInfo_locked(decoder, id, info);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_GetOutputStreamInfo_locked(struct wma_decoder *decoder, DWORD id,
+        MFT_OUTPUT_STREAM_INFO *info)
+{
     if (IsEqualGUID(&decoder->input_type.majortype, &GUID_NULL)
             || IsEqualGUID(&decoder->output_type.majortype, &GUID_NULL))
     {
@@ -304,6 +313,19 @@ static HRESULT WINAPI transform_GetOutputStreamInfo(IMFTransform *iface, DWORD i
     info->cbSize = decoder->output_buf_size;
     info->cbAlignment = 1;
     return S_OK;
+}
+
+static HRESULT WINAPI transform_GetOutputStreamInfo(IMFTransform *iface, DWORD id, MFT_OUTPUT_STREAM_INFO *info)
+{
+    struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %lu, info %p.\n", iface, id, info);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetOutputStreamInfo_locked(decoder, id, info);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static HRESULT WINAPI transform_GetAttributes(IMFTransform *iface, IMFAttributes **attributes)
@@ -343,17 +365,14 @@ static HRESULT WINAPI transform_GetInputAvailableType(IMFTransform *iface, DWORD
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI transform_GetOutputAvailableType(IMFTransform *iface, DWORD id, DWORD index,
+static HRESULT transform_GetOutputAvailableType_locked(struct wma_decoder *decoder, DWORD id, DWORD index,
         IMFMediaType **type)
 {
     UINT32 sample_size, block_alignment;
-    struct wma_decoder *decoder = impl_from_IMFTransform(iface);
     IMFMediaType *media_type;
     const GUID *output_type;
     WAVEFORMATEX *wfx;
     HRESULT hr;
-
-    TRACE("iface %p, id %lu, index %lu, type %p.\n", iface, id, index, type);
 
     if (IsEqualGUID(&decoder->input_type.majortype, &GUID_NULL))
         return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -413,16 +432,27 @@ done:
     return hr;
 }
 
-static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
+static HRESULT WINAPI transform_GetOutputAvailableType(IMFTransform *iface, DWORD id, DWORD index,
+        IMFMediaType **type)
 {
     struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %lu, index %lu, type %p.\n", iface, id, index, type);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetOutputAvailableType_locked(decoder, id, index, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_SetInputType_locked(struct wma_decoder *decoder, DWORD id, IMFMediaType *type, DWORD flags)
+{
     MF_ATTRIBUTE_TYPE item_type;
     UINT32 block_alignment;
     GUID major, subtype;
     HRESULT hr;
     ULONG i;
-
-    TRACE("iface %p, id %lu, type %p, flags %#lx.\n", iface, id, type, flags);
 
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
@@ -478,16 +508,26 @@ static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFM
     return hr;
 }
 
-static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
+static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
 {
     struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %lu, type %p, flags %#lx.\n", iface, id, type, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_SetInputType_locked(decoder, id, type, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_SetOutputType_locked(struct wma_decoder *decoder, DWORD id, IMFMediaType *type, DWORD flags)
+{
     UINT32 channel_count, block_alignment;
     MF_ATTRIBUTE_TYPE item_type;
     GUID major, subtype;
     HRESULT hr;
     ULONG i;
-
-    TRACE("iface %p, id %lu, type %p, flags %#lx.\n", iface, id, type, flags);
 
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
@@ -554,12 +594,21 @@ failed:
     return hr;
 }
 
-static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
+static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
 {
     struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, id %lu, type %p.\n", iface, id, type);
+    TRACE("iface %p, id %lu, type %p, flags %#lx.\n", iface, id, type, flags);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_SetOutputType_locked(decoder, id, type, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_GetInputCurrentType_locked(struct wma_decoder *decoder, DWORD id, IMFMediaType **type)
+{
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
     if (IsEqualGUID(&decoder->input_type.majortype, &GUID_NULL))
@@ -568,12 +617,21 @@ static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD i
     return MFCreateMediaTypeFromRepresentation(AM_MEDIA_TYPE_REPRESENTATION, &decoder->input_type, type);
 }
 
-static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
+static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
 {
     struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
 
     TRACE("iface %p, id %lu, type %p.\n", iface, id, type);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetInputCurrentType_locked(decoder, id, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_GetOutputCurrentType_locked(struct wma_decoder *decoder, DWORD id, IMFMediaType **type)
+{
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
     if (IsEqualGUID(&decoder->output_type.majortype, &GUID_NULL))
@@ -582,12 +640,21 @@ static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD 
     return MFCreateMediaTypeFromRepresentation(AM_MEDIA_TYPE_REPRESENTATION, &decoder->output_type, type);
 }
 
-static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DWORD *flags)
+static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
 {
     struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, id %lu, flags %p.\n", iface, id, flags);
+    TRACE("iface %p, id %lu, type %p.\n", iface, id, type);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetOutputCurrentType_locked(decoder, id, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_GetInputStatus_locked(struct wma_decoder *decoder, DWORD id, DWORD *flags)
+{
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
     if (!decoder->decoder.handle)
@@ -595,6 +662,19 @@ static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DW
 
     *flags = MFT_INPUT_STATUS_ACCEPT_DATA;
     return S_OK;
+}
+
+static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DWORD *flags)
+{
+    struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %lu, flags %p.\n", iface, id, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_GetInputStatus_locked(decoder, id, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static HRESULT WINAPI transform_GetOutputStatus(IMFTransform *iface, DWORD *flags)
@@ -615,12 +695,9 @@ static HRESULT WINAPI transform_ProcessEvent(IMFTransform *iface, DWORD id, IMFM
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
+static HRESULT transform_ProcessMessage_locked(struct wma_decoder *decoder, MFT_MESSAGE_TYPE message,
+        ULONG_PTR param)
 {
-    struct wma_decoder *decoder = impl_from_IMFTransform(iface);
-
-    TRACE("iface %p, message %#x, param %p.\n", iface, message, (void *)param);
-
     if (!decoder->decoder.handle)
         return MF_E_TRANSFORM_TYPE_NOT_SET;
 
@@ -644,9 +721,21 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
     }
 }
 
-static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
+static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
 {
     struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, message %#x, param %p.\n", iface, message, (void *)param);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_ProcessMessage_locked(decoder, message, param);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_ProcessInput_locked(struct wma_decoder *decoder, DWORD id, IMFSample *sample, DWORD flags)
+{
     struct winedmo_decoder_packet pkt = {0};
     MFT_INPUT_STREAM_INFO info;
     IMFMediaBuffer *buffer = NULL;
@@ -657,8 +746,6 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
     NTSTATUS status;
     HRESULT hr;
 
-    TRACE("iface %p, id %lu, sample %p, flags %#lx.\n", iface, id, sample, flags);
-
     if (id)
         return MF_E_INVALIDSTREAMNUMBER;
     if (!decoder->decoder.handle)
@@ -666,7 +753,7 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
     if (!sample)
         return E_POINTER;
 
-    if (FAILED(hr = IMFTransform_GetInputStreamInfo(iface, 0, &info))
+    if (FAILED(hr = transform_GetInputStreamInfo_locked(decoder, 0, &info))
             || FAILED(hr = IMFSample_GetTotalLength(sample, &total_length)))
         return hr;
 
@@ -702,18 +789,28 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
     return status ? E_FAIL : S_OK;
 }
 
-static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
-        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
 {
     struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, id %lu, sample %p, flags %#lx.\n", iface, id, sample, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_ProcessInput_locked(decoder, id, sample, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT transform_ProcessOutput_locked(struct wma_decoder *decoder, DWORD flags, DWORD count,
+        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+{
     struct winedmo_decoder_output_info info = {0};
     IMFMediaBuffer *buffer = NULL;
     BYTE *data = NULL;
     DWORD max_len = 0;
     NTSTATUS ntstatus;
     HRESULT hr;
-
-    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
 
     if (count != 1)
         return E_INVALIDARG;
@@ -773,6 +870,20 @@ static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, 
         samples->dwStatus |= MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
 
     return S_OK;
+}
+
+static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
+        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
+{
+    struct wma_decoder *decoder = impl_from_IMFTransform(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = transform_ProcessOutput_locked(decoder, flags, count, samples, status);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static const IMFTransformVtbl transform_vtbl =
@@ -879,15 +990,12 @@ static HRESULT WINAPI media_object_GetInputType(IMediaObject *iface, DWORD index
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_GetOutputType(IMediaObject *iface, DWORD index, DWORD type_index,
+static HRESULT media_object_GetOutputType_locked(struct wma_decoder *decoder, DWORD index, DWORD type_index,
         DMO_MEDIA_TYPE *type)
 {
-    struct wma_decoder *decoder = impl_from_IMediaObject(iface);
     UINT32 depth = 16, channels, rate;
     IMFMediaType *media_type;
     HRESULT hr;
-
-    TRACE("iface %p, index %lu, type_index %lu, type %p.\n", iface, index, type_index, type);
 
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
@@ -932,13 +1040,23 @@ static HRESULT WINAPI media_object_GetOutputType(IMediaObject *iface, DWORD inde
     return hr;
 }
 
-static HRESULT WINAPI media_object_SetInputType(IMediaObject *iface, DWORD index,
-        const DMO_MEDIA_TYPE *type, DWORD flags)
+static HRESULT WINAPI media_object_GetOutputType(IMediaObject *iface, DWORD index, DWORD type_index,
+        DMO_MEDIA_TYPE *type)
 {
     struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, index %lu, type %p, flags %#lx.\n", iface, index, type, flags);
+    TRACE("iface %p, index %lu, type_index %lu, type %p.\n", iface, index, type_index, type);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_GetOutputType_locked(decoder, index, type_index, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_SetInputType_locked(struct wma_decoder *decoder, DWORD index,
+        const DMO_MEDIA_TYPE *type, DWORD flags)
+{
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
 
@@ -971,15 +1089,26 @@ static HRESULT WINAPI media_object_SetInputType(IMediaObject *iface, DWORD index
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_SetOutputType(IMediaObject *iface, DWORD index,
+static HRESULT WINAPI media_object_SetInputType(IMediaObject *iface, DWORD index,
         const DMO_MEDIA_TYPE *type, DWORD flags)
 {
     struct wma_decoder *decoder = impl_from_IMediaObject(iface);
-    struct winedmo_decoder new_decoder = {0};
-    unsigned int i;
     HRESULT hr;
 
     TRACE("iface %p, index %lu, type %p, flags %#lx.\n", iface, index, type, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_SetInputType_locked(decoder, index, type, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_SetOutputType_locked(struct wma_decoder *decoder, DWORD index,
+        const DMO_MEDIA_TYPE *type, DWORD flags)
+{
+    struct winedmo_decoder new_decoder = {0};
+    unsigned int i;
+    HRESULT hr;
 
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
@@ -1037,12 +1166,22 @@ static HRESULT WINAPI media_object_SetOutputType(IMediaObject *iface, DWORD inde
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_GetInputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
+static HRESULT WINAPI media_object_SetOutputType(IMediaObject *iface, DWORD index,
+        const DMO_MEDIA_TYPE *type, DWORD flags)
 {
     struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, index %lu, type %p.\n", iface, index, type);
+    TRACE("iface %p, index %lu, type %p, flags %#lx.\n", iface, index, type, flags);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_SetOutputType_locked(decoder, index, type, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_GetInputCurrentType_locked(struct wma_decoder *decoder, DWORD index, DMO_MEDIA_TYPE *type)
+{
     if (index)
         return DMO_E_INVALIDSTREAMINDEX;
     if (IsEqualGUID(&decoder->input_type.majortype, &GUID_NULL))
@@ -1052,12 +1191,21 @@ static HRESULT WINAPI media_object_GetInputCurrentType(IMediaObject *iface, DWOR
     return MoCopyMediaType(type, &decoder->input_type);
 }
 
-static HRESULT WINAPI media_object_GetOutputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
+static HRESULT WINAPI media_object_GetInputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
 {
     struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
     TRACE("iface %p, index %lu, type %p.\n", iface, index, type);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_GetInputCurrentType_locked(decoder, index, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_GetOutputCurrentType_locked(struct wma_decoder *decoder, DWORD index, DMO_MEDIA_TYPE *type)
+{
     if (index)
         return DMO_E_INVALIDSTREAMINDEX;
     if (IsEqualGUID(&decoder->output_type.majortype, &GUID_NULL))
@@ -1067,14 +1215,22 @@ static HRESULT WINAPI media_object_GetOutputCurrentType(IMediaObject *iface, DWO
     return MoCopyMediaType(type, &decoder->output_type);
 }
 
-static HRESULT WINAPI media_object_GetInputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size,
-        DWORD *lookahead, DWORD *alignment)
+static HRESULT WINAPI media_object_GetOutputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
 {
     struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, index %lu, size %p, lookahead %p, alignment %p.\n", iface, index, size,
-            lookahead, alignment);
+    TRACE("iface %p, index %lu, type %p.\n", iface, index, type);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_GetOutputCurrentType_locked(decoder, index, type);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_GetInputSizeInfo_locked(struct wma_decoder *decoder, DWORD index, DWORD *size,
+        DWORD *lookahead, DWORD *alignment)
+{
     if (!size || !lookahead || !alignment)
         return E_POINTER;
     if (index > 0)
@@ -1088,12 +1244,24 @@ static HRESULT WINAPI media_object_GetInputSizeInfo(IMediaObject *iface, DWORD i
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_GetOutputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size, DWORD *alignment)
+static HRESULT WINAPI media_object_GetInputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size,
+        DWORD *lookahead, DWORD *alignment)
 {
     struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, index %lu, size %p, alignment %p.\n", iface, index, size, alignment);
+    TRACE("iface %p, index %lu, size %p, lookahead %p, alignment %p.\n", iface, index, size,
+            lookahead, alignment);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_GetInputSizeInfo_locked(decoder, index, size, lookahead, alignment);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_GetOutputSizeInfo_locked(struct wma_decoder *decoder, DWORD index, DWORD *size,
+        DWORD *alignment)
+{
     if (!size || !alignment)
         return E_POINTER;
     if (index > 0)
@@ -1105,6 +1273,19 @@ static HRESULT WINAPI media_object_GetOutputSizeInfo(IMediaObject *iface, DWORD 
     *alignment = 1;
 
     return S_OK;
+}
+
+static HRESULT WINAPI media_object_GetOutputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size, DWORD *alignment)
+{
+    struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu, size %p, alignment %p.\n", iface, index, size, alignment);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_GetOutputSizeInfo_locked(decoder, index, size, alignment);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static HRESULT WINAPI media_object_GetInputMaxLatency(IMediaObject *iface, DWORD index, REFERENCE_TIME *latency)
@@ -1119,24 +1300,29 @@ static HRESULT WINAPI media_object_SetInputMaxLatency(IMediaObject *iface, DWORD
     return E_NOTIMPL;
 }
 
-static HRESULT WINAPI media_object_Flush(IMediaObject *iface)
+static HRESULT media_object_Flush_locked(struct wma_decoder *decoder)
 {
-    struct wma_decoder *decoder = impl_from_IMediaObject(iface);
-
-    TRACE("iface %p.\n", iface);
-
     if (!decoder->decoder.handle)
         return DMO_E_TYPE_NOT_SET;
 
     return winedmo_audio_decoder_flush(decoder->decoder) ? E_FAIL : S_OK;
 }
 
-static HRESULT WINAPI media_object_Discontinuity(IMediaObject *iface, DWORD index)
+static HRESULT WINAPI media_object_Flush(IMediaObject *iface)
 {
     struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
 
-    TRACE("iface %p, index %lu.\n", iface, index);
+    TRACE("iface %p.\n", iface);
 
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_Flush_locked(decoder);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_Discontinuity_locked(struct wma_decoder *decoder, DWORD index)
+{
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
 
@@ -1144,6 +1330,19 @@ static HRESULT WINAPI media_object_Discontinuity(IMediaObject *iface, DWORD inde
         winedmo_audio_decoder_drain(decoder->decoder);
 
     return S_OK;
+}
+
+static HRESULT WINAPI media_object_Discontinuity(IMediaObject *iface, DWORD index)
+{
+    struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu.\n", iface, index);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_Discontinuity_locked(decoder, index);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
 }
 
 static HRESULT WINAPI media_object_AllocateStreamingResources(IMediaObject *iface)
@@ -1158,12 +1357,8 @@ static HRESULT WINAPI media_object_FreeStreamingResources(IMediaObject *iface)
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_GetInputStatus(IMediaObject *iface, DWORD index, DWORD *flags)
+static HRESULT media_object_GetInputStatus_locked(struct wma_decoder *decoder, DWORD index, DWORD *flags)
 {
-    struct wma_decoder *decoder = impl_from_IMediaObject(iface);
-
-    TRACE("iface %p, index %lu, flags %p.\n", iface, index, flags);
-
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
     if (!flags)
@@ -1175,18 +1370,27 @@ static HRESULT WINAPI media_object_GetInputStatus(IMediaObject *iface, DWORD ind
     return S_OK;
 }
 
-static HRESULT WINAPI media_object_ProcessInput(IMediaObject *iface, DWORD index,
-        IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
+static HRESULT WINAPI media_object_GetInputStatus(IMediaObject *iface, DWORD index, DWORD *flags)
 {
     struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu, flags %p.\n", iface, index, flags);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_GetInputStatus_locked(decoder, index, flags);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_ProcessInput_locked(struct wma_decoder *decoder, DWORD index,
+        IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
+{
     struct winedmo_decoder_packet pkt = {0};
     BYTE *data = NULL;
     DWORD len = 0;
     NTSTATUS status;
     HRESULT hr;
-
-    TRACE("iface %p, index %lu, buffer %p, flags %#lx, timestamp %s, timelength %s.\n", iface,
-             index, buffer, flags, wine_dbgstr_longlong(timestamp), wine_dbgstr_longlong(timelength));
 
     if (index > 0)
         return DMO_E_INVALIDSTREAMINDEX;
@@ -1212,17 +1416,29 @@ static HRESULT WINAPI media_object_ProcessInput(IMediaObject *iface, DWORD index
     return status ? E_FAIL : S_OK;
 }
 
-static HRESULT WINAPI media_object_ProcessOutput(IMediaObject *iface, DWORD flags, DWORD count,
-        DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+static HRESULT WINAPI media_object_ProcessInput(IMediaObject *iface, DWORD index,
+        IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
 {
     struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu, buffer %p, flags %#lx, timestamp %s, timelength %s.\n", iface,
+             index, buffer, flags, wine_dbgstr_longlong(timestamp), wine_dbgstr_longlong(timelength));
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_ProcessInput_locked(decoder, index, buffer, flags, timestamp, timelength);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
+static HRESULT media_object_ProcessOutput_locked(struct wma_decoder *decoder, DWORD flags, DWORD count,
+        DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+{
     struct winedmo_decoder_output_info info = {0};
     BYTE *data = NULL;
     DWORD cur_len = 0, max_len = 0;
     NTSTATUS ntstatus;
     HRESULT hr;
-
-    TRACE("iface %p, flags %#lx, count %lu, buffers %p, status %p.\n", iface, flags, count, buffers, status);
 
     if (!decoder->decoder.handle)
         return DMO_E_TYPE_NOT_SET;
@@ -1287,10 +1503,31 @@ static HRESULT WINAPI media_object_ProcessOutput(IMediaObject *iface, DWORD flag
     return S_OK;
 }
 
+static HRESULT WINAPI media_object_ProcessOutput(IMediaObject *iface, DWORD flags, DWORD count,
+        DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+{
+    struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, flags %#lx, count %lu, buffers %p, status %p.\n", iface, flags, count, buffers, status);
+
+    EnterCriticalSection(&decoder->cs);
+    hr = media_object_ProcessOutput_locked(decoder, flags, count, buffers, status);
+    LeaveCriticalSection(&decoder->cs);
+    return hr;
+}
+
 static HRESULT WINAPI media_object_Lock(IMediaObject *iface, LONG lock)
 {
-    FIXME("iface %p, lock %ld stub!\n", iface, lock);
-    return E_NOTIMPL;
+    struct wma_decoder *decoder = impl_from_IMediaObject(iface);
+
+    TRACE("iface %p, lock %ld.\n", iface, lock);
+
+    if (lock)
+        EnterCriticalSection(&decoder->cs);
+    else
+        LeaveCriticalSection(&decoder->cs);
+    return S_OK;
 }
 
 static const IMediaObjectVtbl media_object_vtbl =
@@ -1381,6 +1618,7 @@ static HRESULT wma_decoder_create(IUnknown *outer, IUnknown **out)
     decoder->IPropertyBag_iface.lpVtbl = &property_bag_vtbl;
     decoder->refcount = 1;
     decoder->outer = outer ? outer : &decoder->IUnknown_inner;
+    InitializeCriticalSection(&decoder->cs);
 
     *out = &decoder->IUnknown_inner;
     TRACE("Created decoder %p\n", *out);

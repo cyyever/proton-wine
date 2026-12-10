@@ -52,6 +52,7 @@ struct dsound_render
     size_t queued_sample_count, queued_samples_capacity;
     bool render_thread_shutdown;
     bool render_running;
+    unsigned int flush_generation;
 
     /* Signaled when the filter has completed a state change. The filter waits
      * for this event in IBaseFilter::GetState(). */
@@ -222,16 +223,24 @@ end:
 }
 
 static HRESULT send_sample_data(struct dsound_render *filter,
-        REFERENCE_TIME tStart, const BYTE *data, DWORD size)
+        REFERENCE_TIME tStart, const BYTE *data, DWORD size, unsigned int flush_gen)
 {
     HRESULT hr;
 
     while (size && filter->filter.state != State_Stopped)
     {
-        DWORD writepos, free, size1, size2;
-        BYTE *buf1, *buf2;
+        DWORD writepos = 0, free = 0, size1 = 0, size2 = 0;
+        BYTE *buf1 = NULL, *buf2 = NULL;
 
-        if (filter->render_running && filter->filter.state != State_Stopped)
+        EnterCriticalSection(&filter->render_cs);
+        if (filter->flush_generation != flush_gen)
+        {
+            LeaveCriticalSection(&filter->render_cs);
+            TRACE("Flush generation changed; discarding sample.\n");
+            return VFW_E_WRONG_STATE;
+        }
+
+        if (filter->render_running && filter->filter.state != State_Stopped && filter->dsbuffer)
         {
             get_write_pos(filter, &writepos, tStart, &free);
             hr = free ? S_OK : S_FALSE;
@@ -247,6 +256,7 @@ static HRESULT send_sample_data(struct dsound_render *filter,
                     (void **)&buf1, &size1, (void **)&buf2, &size2, 0);
             if (hr != DS_OK)
             {
+                LeaveCriticalSection(&filter->render_cs);
                 ERR("Failed to lock sound buffer, hr %#lx.\n", hr);
                 break;
             }
@@ -255,7 +265,34 @@ static HRESULT send_sample_data(struct dsound_render *filter,
                 IDirectSoundBuffer_Unlock(filter->dsbuffer, buf1, size1, buf2, size2);
                 hr = S_FALSE;
             }
+            else
+            {
+                tStart = -1;
+
+                if (data)
+                {
+                    memcpy(buf1, data, size1);
+                    if (size2)
+                        memcpy(buf2, data + size1, size2);
+                    data += size1 + size2;
+                }
+                else
+                {
+                    const WAVEFORMATEX *wfx = (const WAVEFORMATEX *)filter->sink.pin.mt.pbFormat;
+                    char silence = (wfx->wBitsPerSample == 8 ? 0x80 : 0);
+
+                    memset(buf1, silence, size1);
+                    if (size2)
+                        memset(buf2, silence, size2);
+                }
+                IDirectSoundBuffer_Unlock(filter->dsbuffer, buf1, size1, buf2, size2);
+                filter->writepos = (writepos + size1 + size2) % filter->buf_size;
+                TRACE("Wrote %lu bytes at %lu, next at %lu - (%lu/%lu)\n",
+                        size1 + size2, writepos, filter->writepos, free, size);
+                size -= size1 + size2;
+            }
         }
+        LeaveCriticalSection(&filter->render_cs);
 
         if (hr != S_OK)
         {
@@ -266,29 +303,6 @@ static HRESULT send_sample_data(struct dsound_render *filter,
             }
             continue;
         }
-        tStart = -1;
-
-        if (data)
-        {
-            memcpy(buf1, data, size1);
-            if (size2)
-                memcpy(buf2, data + size1, size2);
-            data += size1 + size2;
-        }
-        else
-        {
-            const WAVEFORMATEX *wfx = (const WAVEFORMATEX *)filter->sink.pin.mt.pbFormat;
-            char silence = (wfx->wBitsPerSample == 8 ? 0x80 : 0);
-
-            memset(buf1, silence, size1);
-            if (size2)
-                memset(buf2, silence, size2);
-        }
-        IDirectSoundBuffer_Unlock(filter->dsbuffer, buf1, size1, buf2, size2);
-        filter->writepos = (writepos + size1 + size2) % filter->buf_size;
-        TRACE("Wrote %lu bytes at %lu, next at %lu - (%lu/%lu)\n",
-                size1 + size2, writepos, filter->writepos, free, size);
-        size -= size1 + size2;
     }
     return S_OK;
 }
@@ -330,7 +344,7 @@ static HRESULT configure_buffer(struct dsound_render *filter, IMediaSample *pSam
     return S_OK;
 }
 
-static HRESULT render_sample(struct dsound_render *filter, IMediaSample *pSample)
+static HRESULT render_sample(struct dsound_render *filter, IMediaSample *pSample, unsigned int flush_gen)
 {
     REFERENCE_TIME start = -1, stop = -1;
     LPBYTE pbSrcStream = NULL;
@@ -352,7 +366,7 @@ static HRESULT render_sample(struct dsound_render *filter, IMediaSample *pSample
     }
 
     cbSrcStream = IMediaSample_GetActualDataLength(pSample);
-    return send_sample_data(filter, start, pbSrcStream, cbSrcStream);
+    return send_sample_data(filter, start, pbSrcStream, cbSrcStream, flush_gen);
 }
 
 static void complete_eos(struct dsound_render *filter)
@@ -386,12 +400,13 @@ static DWORD WINAPI render_thread_run(void *arg)
         if (filter->eos && (filter->filter.state == State_Stopped || !filter->queued_sample_count))
         {
             BOOL complete_pending;
+            unsigned int flush_gen = filter->flush_generation;
 
             complete_pending = WaitForSingleObject(filter->flush_event, 0) && filter->eos_complete_pending;
             filter->eos_complete_pending = FALSE;
             LeaveCriticalSection(&filter->render_cs);
             /* Clear the buffer. */
-            send_sample_data(filter, -1, NULL, filter->buf_size);
+            send_sample_data(filter, -1, NULL, filter->buf_size, flush_gen);
             if (complete_pending)
                 complete_eos(filter);
             TRACE("Render thread exiting on EOS.\n");
@@ -408,10 +423,11 @@ static DWORD WINAPI render_thread_run(void *arg)
         if (--filter->queued_sample_count)
             memmove(filter->queued_samples, filter->queued_samples + 1,
                     filter->queued_sample_count * sizeof(*filter->queued_samples));
+        unsigned int flush_gen = filter->flush_generation;
 
         LeaveCriticalSection(&filter->render_cs);
 
-        render_sample(filter, sample);
+        render_sample(filter, sample, flush_gen);
         IMediaSample_Release(sample);
 
         EnterCriticalSection(&filter->render_cs);
@@ -555,6 +571,7 @@ static HRESULT dsound_render_sink_begin_flush(struct strmbase_sink *iface)
 
     SetEvent(filter->flush_event);
     EnterCriticalSection(&filter->render_cs);
+    filter->flush_generation++;
     for (unsigned int i = 0; i < filter->queued_sample_count; ++i)
         IMediaSample_Release(filter->queued_samples[i]);
     filter->queued_sample_count = 0;
@@ -568,18 +585,31 @@ static HRESULT dsound_render_sink_end_flush(struct strmbase_sink *iface)
     struct dsound_render *filter = impl_from_strmbase_pin(&iface->pin);
 
     EnterCriticalSection(&filter->filter.stream_cs);
+    EnterCriticalSection(&filter->render_cs);
     filter->eos_complete_pending = FALSE;
     if (filter->eos && filter->filter.state != State_Stopped)
     {
-        WaitForSingleObject(filter->render_thread, INFINITE);
-        CloseHandle(filter->render_thread);
+        HANDLE old_thread = filter->render_thread;
+        filter->render_thread = NULL;
+        LeaveCriticalSection(&filter->render_cs);
 
-        if (!(filter->render_thread = CreateThread(NULL, 0, render_thread_run, filter, 0, NULL)))
+        if (old_thread)
         {
+            WaitForSingleObject(old_thread, INFINITE);
+            CloseHandle(old_thread);
+        }
+
+        EnterCriticalSection(&filter->render_cs);
+        /* Clear eos BEFORE CreateThread so the new render thread cannot observe
+         * stale eos == TRUE and immediately exit. */
+        filter->eos = FALSE;
+        filter->render_thread = CreateThread(NULL, 0, render_thread_run, filter, 0, NULL);
+        if (!filter->render_thread)
+        {
+            LeaveCriticalSection(&filter->render_cs);
             LeaveCriticalSection(&filter->filter.stream_cs);
             return HRESULT_FROM_WIN32(GetLastError());
         }
-        filter->eos = FALSE;
     }
 
     ResetEvent(filter->flush_event);
@@ -597,6 +627,7 @@ static HRESULT dsound_render_sink_end_flush(struct strmbase_sink *iface)
         filter->writepos = filter->buf_size;
     }
 
+    LeaveCriticalSection(&filter->render_cs);
     LeaveCriticalSection(&filter->filter.stream_cs);
     return S_OK;
 }
@@ -705,13 +736,13 @@ static HRESULT dsound_render_start_stream(struct strmbase_filter *iface, REFEREN
 
     SetEvent(filter->state_event);
 
+    EnterCriticalSection(&filter->render_cs);
     if (filter->sink.pin.peer)
     {
         IDirectSoundBuffer_GetCurrentPosition(filter->dsbuffer, &filter->last_playpos, NULL);
         IDirectSoundBuffer_Play(filter->dsbuffer, 0, 0, DSBPLAY_LOOPING);
     }
 
-    EnterCriticalSection(&filter->render_cs);
     filter->render_running = true;
     LeaveCriticalSection(&filter->render_cs);
     WakeConditionVariable(&filter->render_cv);
@@ -732,14 +763,14 @@ static HRESULT dsound_render_stop_stream(struct strmbase_filter *iface)
 {
     struct dsound_render *filter = impl_from_strmbase_filter(iface);
 
+    EnterCriticalSection(&filter->render_cs);
+    filter->render_running = false;
     if (filter->sink.pin.peer)
     {
         IDirectSoundBuffer_Stop(filter->dsbuffer);
         IDirectSoundBuffer_GetCurrentPosition(filter->dsbuffer, &filter->last_playpos, NULL);
         filter->writepos = filter->buf_size;
     }
-    EnterCriticalSection(&filter->render_cs);
-    filter->render_running = false;
     LeaveCriticalSection(&filter->render_cs);
     WakeConditionVariable(&filter->render_cv);
     return S_OK;

@@ -332,10 +332,15 @@ static HRESULT WINAPI media_seeking_ChangeCurrent(IMediaSeeking *iface)
 
     TRACE("iface %p.\n", iface);
 
+    EnterCriticalSection(&filter->filter.filter_cs);
+
     /* Do not stop/start WMReader while the filter is stopped; the updated
      * seek->llCurrent will be honored when asf_reader_init_stream() starts. */
     if (filter->filter.state == State_Stopped)
+    {
+        LeaveCriticalSection(&filter->filter.filter_cs);
         return S_OK;
+    }
 
     /* Send begin flush commands downstream and decommit allocators so any
      * stream_read_thread blocked in IMemAllocator_GetBuffer() wakes up before
@@ -366,6 +371,7 @@ static HRESULT WINAPI media_seeking_ChangeCurrent(IMediaSeeking *iface)
     if (hr == S_OK)
         hr = asf_reader_start_stream(filter, seek->llCurrent, seek->llDuration, seek->dRate);
 
+    LeaveCriticalSection(&filter->filter.filter_cs);
     return hr;
 }
 

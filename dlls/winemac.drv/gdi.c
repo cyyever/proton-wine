@@ -48,7 +48,7 @@ static int horz_size;           /* horz. size of screen in millimeters */
 static int vert_size;           /* vert. size of screen in millimeters */
 static bool device_data_valid;  /* do the above variables have up-to-date values? */
 
-bool retina_on = false;
+_Atomic bool retina_on = false;
 
 static pthread_mutex_t device_data_mutex = PTHREAD_MUTEX_INITIALIZER;
 
