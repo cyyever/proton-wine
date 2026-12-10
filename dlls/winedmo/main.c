@@ -565,7 +565,7 @@ NTSTATUS CDECL winedmo_audio_decoder_process_output( struct winedmo_decoder dec,
     struct audio_decoder_output_params params = {0};
     NTSTATUS status;
 
-    if (!dec.handle || !dst || !info) return STATUS_INVALID_PARAMETER;
+    if (!dec.handle || (!dst && dst_capacity) || !info) return STATUS_INVALID_PARAMETER;
     params.decoder = dec;
     params.dst = (UINT_PTR)dst;
     params.dst_capacity = dst_capacity;
@@ -664,7 +664,7 @@ NTSTATUS CDECL winedmo_video_decoder_process_output( struct winedmo_decoder dec,
     struct video_decoder_output_params params = {0};
     NTSTATUS status;
 
-    if (!dec.handle || !dst || !info) return STATUS_INVALID_PARAMETER;
+    if (!dec.handle || (!dst && dst_capacity) || !info) return STATUS_INVALID_PARAMETER;
     params.decoder = dec;
     params.dst = (UINT_PTR)dst;
     params.dst_capacity = dst_capacity;
@@ -687,4 +687,119 @@ NTSTATUS CDECL winedmo_video_decoder_flush( struct winedmo_decoder dec )
     struct video_decoder_op_params params = {.decoder = dec};
     if (!dec.handle) return STATUS_INVALID_PARAMETER;
     return UNIX_CALL( video_decoder_flush, &params );
+}
+
+NTSTATUS CDECL winedmo_reader_create( struct winedmo_demuxer demuxer, UINT32 stream_count,
+                                      struct winedmo_reader *out )
+{
+    struct reader_create_params params = {0};
+    NTSTATUS status;
+
+    if (!demuxer.handle || !stream_count || !out) return STATUS_INVALID_PARAMETER;
+    params.demuxer = demuxer;
+    params.stream_count = stream_count;
+    if (!(status = UNIX_CALL( reader_create, &params )))
+        *out = params.reader;
+    else
+        out->handle = 0;
+    return status;
+}
+
+NTSTATUS CDECL winedmo_reader_destroy( struct winedmo_reader *reader )
+{
+    struct reader_destroy_params params;
+
+    if (!reader || !reader->handle) return STATUS_SUCCESS;
+    params.reader = *reader;
+    reader->handle = 0;
+    return UNIX_CALL( reader_destroy, &params );
+}
+
+NTSTATUS CDECL winedmo_reader_configure_video( struct winedmo_reader reader, UINT32 stream_idx,
+                                               const struct winedmo_video_decoder_config *dec_cfg,
+                                               const void *extradata, UINT32 extradata_size,
+                                               UINT32 is_raw,
+                                               const struct winedmo_video_format *raw_in_fmt,
+                                               UINT64 default_duration, UINT32 reset_if_started )
+{
+    struct reader_configure_video_params params = {0};
+
+    if (!reader.handle || !dec_cfg || (!extradata && extradata_size) || (is_raw && !raw_in_fmt))
+        return STATUS_INVALID_PARAMETER;
+    params.reader = reader;
+    params.dec_cfg = *dec_cfg;
+    if (raw_in_fmt) params.raw_in_fmt = *raw_in_fmt;
+    params.extradata = (UINT_PTR)extradata;
+    params.default_duration = default_duration;
+    params.stream_idx = stream_idx;
+    params.extradata_size = extradata_size;
+    params.is_raw = is_raw;
+    params.reset_if_started = reset_if_started;
+    return UNIX_CALL( reader_configure_video, &params );
+}
+
+NTSTATUS CDECL winedmo_reader_configure_audio( struct winedmo_reader reader, UINT32 stream_idx,
+                                               const struct winedmo_audio_decoder_config *dec_cfg,
+                                               const void *extradata, UINT32 extradata_size,
+                                               UINT32 is_raw,
+                                               const struct winedmo_audio_format *raw_in_fmt,
+                                               UINT32 max_chunk_bytes, UINT32 reset_if_started )
+{
+    struct reader_configure_audio_params params = {0};
+
+    if (!reader.handle || !dec_cfg || (!extradata && extradata_size) || (is_raw && !raw_in_fmt))
+        return STATUS_INVALID_PARAMETER;
+    params.reader = reader;
+    params.dec_cfg = *dec_cfg;
+    if (raw_in_fmt) params.raw_in_fmt = *raw_in_fmt;
+    params.extradata = (UINT_PTR)extradata;
+    params.stream_idx = stream_idx;
+    params.extradata_size = extradata_size;
+    params.is_raw = is_raw;
+    params.max_chunk_bytes = max_chunk_bytes;
+    params.reset_if_started = reset_if_started;
+    return UNIX_CALL( reader_configure_audio, &params );
+}
+
+NTSTATUS CDECL winedmo_reader_set_stream_mode( struct winedmo_reader reader, UINT32 stream_idx,
+                                               INT32 selected, INT32 read_compressed )
+{
+    struct reader_set_stream_mode_params params = {0};
+
+    if (!reader.handle) return STATUS_INVALID_PARAMETER;
+    params.reader = reader;
+    params.stream_idx = stream_idx;
+    params.selected = selected;
+    params.read_compressed = read_compressed;
+    return UNIX_CALL( reader_set_stream_mode, &params );
+}
+
+NTSTATUS CDECL winedmo_reader_seek( struct winedmo_reader reader, INT64 start_pts,
+                                    UINT32 has_stop, INT64 stop_pts )
+{
+    struct reader_seek_params params = {0};
+
+    if (!reader.handle) return STATUS_INVALID_PARAMETER;
+    params.reader = reader;
+    params.start_pts = start_pts;
+    params.has_stop = has_stop;
+    params.stop_pts = stop_pts;
+    return UNIX_CALL( reader_seek, &params );
+}
+
+NTSTATUS CDECL winedmo_reader_read_sample( struct winedmo_reader reader, INT32 target_stream,
+                                           void *dst, UINT32 dst_capacity,
+                                           struct winedmo_reader_sample_info *info )
+{
+    struct reader_read_sample_params params = {0};
+    NTSTATUS status;
+
+    if (!reader.handle || (!dst && dst_capacity) || !info) return STATUS_INVALID_PARAMETER;
+    params.reader = reader;
+    params.dst = (UINT_PTR)dst;
+    params.target_stream = target_stream;
+    params.dst_capacity = dst_capacity;
+    status = UNIX_CALL( reader_read_sample, &params );
+    *info = params.info;
+    return status;
 }

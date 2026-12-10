@@ -54,7 +54,7 @@ static const GUID guid_mp42   = {MAKEFOURCC('M','P','4','2'), 0x0000, 0x0010, {0
 static const GUID guid_mp4s   = {MAKEFOURCC('M','P','4','S'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID guid_m4s2   = {MAKEFOURCC('M','4','S','2'), 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 
-static flagon_audio_codec_t audio_codec_from_subtype( const GUID *subtype, UINT32 payload_type )
+flagon_audio_codec_t audio_codec_from_subtype( const GUID *subtype, UINT32 payload_type )
 {
     if (IsEqualGUID( subtype, &MFAudioFormat_AAC ))
         return payload_type == 3 ? FLAGON_AUDIO_CODEC_AAC_LATM : FLAGON_AUDIO_CODEC_AAC;
@@ -84,7 +84,7 @@ static flagon_audio_codec_t audio_codec_from_subtype( const GUID *subtype, UINT3
     return FLAGON_AUDIO_CODEC_NONE;
 }
 
-static flagon_video_codec_t video_codec_from_subtype( const GUID *subtype )
+flagon_video_codec_t video_codec_from_subtype( const GUID *subtype )
 {
     if (IsEqualGUID( subtype, &MFVideoFormat_H264 ) ||
         IsEqualGUID( subtype, &MFVideoFormat_H264_ES ))
@@ -150,6 +150,8 @@ NTSTATUS audio_decoder_create( void *arg )
     cfg.block_align = src->block_align;
     cfg.avg_bytes_per_sec = src->avg_bytes_per_sec;
     cfg.channel_mask = src->channel_mask;
+    if (src->flags & WINEDMO_AUDIO_DECODER_FLAG_PARSE_STREAM)
+        cfg.flags |= FLAGON_AUDIO_DEC_FLAG_PARSE_STREAM;
     cfg.output.sample_fmt = sample_fmt_from_winedmo( &src->output );
     cfg.output.channels = src->output.channels;
     cfg.output.sample_rate = src->output.sample_rate;

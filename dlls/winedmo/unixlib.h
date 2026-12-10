@@ -303,6 +303,73 @@ struct video_decoder_op_params
     struct winedmo_decoder decoder;
 };
 
+struct reader_create_params
+{
+    struct winedmo_demuxer demuxer;
+    UINT32 stream_count;
+    UINT32 pad;
+    struct winedmo_reader reader;
+};
+
+struct reader_destroy_params
+{
+    struct winedmo_reader reader;
+};
+
+struct reader_configure_video_params
+{
+    struct winedmo_reader reader;
+    struct winedmo_video_decoder_config dec_cfg;
+    struct winedmo_video_format raw_in_fmt;
+    UINT64 extradata;
+    UINT64 default_duration;
+    UINT32 stream_idx;
+    UINT32 extradata_size;
+    UINT32 is_raw;
+    UINT32 reset_if_started;
+};
+
+struct reader_configure_audio_params
+{
+    struct winedmo_reader reader;
+    struct winedmo_audio_decoder_config dec_cfg;
+    struct winedmo_audio_format raw_in_fmt;
+    UINT64 extradata;
+    UINT32 stream_idx;
+    UINT32 extradata_size;
+    UINT32 is_raw;
+    UINT32 max_chunk_bytes;
+    UINT32 reset_if_started;
+    UINT32 pad;
+};
+
+struct reader_set_stream_mode_params
+{
+    struct winedmo_reader reader;
+    UINT32 stream_idx;
+    INT32 selected;
+    INT32 read_compressed;
+    UINT32 pad;
+};
+
+struct reader_seek_params
+{
+    struct winedmo_reader reader;
+    INT64 start_pts;
+    INT64 stop_pts;
+    UINT32 has_stop;
+    UINT32 pad;
+};
+
+struct reader_read_sample_params
+{
+    struct winedmo_reader reader;
+    UINT64 dst;
+    INT32 target_stream;
+    UINT32 dst_capacity;
+    struct winedmo_reader_sample_info info;
+};
+
 
 enum unix_funcs
 {
@@ -344,6 +411,14 @@ enum unix_funcs
     unix_video_decoder_process_output,
     unix_video_decoder_drain,
     unix_video_decoder_flush,
+
+    unix_reader_create,
+    unix_reader_destroy,
+    unix_reader_configure_video,
+    unix_reader_configure_audio,
+    unix_reader_set_stream_mode,
+    unix_reader_seek,
+    unix_reader_read_sample,
 
     unix_funcs_count,
 };

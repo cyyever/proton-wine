@@ -20,7 +20,8 @@
 
 #include <stdarg.h>
 #include <stdio.h>
-#include <mpg123.h>
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "wingdi.h"
@@ -34,6 +35,8 @@
 #include "mferror.h"
 #include "mftransform.h"
 #include "wine/debug.h"
+#include "wine/winedmo.h"
+#include "wine/winedmo_com.h"
 
 #include "initguid.h"
 DEFINE_GUID(WMMEDIATYPE_Audio, 0x73647561,0x0000,0x0010,0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71);
@@ -50,7 +53,7 @@ struct mp3_decoder
     IMFTransform IMFTransform_iface;
     IUnknown *outer;
     LONG ref;
-    mpg123_handle *mh;
+    struct winedmo_decoder decoder;
 
     DMO_MEDIA_TYPE intype, outtype;
     BOOL intype_set, outtype_set;
@@ -113,7 +116,7 @@ static ULONG WINAPI Unknown_Release(IUnknown *iface)
         if (This->intype_set)
             MoFreeMediaType(&This->intype);
         MoFreeMediaType(&This->outtype);
-        mpg123_delete(This->mh);
+        winedmo_audio_decoder_destroy(&This->decoder);
         free(This);
     }
     return refcount;
@@ -248,6 +251,7 @@ static HRESULT WINAPI MediaObject_SetInputType(IMediaObject *iface, DWORD index,
         if (dmo->intype_set)
             MoFreeMediaType(&dmo->intype);
         dmo->intype_set = FALSE;
+        winedmo_audio_decoder_destroy(&dmo->decoder);
         return S_OK;
     }
 
@@ -275,9 +279,10 @@ static HRESULT WINAPI MediaObject_SetInputType(IMediaObject *iface, DWORD index,
 static HRESULT WINAPI MediaObject_SetOutputType(IMediaObject *iface, DWORD index, const DMO_MEDIA_TYPE *type, DWORD flags)
 {
     struct mp3_decoder *This = impl_from_IMediaObject(iface);
+    struct winedmo_audio_decoder_config cfg = {0};
     WAVEFORMATEX *format, *in_format;
-    long enc;
-    int err;
+    struct winedmo_decoder new_dec = {0};
+    NTSTATUS status;
 
     TRACE("(%p)->(%ld, %p, %#lx)\n", iface, index, type, flags);
 
@@ -291,6 +296,7 @@ static HRESULT WINAPI MediaObject_SetOutputType(IMediaObject *iface, DWORD index
     {
         MoFreeMediaType(&This->outtype);
         This->outtype_set = FALSE;
+        winedmo_audio_decoder_destroy(&This->decoder);
         return S_OK;
     }
 
@@ -299,13 +305,7 @@ static HRESULT WINAPI MediaObject_SetOutputType(IMediaObject *iface, DWORD index
 
     format = (WAVEFORMATEX *)type->pbFormat;
 
-    if (format->wBitsPerSample == 8)
-        enc = MPG123_ENC_UNSIGNED_8;
-    else if (format->wBitsPerSample == 16)
-        enc = MPG123_ENC_SIGNED_16;
-    else if (format->wBitsPerSample == 32)
-        enc = MPG123_ENC_FLOAT_32;
-    else
+    if (format->wBitsPerSample != 8 && format->wBitsPerSample != 16 && format->wBitsPerSample != 32)
     {
         ERR("Cannot decode to bit depth %u.\n", format->wBitsPerSample);
         return DMO_E_TYPE_NOT_ACCEPTED;
@@ -327,13 +327,23 @@ static HRESULT WINAPI MediaObject_SetOutputType(IMediaObject *iface, DWORD index
 
     if (!(flags & DMO_SET_TYPEF_TEST_ONLY))
     {
-        err = mpg123_format(This->mh, format->nSamplesPerSec, format->nChannels, enc);
-        if (err != MPG123_OK)
+        cfg.subtype = WMMEDIASUBTYPE_MP3;
+        cfg.channels = in_format->nChannels;
+        cfg.sample_rate = in_format->nSamplesPerSec;
+        cfg.flags = WINEDMO_AUDIO_DECODER_FLAG_PARSE_STREAM;
+        cfg.output.format_tag = (format->wBitsPerSample == 32) ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+        cfg.output.channels = format->nChannels;
+        cfg.output.sample_rate = format->nSamplesPerSec;
+        cfg.output.bits_per_sample = format->wBitsPerSample;
+
+        if ((status = winedmo_audio_decoder_create(&cfg, NULL, 0, &new_dec)))
         {
-            ERR("Failed to set format: %u channels, %lu samples/sec, %u bits/sample.\n",
-                format->nChannels, format->nSamplesPerSec, format->wBitsPerSample);
+            ERR("Failed to create winedmo MP3 decoder (%u ch, %lu Hz, %u-bit, status %#lx).\n",
+                format->nChannels, format->nSamplesPerSec, format->wBitsPerSample, (unsigned long)status);
             return DMO_E_TYPE_NOT_ACCEPTED;
         }
+        winedmo_audio_decoder_destroy(&This->decoder);
+        This->decoder = new_dec;
         if (This->outtype_set)
             MoFreeMediaType(&This->outtype);
         MoCopyMediaType(&This->outtype, type);
@@ -434,10 +444,10 @@ static HRESULT WINAPI MediaObject_Flush(IMediaObject *iface)
         IMediaBuffer_Release(dmo->buffer);
     dmo->buffer = NULL;
     dmo->timestamp = 0;
+    dmo->draining = FALSE;
 
-    /* mpg123 doesn't give us a way to flush, so just close and reopen the feed. */
-    mpg123_close(dmo->mh);
-    mpg123_open_feed(dmo->mh);
+    if (dmo->decoder.handle)
+        winedmo_audio_decoder_flush(dmo->decoder);
 
     return S_OK;
 }
@@ -474,16 +484,20 @@ static HRESULT WINAPI MediaObject_ProcessInput(IMediaObject *iface, DWORD index,
     IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
 {
     struct mp3_decoder *This = impl_from_IMediaObject(iface);
+    struct winedmo_decoder_packet pkt = {0};
+    NTSTATUS status;
     HRESULT hr;
     BYTE *data;
     DWORD len;
-    int err;
 
     TRACE("(%p)->(%ld, %p, %#lx, %s, %s)\n", iface, index, buffer, flags,
           wine_dbgstr_longlong(timestamp), wine_dbgstr_longlong(timelength));
 
     if (index)
         return DMO_E_INVALIDSTREAMINDEX;
+
+    if (!This->decoder.handle)
+        return DMO_E_TYPE_NOT_SET;
 
     if (This->buffer)
     {
@@ -498,10 +512,19 @@ static HRESULT WINAPI MediaObject_ProcessInput(IMediaObject *iface, DWORD index,
     if (FAILED(hr))
         return hr;
 
-    err = mpg123_feed(This->mh, data, len);
-    if (err != MPG123_OK)
+    pkt.data = data;
+    pkt.size = len;
+    if (flags & DMO_INPUT_DATA_BUFFERF_TIME)
     {
-        ERR("mpg123_feed() failed: %s\n", mpg123_strerror(This->mh));
+        pkt.flags |= WINEDMO_DECODER_PKT_FLAG_HAS_PTS;
+        pkt.pts = timestamp;
+    }
+    if (flags & DMO_INPUT_DATA_BUFFERF_TIMELENGTH)
+        pkt.duration = timelength;
+
+    if ((status = winedmo_audio_decoder_process_input(This->decoder, &pkt)))
+    {
+        ERR("winedmo_audio_decoder_process_input() failed: %#lx\n", (unsigned long)status);
         return E_FAIL;
     }
 
@@ -514,22 +537,16 @@ static DWORD get_framesize(DMO_MEDIA_TYPE *type)
     return 1152 * format->nBlockAlign;
 }
 
-static REFERENCE_TIME get_frametime(DMO_MEDIA_TYPE *type)
-{
-    WAVEFORMATEX *format = (WAVEFORMATEX *)type->pbFormat;
-    return (REFERENCE_TIME) 10000000 * 1152 / format->nSamplesPerSec;
-}
-
 static HRESULT WINAPI MediaObject_ProcessOutput(IMediaObject *iface, DWORD flags, DWORD count, DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
 {
     struct mp3_decoder *This = impl_from_IMediaObject(iface);
-    REFERENCE_TIME time = 0, frametime;
+    struct winedmo_decoder_output_info info = {0};
+    REFERENCE_TIME time = 0;
     DWORD len, maxlen, framesize;
     int got_data = 0;
-    size_t written;
+    NTSTATUS ntstatus;
     HRESULT hr;
     BYTE *data;
-    int err;
 
     TRACE("(%p)->(%#lx, %ld, %p, %p)\n", iface, flags, count, buffers, status);
 
@@ -538,21 +555,23 @@ static HRESULT WINAPI MediaObject_ProcessOutput(IMediaObject *iface, DWORD flags
 
     buffers[0].dwStatus = 0;
 
+    if (!This->decoder.handle)
+        return DMO_E_TYPE_NOT_SET;
+
     if (!buffers[0].pBuffer)
     {
-        while ((err = mpg123_read(This->mh, NULL, 0, &written)) == MPG123_NEW_FORMAT);
-        if (err == MPG123_NEED_MORE)
+        BYTE probe = 0;
+        ntstatus = winedmo_audio_decoder_process_output(This->decoder, &probe, 0, &info);
+        if (ntstatus == STATUS_NO_MORE_ENTRIES)
             return S_OK;
-        else if (err == MPG123_ERR)
-            ERR("mpg123_read() failed: %s\n", mpg123_strerror(This->mh));
-        else if (err != MPG123_OK)
-            ERR("mpg123_read() returned %d\n", err);
+        if (ntstatus != STATUS_BUFFER_TOO_SMALL)
+            ERR("winedmo_audio_decoder_process_output(probe) failed: %#lx\n", (unsigned long)ntstatus);
 
         buffers[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
         return S_OK;
     }
 
-    if (!This->buffer)
+    if (!This->buffer && !This->draining)
         return S_FALSE;
 
     buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT;
@@ -564,7 +583,6 @@ static HRESULT WINAPI MediaObject_ProcessOutput(IMediaObject *iface, DWORD flags
     if (FAILED(hr)) return hr;
 
     framesize = get_framesize(&This->outtype);
-    frametime = get_frametime(&This->outtype);
 
     while (1)
     {
@@ -574,27 +592,29 @@ static HRESULT WINAPI MediaObject_ProcessOutput(IMediaObject *iface, DWORD flags
             break;
         }
 
-        while ((err = mpg123_read(This->mh, data + len, framesize, &written)) == MPG123_NEW_FORMAT);
-        if (err == MPG123_NEED_MORE)
+        ntstatus = winedmo_audio_decoder_process_output(This->decoder, data + len, framesize, &info);
+        if (ntstatus == STATUS_NO_MORE_ENTRIES)
         {
-            IMediaBuffer_Release(This->buffer);
-            This->buffer = NULL;
+            if (This->buffer)
+            {
+                IMediaBuffer_Release(This->buffer);
+                This->buffer = NULL;
+            }
             break;
         }
-        else if (err == MPG123_ERR)
-            ERR("mpg123_read() failed: %s\n", mpg123_strerror(This->mh));
-        else if (err != MPG123_OK)
-            ERR("mpg123_read() returned %d\n", err);
-        if (written < framesize)
-            ERR("short write: %Id/%lu\n", written, framesize);
+        if (ntstatus)
+        {
+            ERR("winedmo_audio_decoder_process_output() failed: %#lx\n", (unsigned long)ntstatus);
+            break;
+        }
 
         got_data = 1;
 
-        len += framesize;
+        len += info.size;
         hr = IMediaBuffer_SetLength(buffers[0].pBuffer, len);
         if (FAILED(hr)) return hr;
 
-        time += frametime;
+        time += info.duration;
     }
 
     if (got_data)
@@ -1003,6 +1023,8 @@ static HRESULT WINAPI MFTransform_ProcessMessage(IMFTransform *iface, MFT_MESSAG
 
         case MFT_MESSAGE_COMMAND_DRAIN:
             decoder->draining = TRUE;
+            if (decoder->decoder.handle)
+                winedmo_audio_decoder_drain(decoder->decoder);
             break;
 
         case MFT_MESSAGE_NOTIFY_BEGIN_STREAMING:
@@ -1182,7 +1204,6 @@ static HRESULT create_mp3_decoder(IUnknown *outer, REFIID iid, void **obj)
 {
     struct mp3_decoder *This;
     HRESULT hr;
-    int err;
 
     if (!(This = calloc(1, sizeof(*This))))
         return E_OUTOFMEMORY;
@@ -1193,42 +1214,12 @@ static HRESULT create_mp3_decoder(IUnknown *outer, REFIID iid, void **obj)
     This->ref = 1;
     This->outer = outer ? outer : &This->IUnknown_inner;
 
-    mpg123_init();
-    This->mh = mpg123_new(NULL, &err);
-    mpg123_open_feed(This->mh);
-    mpg123_format_none(This->mh);
-
     hr = IUnknown_QueryInterface(&This->IUnknown_inner, iid, obj);
     IUnknown_Release(&This->IUnknown_inner);
     return hr;
 }
 
-static HRESULT WINAPI ClassFactory_QueryInterface(IClassFactory *iface, REFIID iid, void **obj)
-{
-    TRACE("(%p, %s, %p)\n", iface, debugstr_guid(iid), obj);
-
-    if (IsEqualGUID(&IID_IUnknown, iid) ||
-        IsEqualGUID(&IID_IClassFactory, iid))
-    {
-        IClassFactory_AddRef(iface);
-        *obj = iface;
-        return S_OK;
-    }
-
-    *obj = NULL;
-    WARN("no interface for %s\n", debugstr_guid(iid));
-    return E_NOINTERFACE;
-}
-
-static ULONG WINAPI ClassFactory_AddRef(IClassFactory *iface)
-{
-    return 2;
-}
-
-static ULONG WINAPI ClassFactory_Release(IClassFactory *iface)
-{
-    return 1;
-}
+WINEDMO_DEFINE_CLASS_FACTORY_BASE()
 
 static HRESULT WINAPI ClassFactory_CreateInstance(IClassFactory *iface, IUnknown *outer, REFIID iid, void **obj)
 {
@@ -1243,21 +1234,7 @@ static HRESULT WINAPI ClassFactory_CreateInstance(IClassFactory *iface, IUnknown
     return create_mp3_decoder(outer, iid, obj);
 }
 
-static HRESULT WINAPI ClassFactory_LockServer(IClassFactory *iface, BOOL lock)
-{
-    FIXME("(%d) stub\n", lock);
-    return S_OK;
-}
-
-static const IClassFactoryVtbl classfactory_vtbl = {
-    ClassFactory_QueryInterface,
-    ClassFactory_AddRef,
-    ClassFactory_Release,
-    ClassFactory_CreateInstance,
-    ClassFactory_LockServer
-};
-
-static IClassFactory mp3_decoder_cf = { &classfactory_vtbl };
+WINEDMO_DEFINE_CLASS_FACTORY(mp3_decoder_cf, ClassFactory_CreateInstance);
 
 /*************************************************************************
  *              DllGetClassObject (DSDMO.@)

@@ -2,10 +2,7 @@ MODULE    = wmvcore.dll
 IMPORTLIB = wmvcore
 IMPORTS   = kernel32 combase winedmo uuid
 
-EXTRAINCL = -I$(top_srcdir)/../../runtime/media
 EXTRADLLFLAGS = -Wb,--prefer-native
-i386_EXTRADLLFLAGS = -Wl,--whole-archive $(top_srcdir)/../../build/runtime-media/libflagon_wmqueue-i386.a -Wl,--no-whole-archive
-x86_64_EXTRADLLFLAGS = -Wl,--whole-archive $(top_srcdir)/../../build/runtime-media/libflagon_wmqueue-x86_64.a -Wl,--no-whole-archive
 
 SOURCES = \
 	async_reader.c \

@@ -1,6 +1,8 @@
 MODULE    = wmadmod.dll
 IMPORTS   = combase mfplat msdmo mfuuid dmoguids strmiids wmcodecdspuuid uuid winedmo
+PARENTSRC = ../msauddecmft
 
 SOURCES = \
+	audio_decoder.c \
 	wmadmod.c \
 	wmadmod.idl

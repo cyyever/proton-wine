@@ -2,5 +2,6 @@ MODULE    = msauddecmft.dll
 IMPORTS   = combase mfplat mfuuid dmoguids strmiids wmcodecdspuuid uuid winedmo
 
 SOURCES = \
+	audio_decoder.c \
 	msauddecmft.c \
 	msauddecmft.idl

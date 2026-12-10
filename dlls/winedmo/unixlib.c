@@ -167,6 +167,14 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     X( video_decoder_process_output ),
     X( video_decoder_drain ),
     X( video_decoder_flush ),
+
+    X( reader_create ),
+    X( reader_destroy ),
+    X( reader_configure_video ),
+    X( reader_configure_audio ),
+    X( reader_set_stream_mode ),
+    X( reader_seek ),
+    X( reader_read_sample ),
 };
 
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_funcs) == unix_funcs_count);
@@ -213,6 +221,14 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     X( video_decoder_process_output ),
     X( video_decoder_drain ),
     X( video_decoder_flush ),
+
+    X( reader_create ),
+    X( reader_destroy ),
+    X( reader_configure_video ),
+    X( reader_configure_audio ),
+    X( reader_set_stream_mode ),
+    X( reader_seek ),
+    X( reader_read_sample ),
 };
 
 C_ASSERT(ARRAY_SIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count);

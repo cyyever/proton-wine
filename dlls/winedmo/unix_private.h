@@ -61,6 +61,8 @@ extern NTSTATUS audio_resampler_drain( void * );
 extern NTSTATUS audio_resampler_flush( void * );
 
 /* unix_decoder.c */
+extern flagon_audio_codec_t audio_codec_from_subtype( const GUID *subtype, UINT32 payload_type );
+extern flagon_video_codec_t video_codec_from_subtype( const GUID *subtype );
 extern NTSTATUS audio_decoder_check( void * );
 extern NTSTATUS audio_decoder_create( void * );
 extern NTSTATUS audio_decoder_destroy( void * );
@@ -76,3 +78,12 @@ extern NTSTATUS video_decoder_process_input( void * );
 extern NTSTATUS video_decoder_process_output( void * );
 extern NTSTATUS video_decoder_drain( void * );
 extern NTSTATUS video_decoder_flush( void * );
+
+/* unix_demuxer.c (unified reader pipeline) */
+extern NTSTATUS reader_create( void * );
+extern NTSTATUS reader_destroy( void * );
+extern NTSTATUS reader_configure_video( void * );
+extern NTSTATUS reader_configure_audio( void * );
+extern NTSTATUS reader_set_stream_mode( void * );
+extern NTSTATUS reader_seek( void * );
+extern NTSTATUS reader_read_sample( void * );

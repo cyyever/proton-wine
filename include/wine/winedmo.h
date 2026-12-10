@@ -119,6 +119,8 @@ NTSTATUS CDECL winedmo_audio_resampler_flush( struct winedmo_audio_resampler res
 
 struct winedmo_decoder { UINT64 handle; };
 
+#define WINEDMO_AUDIO_DECODER_FLAG_PARSE_STREAM 1
+
 struct winedmo_audio_decoder_config
 {
     GUID subtype;
@@ -129,6 +131,7 @@ struct winedmo_audio_decoder_config
     UINT32 avg_bytes_per_sec;
     UINT32 payload_type;      /* AAC HEAACWAVEINFO wPayloadType: 0=raw, 1=ADTS, 3=LOAS */
     UINT32 channel_mask;      /* input channel mask (0 = default) */
+    UINT32 flags;
     struct winedmo_audio_format output;
 };
 
@@ -207,5 +210,48 @@ NTSTATUS CDECL winedmo_video_decoder_process_output( struct winedmo_decoder dec,
                                                      struct winedmo_decoder_output_info *info );
 NTSTATUS CDECL winedmo_video_decoder_drain( struct winedmo_decoder dec );
 NTSTATUS CDECL winedmo_video_decoder_flush( struct winedmo_decoder dec );
+
+struct winedmo_reader
+{
+    UINT64 handle;
+};
+
+#define WINEDMO_READER_SAMPLE_FLAG_CLEANPOINT    0x1
+#define WINEDMO_READER_SAMPLE_FLAG_DISCONTINUITY 0x2
+
+struct winedmo_reader_sample_info
+{
+    UINT32 stream;
+    UINT32 size;
+    UINT64 pts;
+    UINT64 duration;
+    UINT32 flags;
+    UINT32 video_width;
+    UINT32 video_height;
+    UINT32 pad;
+};
+
+NTSTATUS CDECL winedmo_reader_create( struct winedmo_demuxer demuxer, UINT32 stream_count,
+                                      struct winedmo_reader *out );
+NTSTATUS CDECL winedmo_reader_destroy( struct winedmo_reader *reader );
+NTSTATUS CDECL winedmo_reader_configure_video( struct winedmo_reader reader, UINT32 stream_idx,
+                                               const struct winedmo_video_decoder_config *dec_cfg,
+                                               const void *extradata, UINT32 extradata_size,
+                                               UINT32 is_raw,
+                                               const struct winedmo_video_format *raw_in_fmt,
+                                               UINT64 default_duration, UINT32 reset_if_started );
+NTSTATUS CDECL winedmo_reader_configure_audio( struct winedmo_reader reader, UINT32 stream_idx,
+                                               const struct winedmo_audio_decoder_config *dec_cfg,
+                                               const void *extradata, UINT32 extradata_size,
+                                               UINT32 is_raw,
+                                               const struct winedmo_audio_format *raw_in_fmt,
+                                               UINT32 max_chunk_bytes, UINT32 reset_if_started );
+NTSTATUS CDECL winedmo_reader_set_stream_mode( struct winedmo_reader reader, UINT32 stream_idx,
+                                               INT32 selected, INT32 read_compressed );
+NTSTATUS CDECL winedmo_reader_seek( struct winedmo_reader reader, INT64 start_pts,
+                                    UINT32 has_stop, INT64 stop_pts );
+NTSTATUS CDECL winedmo_reader_read_sample( struct winedmo_reader reader, INT32 target_stream,
+                                           void *dst, UINT32 dst_capacity,
+                                           struct winedmo_reader_sample_info *info );
 
 #endif /* __WINE_WINEDMO_H */
