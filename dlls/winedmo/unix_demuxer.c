@@ -1,5 +1,5 @@
 /*
- * Copyright 2024 Rémi Bernon for CodeWeavers
+ * Thin Wine unixcall bridge to the C++26 Flagon Media Engine demuxer.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -29,483 +29,130 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dmo);
 
-static inline const char *debugstr_averr( int err )
+struct winedmo_unix_demuxer
 {
-    return wine_dbg_sprintf( "%d (%s)", err, av_err2str(err) );
-}
-
-struct stream
-{
-    AVBSFContext *filter;
-    BOOL eos;
-    BOOL reverse_pcm; /* byte-swap PCM samples after the (null) filter, see demuxer_create_streams */
-};
-
-struct demuxer
-{
-    AVFormatContext *ctx;
-    AVIOContext *io;
+    flagon_demuxer_t *impl;
     struct stream_context *stream_context;
-    struct stream *streams;
-
-    AVPacket *last_packet; /* last read packet */
-    struct stream *last_stream; /* last read packet stream */
 };
 
-static struct demuxer *get_demuxer( struct winedmo_demuxer demuxer )
+static struct winedmo_unix_demuxer *get_demuxer( struct winedmo_demuxer demuxer )
 {
-    return (struct demuxer *)(UINT_PTR)demuxer.handle;
-}
-
-static INT64 get_user_time( INT64 time, AVRational time_base )
-{
-    static const AVRational USER_TIME_BASE_Q = {1, 10000000};
-    return av_rescale_q_rnd( time, time_base, USER_TIME_BASE_Q, AV_ROUND_PASS_MINMAX );
-}
-
-static INT64 get_stream_time( const AVStream *stream, INT64 time )
-{
-    if (stream->time_base.num && stream->time_base.den) return get_user_time( time, stream->time_base );
-    return get_user_time( time, AV_TIME_BASE_Q );
-}
-
-static INT64 get_context_duration( const AVFormatContext *ctx )
-{
-    INT64 i, max_duration = AV_NOPTS_VALUE;
-
-    for (i = 0; i < ctx->nb_streams; i++)
-    {
-        const AVStream *stream = ctx->streams[i];
-        INT64 duration = get_stream_time( stream, stream->duration );
-        if (duration == AV_NOPTS_VALUE) continue;
-        if (duration >= max_duration) max_duration = duration;
-        if (max_duration == AV_NOPTS_VALUE) max_duration = duration;
-    }
-
-    if (max_duration == AV_NOPTS_VALUE) return get_user_time( ctx->duration, AV_TIME_BASE_Q );
-    return max_duration;
+    return (struct winedmo_unix_demuxer *)(UINT_PTR)demuxer.handle;
 }
 
 NTSTATUS demuxer_check( void *arg )
 {
     struct demuxer_check_params *params = arg;
-    const AVInputFormat *format = NULL;
-
-    if (!strcmp( params->mime_type, "video/mp4" )) format = av_find_input_format( "mp4" );
-    else if (!strcmp( params->mime_type, "video/avi" )) format = av_find_input_format( "avi" );
-    else if (!strcmp( params->mime_type, "audio/wav" )) format = av_find_input_format( "wav" );
-    else if (!strcmp( params->mime_type, "audio/x-ms-wma" )) format = av_find_input_format( "asf" );
-    else if (!strcmp( params->mime_type, "video/x-ms-wmv" )) format = av_find_input_format( "asf" );
-    else if (!strcmp( params->mime_type, "video/x-ms-asf" )) format = av_find_input_format( "asf" );
-    else if (!strcmp( params->mime_type, "video/mpeg" )) format = av_find_input_format( "mpeg" );
-    else if (!strcmp( params->mime_type, "audio/mp3" )) format = av_find_input_format( "mp3" );
-
-    if (format) TRACE( "Found format %s (%s)\n", format->name, format->long_name );
-    else WARN( "Found MIME type %s\n", debugstr_a(params->mime_type) );
-
-    return STATUS_SUCCESS;
-}
-
-static BOOL codec_is_big_endian_pcm(enum AVCodecID codec_id)
-{
-    switch (codec_id)
-    {
-    case AV_CODEC_ID_PCM_S16BE:
-    case AV_CODEC_ID_PCM_S24BE:
-    case AV_CODEC_ID_PCM_S32BE:
-    case AV_CODEC_ID_PCM_S64BE:
-    case AV_CODEC_ID_PCM_F32BE:
-    case AV_CODEC_ID_PCM_F64BE:
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
-static NTSTATUS demuxer_create_streams( struct demuxer *demuxer )
-{
-    UINT i;
-
-    for (i = 0; i < demuxer->ctx->nb_streams; i++)
-    {
-        AVCodecParameters *par = demuxer->ctx->streams[i]->codecpar;
-        struct stream *stream = demuxer->streams + i;
-        const AVBitStreamFilter *filter;
-
-        if (par->codec_id == AV_CODEC_ID_H264)
-        {
-            if (!(filter = av_bsf_get_by_name( "h264_mp4toannexb" )))
-                ERR( "Failed to find H264 bitstream filter\n" );
-            else
-            {
-                if (av_bsf_alloc( filter, &stream->filter ) < 0) return STATUS_UNSUCCESSFUL;
-                avcodec_parameters_copy( stream->filter->par_in, par );
-                av_bsf_init( stream->filter );
-                continue;
-            }
-        }
-        else if (codec_is_big_endian_pcm(par->codec_id))
-        {
-            /* WAVEFORMATEX does not contain endianness info, so this needs to be converted here.
-             * FFmpeg 8 dropped the AVBSFContext internals an out-of-tree bitstream filter relied
-             * on, so pass the packets through a null filter and byte-swap the samples ourselves. */
-            if (av_bsf_get_null_filter( &stream->filter ) < 0) return STATUS_UNSUCCESSFUL;
-            avcodec_parameters_copy( stream->filter->par_in, par );
-            avcodec_parameters_copy( stream->filter->par_out, par );
-            /* A track whose parameters avformat could not fully probe (zero
-             * channels, or a sample format that is not a whole number of bytes)
-             * cannot be byte-swapped. Leave it as a plain pass-through rather
-             * than failing: this is one stream of a file, and refusing it here
-             * makes the whole file unopenable, including its other streams. */
-            if (pcm_byte_order_reverse_bsf_init( par, stream->filter->par_out ) < 0)
-                WARN( "stream %u: cannot reverse PCM byte order, passing through unswapped\n", i );
-            else
-                stream->reverse_pcm = TRUE;
-            continue;
-        }
-
-        if (av_bsf_get_null_filter( &stream->filter ) < 0) return STATUS_UNSUCCESSFUL;
-        avcodec_parameters_copy( stream->filter->par_in, demuxer->ctx->streams[i]->codecpar );
-        avcodec_parameters_copy( stream->filter->par_out, demuxer->ctx->streams[i]->codecpar );
-    }
-
-    return STATUS_SUCCESS;
-}
-
-static int next_mov_atom( struct stream_context *context, UINT32 *type, UINT64 *size )
-{
-    struct
-    {
-        UINT32 size;
-        UINT32 type;
-    } atom;
-    int ret;
-
-    if ((ret = unix_read_callback( context, (uint8_t *)&atom, sizeof(atom) )) < 0) return ret;
-    if (!(*size = RtlUlongByteSwap( atom.size )) || (*size > 1 && *size < sizeof(atom))) return -1;
-    if (*size == 1 && (ret = unix_read_callback( context, (uint8_t *)size, sizeof(*size) )) < 0) return ret;
-    *size -= sizeof(atom);
-    *type = atom.type;
-    return 0;
-}
-
-static void parse_stream_names( struct demuxer *demuxer, UINT32 root, UINT64 size, int index )
-{
-    struct stream_context *context = demuxer->ctx->pb->opaque;
-    UINT64 end = context->position + size;
-    UINT32 atom;
-    char *name;
-
-    TRACE( "demuxer %p, root %s\n", demuxer, debugstr_fourcc(root) );
-
-    while (context->position < end && !next_mov_atom( context, &atom, &size ))
-    {
-#define CASE(l,h) (((UINT64)(h) << 32) | (l))
-        switch (CASE(root, atom))
-        {
-        case CASE(MAKEFOURCC('r','o','o','t'), MAKEFOURCC('m','o','o','v')):
-            parse_stream_names( demuxer, atom, size, 0 );
-            break;
-        case CASE(MAKEFOURCC('m','o','o','v'), MAKEFOURCC('t','r','a','k')):
-            parse_stream_names( demuxer, atom, size, index++ );
-            break;
-        case CASE(MAKEFOURCC('t','r','a','k'), MAKEFOURCC('u','d','t','a')):
-            parse_stream_names( demuxer, atom, size, index );
-            break;
-        case CASE(MAKEFOURCC('u','d','t','a'), MAKEFOURCC('n','a','m','e')):
-            if ((name = calloc( 1, size + 1 )))
-            {
-                unix_read_callback( context, (uint8_t *)name, size );
-                TRACE( "found name %s for stream %u\n", debugstr_a(name), index );
-                av_dict_set( &demuxer->ctx->streams[index]->metadata, "name", name, 0 );
-                free( name );
-                break;
-            }
-            /* fallthrough */
-        default:
-            unix_seek_callback( context, size, SEEK_CUR );
-            break;
-#undef CASE
-        }
-
-        /* Danganronpa V3: Killing Harmony uses a hacky IMFByteStream which cycles the position back to 0. */
-        if (!context->position) break;
-    }
-}
-
-static void parse_mp4_streams_metadata( struct demuxer *demuxer )
-{
-    struct stream_context *context = demuxer->ctx->pb->opaque;
-    int64_t pos = context->position;
-
-    if (context->length == -1) return;
-
-    unix_seek_callback( context, 0, SEEK_SET );
-    parse_stream_names( demuxer, MAKEFOURCC('r','o','o','t'), context->length, 0 );
-    unix_seek_callback( context, pos, SEEK_SET );
-}
-
-static void demuxer_free( struct demuxer *demuxer )
-{
-    unsigned int i;
-
-    for (i = 0; demuxer->streams && i < demuxer->ctx->nb_streams; i++)
-        av_bsf_free( &demuxer->streams[i].filter );
-    av_packet_free( &demuxer->last_packet );
-    free( demuxer->streams );
-    avformat_close_input( &demuxer->ctx );
-    /* avformat_open_input may free ctx on failure, but custom I/O stays ours. */
-    if (demuxer->io) av_freep( &demuxer->io->buffer );
-    avio_context_free( &demuxer->io );
-    free( demuxer );
+    return ntstatus_from_flagon( flagon_demuxer_check( params->mime_type ) );
 }
 
 NTSTATUS demuxer_create( void *arg )
 {
     struct demuxer_create_params *params = arg;
-    const char *ext = params->url ? strrchr( params->url, '.' ) : "";
-    const AVInputFormat *format;
-    struct demuxer *demuxer;
-    int ret;
+    struct stream_context *ctx = (struct stream_context *)(UINT_PTR)params->context;
+    const char *url = (const char *)(UINT_PTR)params->url;
+    struct flagon_demux_open_info open_info;
+    struct winedmo_unix_demuxer *d;
+    flagon_status_t st;
 
-    if (!ext) ext = "";
+    TRACE( "context %p, url %s\n", ctx, debugstr_a(url) );
 
-    TRACE( "context %p, url %s, mime %s\n", params->context, debugstr_a(params->url), debugstr_a(params->mime_type) );
+    if (!(d = calloc( 1, sizeof(*d) ))) return STATUS_NO_MEMORY;
+    d->stream_context = ctx;
 
-    if (!(demuxer = calloc( 1, sizeof(*demuxer) ))) return STATUS_NO_MEMORY;
-    demuxer->stream_context = params->context;
-
-    if (!(demuxer->ctx = avformat_alloc_context())) goto failed;
-    if (!(demuxer->io = avio_alloc_context( NULL, 0, 0, params->context, unix_read_callback, NULL, unix_seek_callback ))) goto failed;
-    demuxer->ctx->pb = demuxer->io;
-    demuxer->ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
-
-    if ((ret = avformat_open_input( &demuxer->ctx, NULL, NULL, NULL )) < 0)
+    st = flagon_demuxer_create( url, unix_read_callback, unix_seek_callback, ctx, &open_info, &d->impl );
+    if (st != FLAGON_OK)
     {
-        ERR( "Failed to open input, error %s.\n", debugstr_averr(ret) );
-        goto failed;
-    }
-    format = demuxer->ctx->iformat;
-
-    if ((params->duration = get_context_duration( demuxer->ctx )) == AV_NOPTS_VALUE ||
-        strstr( format->name, "mp3" ))
-    {
-        if ((ret = avformat_find_stream_info( demuxer->ctx, NULL )) < 0)
-        {
-            ERR( "Failed to find stream info, error %s.\n", debugstr_averr(ret) );
-            goto failed;
-        }
-        params->duration = get_context_duration( demuxer->ctx );
-    }
-    if (!(demuxer->streams = calloc( demuxer->ctx->nb_streams, sizeof(*demuxer->streams) ))) goto failed;
-    if (demuxer_create_streams( demuxer )) goto failed;
-
-    params->demuxer.handle = (UINT_PTR)demuxer;
-    params->stream_count = demuxer->ctx->nb_streams;
-    if (strstr( format->name, "mp4" )) strcpy( params->mime_type, "video/mp4" );
-    else if (strstr( format->name, "avi" )) strcpy( params->mime_type, "video/avi" );
-    else if (strstr( format->name, "mpeg" )) strcpy( params->mime_type, "video/mpeg" );
-    else if (strstr( format->name, "mp3" )) strcpy( params->mime_type, "audio/mp3" );
-    else if (strstr( format->name, "wav" )) strcpy( params->mime_type, "audio/wav" );
-    else if (strstr( format->name, "asf" ))
-    {
-        if (!strcmp( ext, ".wma" )) strcpy( params->mime_type, "audio/x-ms-wma" );
-        else if (!strcmp( ext, ".wmv" )) strcpy( params->mime_type, "video/x-ms-wmv" );
-        else strcpy( params->mime_type, "video/x-ms-asf" );
-    }
-    else if (strstr( format->name, "ogg" ))
-    {
-        if (!strcmp( ext, ".oga" ) || !strcmp( ext, ".opus" )) strcpy( params->mime_type, "audio/ogg" );
-        else strcpy( params->mime_type, "video/ogg" );
-    }
-    else
-    {
-        FIXME( "Unknown MIME type for format %s, url %s\n", debugstr_a(format->name), debugstr_a(params->url) );
-        strcpy( params->mime_type, "video/x-application" );
+        WARN( "flagon_demuxer_create failed (%d)\n", st );
+        free( d );
+        return ntstatus_from_flagon( st );
     }
 
-    if (strstr( format->name, "mp4" )) parse_mp4_streams_metadata( demuxer );
+    params->demuxer.handle = (UINT_PTR)d;
+    params->stream_count = open_info.stream_count;
+    params->duration = open_info.duration;
+    memcpy( params->mime_type, open_info.mime_type, sizeof(params->mime_type) );
     return STATUS_SUCCESS;
-
-failed:
-    demuxer_free( demuxer );
-    return STATUS_UNSUCCESSFUL;
 }
 
 NTSTATUS demuxer_destroy( void *arg )
 {
     struct demuxer_destroy_params *params = arg;
-    struct demuxer *demuxer = get_demuxer( params->demuxer );
+    struct winedmo_unix_demuxer *d = get_demuxer( params->demuxer );
 
-    TRACE( "demuxer %p\n", demuxer );
+    TRACE( "demuxer %p\n", d );
+    if (!d) return STATUS_SUCCESS;
 
-    params->context = demuxer->stream_context;
-    demuxer_free( demuxer );
+    params->context = (UINT_PTR)d->stream_context;
+    flagon_demuxer_destroy( d->impl );
+    free( d );
     return STATUS_SUCCESS;
-}
-
-static NTSTATUS demuxer_filter_packet( struct demuxer *demuxer, AVPacket **packet )
-{
-    struct stream *stream;
-    int i, ret;
-
-    do
-    {
-        if ((*packet = demuxer->last_packet)) return STATUS_SUCCESS;
-        if (!(*packet = av_packet_alloc())) return STATUS_NO_MEMORY;
-
-        if (!(stream = demuxer->last_stream)) ret = 0;
-        else
-        {
-            if (!(ret = av_bsf_receive_packet( stream->filter, *packet )))
-            {
-                if (stream->reverse_pcm &&
-                    (ret = pcm_byte_order_reverse_bsf_filter( stream->filter->par_in, *packet )) < 0)
-                {
-                    WARN( "Failed to byte-swap PCM packet, error %s.\n", debugstr_averr( ret ) );
-                    av_packet_free( packet );
-                    return STATUS_UNSUCCESSFUL;
-                }
-                return STATUS_SUCCESS;
-            }
-            if (ret == AVERROR_EOF) stream->eos = TRUE;
-            if (!ret || ret == AVERROR_EOF || ret == AVERROR(EAGAIN)) ret = 0;
-            else WARN( "Failed to read packet from filter, error %s.\n", debugstr_averr( ret ) );
-            stream = demuxer->last_stream = NULL;
-        }
-
-        if (!ret && !(ret = av_read_frame( demuxer->ctx, *packet )))
-        {
-            stream = demuxer->streams + (*packet)->stream_index;
-            ret = av_bsf_send_packet( stream->filter, (*packet) );
-            if (ret < 0) WARN( "Failed to send packet to filter, error %s.\n", debugstr_averr( ret ) );
-            else demuxer->last_stream = stream;
-        }
-        av_packet_free( packet );
-
-        if (ret == AVERROR_EOF)
-        {
-            for (i = 0; ret == AVERROR_EOF && i < demuxer->ctx->nb_streams; i++)
-            {
-                if (demuxer->streams[i].eos) continue;
-                stream = demuxer->streams + i;
-                ret = av_bsf_send_packet( stream->filter, NULL );
-                if (ret < 0) WARN( "Failed to send packet to filter, error %s.\n", debugstr_averr( ret ) );
-                else demuxer->last_stream = stream;
-            }
-
-            if (ret == AVERROR_EOF) return STATUS_END_OF_FILE;
-        }
-    } while (!ret || ret == AVERROR(EAGAIN));
-
-    ERR( "Failed to read packet from demuxer %p, error %s.\n", demuxer, debugstr_averr( ret ) );
-    return STATUS_END_OF_FILE;
 }
 
 NTSTATUS demuxer_read( void *arg )
 {
     struct demuxer_read_params *params = arg;
-    struct demuxer *demuxer = get_demuxer( params->demuxer );
-    struct sample *sample = &params->sample;
-    UINT capacity = params->sample.size;
-    AVStream *stream;
-    AVPacket *packet;
-    NTSTATUS status;
+    struct winedmo_unix_demuxer *d = get_demuxer( params->demuxer );
+    struct flagon_demux_packet_info pkt_info;
+    flagon_status_t st;
 
-    TRACE( "demuxer %p, capacity %#x\n", demuxer, capacity );
+    if (!d) return STATUS_INVALID_PARAMETER;
 
-    if ((status = demuxer_filter_packet( demuxer, &packet ))) return status;
+    st = flagon_demuxer_read( d->impl, (void *)(UINT_PTR)params->sample.data,
+                              (uint32_t)params->sample.size, &pkt_info );
+    params->sample.size = pkt_info.size;
+    if (st != FLAGON_OK) return ntstatus_from_flagon( st );
 
-    params->sample.size = packet->size;
-    if ((capacity < packet->size))
-    {
-        demuxer->last_packet = packet;
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    stream = demuxer->ctx->streams[packet->stream_index];
-    sample->pts = get_stream_time( stream, packet->pts );
-    sample->dts = get_stream_time( stream, packet->dts );
-    sample->duration = get_stream_time( stream, packet->duration );
-    if (packet->flags & AV_PKT_FLAG_KEY) sample->flags |= SAMPLE_FLAG_SYNC_POINT;
-    memcpy( (void *)(UINT_PTR)sample->data, packet->data, packet->size );
-    params->stream = packet->stream_index;
-    av_packet_free( &packet );
-    demuxer->last_packet = NULL;
-
+    params->stream = pkt_info.stream;
+    params->sample.pts = pkt_info.pts;
+    params->sample.dts = pkt_info.dts;
+    params->sample.duration = pkt_info.duration;
+    if (pkt_info.flags & FLAGON_DEMUX_PKT_FLAG_SYNC_POINT)
+        params->sample.flags |= SAMPLE_FLAG_SYNC_POINT;
     return STATUS_SUCCESS;
 }
 
 NTSTATUS demuxer_seek( void *arg )
 {
     struct demuxer_seek_params *params = arg;
-    struct demuxer *demuxer = get_demuxer( params->demuxer );
-    int64_t timestamp = params->timestamp * AV_TIME_BASE / 10000000;
-    int i, ret;
+    struct winedmo_unix_demuxer *d = get_demuxer( params->demuxer );
 
-    TRACE( "demuxer %p, timestamp 0x%s\n", demuxer, wine_dbgstr_longlong( params->timestamp ) );
-
-    if ((ret = avformat_seek_file( demuxer->ctx, -1, 0, timestamp, timestamp, 0 )) < 0)
-    {
-        ERR( "Failed to seek demuxer %p, error %s.\n", demuxer, debugstr_averr(ret) );
-        return STATUS_UNSUCCESSFUL;
-    }
-
-    for (i = 0; i < demuxer->ctx->nb_streams; i++)
-    {
-        av_bsf_flush( demuxer->streams[i].filter );
-        demuxer->streams[i].eos = FALSE;
-    }
-    av_packet_free( &demuxer->last_packet );
-    demuxer->last_stream = NULL;
-
-    return STATUS_SUCCESS;
+    if (!d) return STATUS_INVALID_PARAMETER;
+    return ntstatus_from_flagon( flagon_demuxer_seek( d->impl, params->timestamp ) );
 }
 
 NTSTATUS demuxer_stream_lang( void *arg )
 {
     struct demuxer_stream_lang_params *params = arg;
-    struct demuxer *demuxer = get_demuxer( params->demuxer );
-    AVStream *stream = demuxer->ctx->streams[params->stream];
-    AVDictionaryEntry *tag;
+    struct winedmo_unix_demuxer *d = get_demuxer( params->demuxer );
 
-    TRACE( "demuxer %p, stream %u\n", demuxer, params->stream );
-
-    if (!(tag = av_dict_get( stream->metadata, "language", NULL, AV_DICT_IGNORE_SUFFIX )))
-        return STATUS_NOT_FOUND;
-
-    lstrcpynA( params->buffer, tag->value, ARRAY_SIZE( params->buffer ) );
-    return STATUS_SUCCESS;
+    if (!d) return STATUS_INVALID_PARAMETER;
+    return ntstatus_from_flagon( flagon_demuxer_stream_lang( d->impl, params->stream,
+                                                             params->buffer, sizeof(params->buffer) ) );
 }
 
 NTSTATUS demuxer_stream_name( void *arg )
 {
     struct demuxer_stream_name_params *params = arg;
-    struct demuxer *demuxer = get_demuxer( params->demuxer );
-    AVStream *stream = demuxer->ctx->streams[params->stream];
-    AVDictionaryEntry *tag;
+    struct winedmo_unix_demuxer *d = get_demuxer( params->demuxer );
 
-    TRACE( "demuxer %p, stream %u\n", demuxer, params->stream );
-
-    if (!(tag = av_dict_get( stream->metadata, "title", NULL, AV_DICT_IGNORE_SUFFIX )) &&
-        !(tag = av_dict_get( stream->metadata, "name", NULL, AV_DICT_IGNORE_SUFFIX )))
-        return STATUS_NOT_FOUND;
-
-    lstrcpynA( params->buffer, tag->value, ARRAY_SIZE( params->buffer ) );
-    return STATUS_SUCCESS;
+    if (!d) return STATUS_INVALID_PARAMETER;
+    return ntstatus_from_flagon( flagon_demuxer_stream_name( d->impl, params->stream,
+                                                             params->buffer, sizeof(params->buffer) ) );
 }
 
 NTSTATUS demuxer_stream_type( void *arg )
 {
     struct demuxer_stream_type_params *params = arg;
-    struct demuxer *demuxer = get_demuxer( params->demuxer );
-    AVStream *stream = demuxer->ctx->streams[params->stream];
-    AVCodecParameters *par = demuxer->streams[params->stream].filter->par_out;
+    struct winedmo_unix_demuxer *d = get_demuxer( params->demuxer );
+    struct flagon_stream_info info;
+    flagon_status_t st;
 
-    TRACE( "demuxer %p, stream %u, stream %p, index %u\n", demuxer, params->stream, stream, stream->index );
+    if (!d) return STATUS_INVALID_PARAMETER;
+    if ((st = flagon_demuxer_stream_info( d->impl, params->stream, &info )) != FLAGON_OK)
+        return ntstatus_from_flagon( st );
 
-    return media_type_from_codec_params( par, &stream->sample_aspect_ratio,
-                                         &stream->avg_frame_rate, 0, &params->media_type );
+    return media_type_from_stream_info( &info, 0, &params->media_type );
 }
 
 #endif /* HAVE_FFMPEG */

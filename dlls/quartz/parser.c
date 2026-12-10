@@ -56,14 +56,6 @@ struct async_reader_stream
     UINT64 size;
 };
 
-struct demux_buffer
-{
-    IMediaBuffer IMediaBuffer_iface;
-    BYTE *data;
-    DWORD capacity;
-    DWORD length;
-};
-
 struct parser_source
 {
     struct strmbase_source pin;
@@ -185,70 +177,6 @@ static NTSTATUS CDECL async_stream_read(struct winedmo_stream *iface, BYTE *buff
     *size = to_read;
     return STATUS_SUCCESS;
 }
-
-/* ======================== IMediaBuffer for winedmo_demuxer_read ======================== */
-
-static inline struct demux_buffer *demux_buffer_from_iface(IMediaBuffer *iface)
-{
-    return CONTAINING_RECORD(iface, struct demux_buffer, IMediaBuffer_iface);
-}
-
-static HRESULT WINAPI demux_buffer_QueryInterface(IMediaBuffer *iface, REFIID iid, void **out)
-{
-    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMediaBuffer))
-    {
-        *out = iface;
-        return S_OK;
-    }
-    *out = NULL;
-    return E_NOINTERFACE;
-}
-
-static ULONG WINAPI demux_buffer_AddRef(IMediaBuffer *iface)
-{
-    return 2;
-}
-
-static ULONG WINAPI demux_buffer_Release(IMediaBuffer *iface)
-{
-    return 1;
-}
-
-static HRESULT WINAPI demux_buffer_SetLength(IMediaBuffer *iface, DWORD length)
-{
-    struct demux_buffer *buf = demux_buffer_from_iface(iface);
-    if (length > buf->capacity)
-        return E_INVALIDARG;
-    buf->length = length;
-    return S_OK;
-}
-
-static HRESULT WINAPI demux_buffer_GetMaxLength(IMediaBuffer *iface, DWORD *max_length)
-{
-    struct demux_buffer *buf = demux_buffer_from_iface(iface);
-    *max_length = buf->capacity;
-    return S_OK;
-}
-
-static HRESULT WINAPI demux_buffer_GetBufferAndLength(IMediaBuffer *iface, BYTE **data, DWORD *length)
-{
-    struct demux_buffer *buf = demux_buffer_from_iface(iface);
-    if (data)
-        *data = buf->data;
-    if (length)
-        *length = buf->length;
-    return S_OK;
-}
-
-static const IMediaBufferVtbl demux_buffer_vtbl =
-{
-    demux_buffer_QueryInterface,
-    demux_buffer_AddRef,
-    demux_buffer_Release,
-    demux_buffer_SetLength,
-    demux_buffer_GetMaxLength,
-    demux_buffer_GetBufferAndLength,
-};
 
 /* ======================== Format conversion: winedmo -> AM_MEDIA_TYPE ======================== */
 
@@ -805,7 +733,7 @@ static void parser_remove_output_pins(struct parser *filter)
 /* ======================== Streaming Thread ======================== */
 
 static HRESULT parser_deliver_packet(struct parser_source *pin, const BYTE *data, DWORD len,
-        const DMO_OUTPUT_DATA_BUFFER *dmo_buf)
+        const struct winedmo_demux_packet *pkt)
 {
     DWORD offset = 0;
     HRESULT hr = S_OK;
@@ -836,17 +764,17 @@ static HRESULT parser_deliver_packet(struct parser_source *pin, const BYTE *data
         memcpy(dst, data + offset, chunk);
 
         IMediaSample_SetActualDataLength(sample, chunk);
-        IMediaSample_SetSyncPoint(sample, (!offset && (dmo_buf->dwStatus & DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT)) ? TRUE : FALSE);
+        IMediaSample_SetSyncPoint(sample, (!offset && (pkt->flags & WINEDMO_DEMUX_FLAG_SYNC_POINT)) ? TRUE : FALSE);
         IMediaSample_SetPreroll(sample, FALSE);
         IMediaSample_SetDiscontinuity(sample, pin->discontinuity ? TRUE : FALSE);
         pin->discontinuity = false;
 
-        if (!offset && (dmo_buf->dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIME))
+        if (!offset && (pkt->flags & WINEDMO_DEMUX_FLAG_HAS_PTS))
         {
-            REFERENCE_TIME start = dmo_buf->rtTimestamp >= 0 ? dmo_buf->rtTimestamp : 0;
+            REFERENCE_TIME start = pkt->pts >= 0 ? pkt->pts : 0;
             REFERENCE_TIME end = start;
-            if (dmo_buf->dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH && dmo_buf->rtTimelength > 0)
-                end = start + dmo_buf->rtTimelength;
+            if ((pkt->flags & WINEDMO_DEMUX_FLAG_HAS_DURATION) && pkt->duration > 0)
+                end = start + pkt->duration;
             IMediaSample_SetTime(sample, &start, &end);
         }
         else
@@ -868,19 +796,17 @@ static HRESULT parser_deliver_packet(struct parser_source *pin, const BYTE *data
 static DWORD WINAPI parser_stream_thread(void *arg)
 {
     struct parser *filter = arg;
-    struct demux_buffer buf = {0};
-    DMO_OUTPUT_DATA_BUFFER dmo_buf;
+    DWORD buf_cap = 65536;
+    BYTE *buf_data;
     unsigned int i;
 
-    buf.IMediaBuffer_iface.lpVtbl = &demux_buffer_vtbl;
-    buf.capacity = 65536;
-    buf.data = malloc(buf.capacity);
-    if (!buf.data)
+    buf_data = malloc(buf_cap);
+    if (!buf_data)
         return 0;
 
     for (;;)
     {
-        UINT stream_idx = 0, needed = 0;
+        struct winedmo_demux_packet pkt = {0};
         NTSTATUS status;
         struct parser_source *target = NULL;
 
@@ -901,25 +827,18 @@ static DWORD WINAPI parser_stream_thread(void *arg)
             break;
         }
 
-        memset(&dmo_buf, 0, sizeof(dmo_buf));
-        dmo_buf.pBuffer = &buf.IMediaBuffer_iface;
-        buf.length = 0;
-
-        status = winedmo_demuxer_read(filter->demuxer, &stream_idx, &dmo_buf, &needed);
-        if (status == STATUS_BUFFER_TOO_SMALL && needed > buf.capacity)
+        status = winedmo_demuxer_read_raw(filter->demuxer, buf_data, buf_cap, &pkt);
+        if (status == STATUS_BUFFER_TOO_SMALL && pkt.size > buf_cap)
         {
-            BYTE *new_data = realloc(buf.data, needed);
+            BYTE *new_data = realloc(buf_data, pkt.size);
             if (!new_data)
             {
                 LeaveCriticalSection(&filter->demux_cs);
                 break;
             }
-            buf.data = new_data;
-            buf.capacity = needed;
-            memset(&dmo_buf, 0, sizeof(dmo_buf));
-            dmo_buf.pBuffer = &buf.IMediaBuffer_iface;
-            buf.length = 0;
-            status = winedmo_demuxer_read(filter->demuxer, &stream_idx, &dmo_buf, &needed);
+            buf_data = new_data;
+            buf_cap = pkt.size;
+            status = winedmo_demuxer_read_raw(filter->demuxer, buf_data, buf_cap, &pkt);
         }
 
         if (status == STATUS_END_OF_FILE)
@@ -948,27 +867,27 @@ static DWORD WINAPI parser_stream_thread(void *arg)
 
         if (status != STATUS_SUCCESS)
         {
-            WARN("winedmo_demuxer_read failed, status %#lx.\n", status);
+            WARN("winedmo_demuxer_read_raw failed, status %#lx.\n", status);
             LeaveCriticalSection(&filter->demux_cs);
             break;
         }
 
         for (i = 0; i < filter->source_count; ++i)
         {
-            if (filter->sources[i]->stream_index == stream_idx)
+            if (filter->sources[i]->stream_index == pkt.stream)
             {
                 target = filter->sources[i];
                 break;
             }
         }
 
-        if (target && target->pin.pin.peer && target->pin.pMemInputPin && buf.length > 0)
-            parser_deliver_packet(target, buf.data, buf.length, &dmo_buf);
+        if (target && target->pin.pin.peer && target->pin.pMemInputPin && pkt.size > 0)
+            parser_deliver_packet(target, buf_data, pkt.size, &pkt);
 
         LeaveCriticalSection(&filter->demux_cs);
     }
 
-    free(buf.data);
+    free(buf_data);
     return 0;
 }
 

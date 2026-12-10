@@ -440,8 +440,10 @@ static void init_paths(void)
 
     if ((build_dir = remove_tail( ntdll_dir, "/dlls/ntdll" )))
     {
+        char *wow64_path = build_path( build_dir, "loader-wow64" );
         wineloader = build_path( build_dir, "loader/wine" );
-        alt_build_dir = realpath_dirname( build_path( build_dir, "loader-wow64" ));
+        alt_build_dir = realpath_dirname( wow64_path );
+        free( wow64_path );
     }
 #ifdef __APPLE__
     else if ((bundle_contents = remove_tail( ntdll_dir, "/Frameworks" )) &&
@@ -656,8 +658,18 @@ static int exec_wineserver( pid_t *pid, char **argv )
 
     if ((path = getenv( "PATH" )))
     {
-        for (path = strtok( strdup( path ), ":" ); path; path = strtok( NULL, ":" ))
-            if (!build_path_and_exec( pid, path, "wineserver", argv )) return 0;
+        char *path_copy = strdup( path );
+        if (path_copy)
+        {
+            char *p;
+            for (p = strtok( path_copy, ":" ); p; p = strtok( NULL, ":" ))
+                if (!build_path_and_exec( pid, p, "wineserver", argv ))
+                {
+                    free( path_copy );
+                    return 0;
+                }
+            free( path_copy );
+        }
     }
     return build_path_and_exec( pid, BINDIR, "wineserver", argv );
 }
@@ -2038,8 +2050,12 @@ static void load_ntdll_functions( HMODULE module )
     {
         BOOL *enabled = (void *)find_named_export( module, exports, "__wine_qpc_fast" );
 
-        *p__wine_unix_call_dispatcher = __wine_unix_call_dispatcher_qpc;
-        *enabled = TRUE;
+        if (enabled)
+        {
+            *p__wine_unix_call_dispatcher = __wine_unix_call_dispatcher_qpc;
+            *enabled = TRUE;
+        }
+        else use_fast_qpc = FALSE;
     }
 #endif
 #undef GET_FUNC

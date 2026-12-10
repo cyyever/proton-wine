@@ -211,6 +211,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [latentDisplayModes release];
         [originalDisplayModes release];
         [keyWindows release];
+        [lastFlagsChanged release];
+        [mouseCaptureWindow release];
         [eventQueues release];
         [eventQueuesLock release];
         if (requestsManipQueue) dispatch_release(requestsManipQueue);

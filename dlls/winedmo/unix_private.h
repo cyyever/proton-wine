@@ -22,32 +22,9 @@
 
 #include <stdint.h>
 
-#ifdef HAVE_FFMPEG
-#include <libavutil/avutil.h>
-#include <libavutil/channel_layout.h>
-#include <libavutil/imgutils.h>
-#include <libavformat/avformat.h>
-#include <libavcodec/avcodec.h>
-#ifdef HAVE_LIBAVCODEC_BSF_H
-# include <libavcodec/bsf.h>
-#endif
-#include <libswscale/swscale.h>
-#include <libswresample/swresample.h>
-#else
-typedef struct AVFormatContext AVFormatContext;
-typedef struct AVCodecParameters AVCodecParameters;
-typedef struct AVRational AVRational;
-#endif /* HAVE_FFMPEG */
-
 #include "unixlib.h"
 #include "wine/debug.h"
-
-/* libavcodec/pcm_byte_order_reverse_bsf.c */
-#ifdef HAVE_FFMPEG
-extern enum AVCodecID pcm_byte_order_reverse_codec_id( enum AVCodecID codec_id );
-extern int pcm_byte_order_reverse_bsf_init( const AVCodecParameters *par_in, AVCodecParameters *par_out );
-extern int pcm_byte_order_reverse_bsf_filter( const AVCodecParameters *par_in, AVPacket *pkt );
-#endif
+#include <flagon_media.h>
 
 /* unixlib.c */
 extern int64_t unix_seek_callback( void *opaque, int64_t offset, int whence );
@@ -64,10 +41,15 @@ extern NTSTATUS demuxer_stream_name( void * );
 extern NTSTATUS demuxer_stream_type( void * );
 
 /* unix_media_type.c */
-extern NTSTATUS media_type_from_codec_params( const AVCodecParameters *params, const AVRational *sar, const AVRational *fps,
-                                              UINT32 align, struct media_type *media_type );
+extern NTSTATUS media_type_from_stream_info( const struct flagon_stream_info *info,
+                                             UINT32 align, struct media_type *media_type );
 
-/* unix_transform.c */
+/* unix_transform.c (shared Flagon ABI mappers + transform unixcalls) */
+extern NTSTATUS ntstatus_from_flagon( flagon_status_t st );
+extern flagon_pix_fmt_t pix_fmt_from_guid( const GUID *subtype );
+extern flagon_sample_fmt_t sample_fmt_from_winedmo( const struct winedmo_audio_format *fmt );
+extern void fill_video_format( struct flagon_video_format *dst, const struct winedmo_video_format *src );
+
 extern NTSTATUS video_converter_create( void * );
 extern NTSTATUS video_converter_destroy( void * );
 extern NTSTATUS video_converter_convert( void * );

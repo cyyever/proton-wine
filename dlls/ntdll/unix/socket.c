@@ -1078,7 +1078,7 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
 
     if (status == STATUS_ALERTED)
     {
-        ULONG_PTR information;
+        ULONG_PTR information = 0;
 
         status = try_recv( fd, async, &information );
         if (status == STATUS_DEVICE_NOT_READY && (force_async || !nonblocking))
@@ -1712,7 +1712,7 @@ static BOOL async_transmit_proc( void *user, ULONG_PTR *info, unsigned int *stat
 static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
                                IO_STATUS_BLOCK *io, int fd, const struct afd_transmit_params *params )
 {
-    int file_fd, file_needs_close = FALSE;
+    int file_fd = -1, file_needs_close = FALSE;
     struct async_transmit_ioctl *async;
     enum server_fd_type file_type;
     union unix_sockaddr addr;
@@ -1729,22 +1729,26 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
     {
         if ((status = server_get_unix_fd( ULongToHandle( params->file ), 0, &file_fd, &file_needs_close, &file_type, NULL )))
             return status;
-        if (file_needs_close) close( file_fd );
 
         if (file_type != FD_TYPE_FILE)
         {
+            if (file_needs_close) close( file_fd );
             FIXME( "unsupported file type %#x\n", file_type );
             return STATUS_NOT_IMPLEMENTED;
         }
     }
 
     if (!(async = (struct async_transmit_ioctl *)alloc_fileio( sizeof(*async), async_transmit_proc, handle )))
+    {
+        if (file_needs_close) close( file_fd );
         return STATUS_NO_MEMORY;
+    }
 
     async->file = ULongToHandle( params->file );
     async->buffer_size = params->buffer_size ? params->buffer_size : 65536;
     if (!(async->buffer = malloc( async->buffer_size )))
     {
+        if (file_needs_close) close( file_fd );
         release_fileio( &async->io );
         return STATUS_NO_MEMORY;
     }
@@ -1776,7 +1780,7 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
 
     if (status == STATUS_ALERTED)
     {
-        ULONG_PTR information;
+        ULONG_PTR information = 0;
 
         status = try_transmit( fd, file_fd, async );
         if (status == STATUS_DEVICE_NOT_READY)
@@ -1785,6 +1789,8 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
         information = async->head_cursor + async->file_cursor + async->tail_cursor;
         set_async_direct_result( &wait_handle, options, io, status, information, TRUE );
     }
+
+    if (file_needs_close) close( file_fd );
 
     if (status != STATUS_PENDING)
         release_fileio( &async->io );

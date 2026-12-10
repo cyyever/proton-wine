@@ -96,77 +96,15 @@ static HRESULT wm_copy_media_type(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
     return S_OK;
 }
 
-/* ---- Minimal reusable IMediaBuffer for winedmo_demuxer_read ---- */
+/* ---- Reusable raw byte buffer for winedmo_demuxer_read_raw ---- */
 
-struct demux_media_buffer
+struct demux_raw_buffer
 {
-    IMediaBuffer IMediaBuffer_iface;
     BYTE *data;
     DWORD capacity;
-    DWORD length;
 };
 
-static inline struct demux_media_buffer *demux_buffer_from_iface(IMediaBuffer *iface)
-{
-    return CONTAINING_RECORD(iface, struct demux_media_buffer, IMediaBuffer_iface);
-}
-
-static HRESULT WINAPI demux_buffer_QueryInterface(IMediaBuffer *iface, REFIID iid, void **out)
-{
-    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMediaBuffer))
-    {
-        *out = iface;
-        return S_OK;
-    }
-    *out = NULL;
-    return E_NOINTERFACE;
-}
-
-static ULONG WINAPI demux_buffer_AddRef(IMediaBuffer *iface)
-{
-    return 2;
-}
-
-static ULONG WINAPI demux_buffer_Release(IMediaBuffer *iface)
-{
-    return 1;
-}
-
-static HRESULT WINAPI demux_buffer_SetLength(IMediaBuffer *iface, DWORD len)
-{
-    struct demux_media_buffer *buf = demux_buffer_from_iface(iface);
-    if (len > buf->capacity)
-        return E_INVALIDARG;
-    buf->length = len;
-    return S_OK;
-}
-
-static HRESULT WINAPI demux_buffer_GetMaxLength(IMediaBuffer *iface, DWORD *max_len)
-{
-    struct demux_media_buffer *buf = demux_buffer_from_iface(iface);
-    *max_len = buf->capacity;
-    return S_OK;
-}
-
-static HRESULT WINAPI demux_buffer_GetBufferAndLength(IMediaBuffer *iface, BYTE **data, DWORD *len)
-{
-    struct demux_media_buffer *buf = demux_buffer_from_iface(iface);
-    if (data) *data = buf->data;
-    if (len) *len = buf->length;
-    return S_OK;
-}
-
-static const IMediaBufferVtbl demux_buffer_vtbl =
-{
-    demux_buffer_QueryInterface,
-    demux_buffer_AddRef,
-    demux_buffer_Release,
-    demux_buffer_SetLength,
-    demux_buffer_GetMaxLength,
-    demux_buffer_GetBufferAndLength,
-};
-
-static BOOL demux_buffer_reserve(struct demux_media_buffer *buf, DWORD needed)
+static BOOL demux_buffer_reserve(struct demux_raw_buffer *buf, DWORD needed)
 {
     BYTE *new_data;
     DWORD new_cap;
@@ -358,7 +296,7 @@ struct wm_reader
 
     struct winedmo_stream winedmo_stream;
     struct winedmo_demuxer demuxer;
-    struct demux_media_buffer demux_buf;
+    struct demux_raw_buffer demux_buf;
     BOOL demuxer_eos;
     BOOL demuxer_started;
 
@@ -2299,41 +2237,39 @@ static void wm_stream_pull_audio_frames(struct wm_stream *stream)
     }
 }
 
-static void wm_stream_pull_resampler_frames(struct wm_stream *stream, QWORD base_pts)
+static void wm_stream_pull_resampler_frames(struct wm_stream *stream)
 {
     DWORD block_align = max(1u, (DWORD)(stream->out_channels * stream->out_bits_per_sample / 8));
-    DWORD avg_bytes = max(1u, (DWORD)stream->out_sample_rate * block_align);
     DWORD chunk_cap = WM_AUDIO_MAX_CHUNK - (WM_AUDIO_MAX_CHUNK % block_align);
-    QWORD cur_pts = base_pts;
     if (!chunk_cap) chunk_cap = block_align;
 
     for (;;)
     {
-        UINT32 out_size = 0, remaining = 0;
+        struct winedmo_decoder_output_info info = {0};
         NTSTATUS status;
         BYTE *buf;
 
         if (!(buf = malloc(chunk_cap)))
             break;
 
-        status = winedmo_audio_resampler_pull(stream->audio_resampler, buf, chunk_cap, &out_size, &remaining);
-        if (status != STATUS_SUCCESS || !out_size)
+        status = winedmo_audio_resampler_pull(stream->audio_resampler, buf, chunk_cap, &info);
+        if (status != STATUS_SUCCESS || !info.size)
         {
             free(buf);
             break;
         }
 
         {
-            QWORD dur = (QWORD)out_size * 10000000 / avg_bytes;
+            QWORD pts = (info.flags & WINEDMO_DECODER_OUT_FLAG_HAS_PTS) && info.pts >= 0 ? (QWORD)info.pts : 0;
+            QWORD dur = info.duration > 0 ? (QWORD)info.duration : 0;
             DWORD flags = wm_stream_take_flags(stream, WM_SF_CLEANPOINT);
-            if (!flagon_wm_queue_push_owned(stream->queue, buf, out_size, cur_pts, dur, flags))
+            if (!flagon_wm_queue_push_owned(stream->queue, buf, info.size, pts, dur, flags))
             {
                 free(buf);
                 break;
             }
-            cur_pts += dur;
         }
-        if (!remaining)
+        if (!info.remaining)
             break;
     }
 }
@@ -2389,8 +2325,10 @@ static void wm_stream_process_packet(struct wm_stream *stream, const BYTE *data,
             if (status == STATUS_DEVICE_BUSY)
             {
                 wm_stream_pull_video_frames(stream);
-                winedmo_video_decoder_process_input(stream->decoder, &pkt);
+                status = winedmo_video_decoder_process_input(stream->decoder, &pkt);
             }
+            if (status)
+                WARN("winedmo_video_decoder_process_input returned %#lx.\n", status);
             wm_stream_pull_video_frames(stream);
         }
     }
@@ -2400,8 +2338,16 @@ static void wm_stream_process_packet(struct wm_stream *stream, const BYTE *data,
         {
             if (stream->audio_resampler.handle)
             {
-                if (!winedmo_audio_resampler_push(stream->audio_resampler, data, size))
-                    wm_stream_pull_resampler_frames(stream, qpts);
+                struct winedmo_decoder_packet pkt =
+                {
+                    .data = data,
+                    .size = size,
+                    .flags = has_pts ? WINEDMO_DECODER_PKT_FLAG_HAS_PTS : 0,
+                    .pts = has_pts ? pts : 0,
+                    .duration = duration > 0 ? duration : 0,
+                };
+                if (!winedmo_audio_resampler_push(stream->audio_resampler, &pkt))
+                    wm_stream_pull_resampler_frames(stream);
             }
             else
             {
@@ -2445,7 +2391,7 @@ static void wm_stream_drain_decoder(struct wm_stream *stream)
         else if (stream->audio_resampler.handle)
         {
             winedmo_audio_resampler_drain(stream->audio_resampler);
-            wm_stream_pull_resampler_frames(stream, 0);
+            wm_stream_pull_resampler_frames(stream);
         }
     }
 }
@@ -2493,7 +2439,6 @@ static void close_demuxer_and_streams(struct wm_reader *reader)
     free(reader->demux_buf.data);
     reader->demux_buf.data = NULL;
     reader->demux_buf.capacity = 0;
-    reader->demux_buf.length = 0;
     reader->demuxer_eos = FALSE;
     reader->demuxer_started = FALSE;
 }
@@ -2508,7 +2453,6 @@ static HRESULT init_stream(struct wm_reader *reader)
 
     reader->winedmo_stream.p_seek = wm_stream_seek_cb;
     reader->winedmo_stream.p_read = wm_stream_read_cb;
-    reader->demux_buf.IMediaBuffer_iface.lpVtbl = &demux_buffer_vtbl;
 
     status = winedmo_demuxer_create(reader->filename, &reader->winedmo_stream, stream_size,
                                     &reader->duration, &raw_stream_count, mime_type, &reader->demuxer);
@@ -2691,8 +2635,7 @@ static HRESULT wm_allocate_sample_unlocked(IWMReaderAllocatorEx *allocator,
 
 static HRESULT wm_reader_demux_one_packet(struct wm_reader *reader)
 {
-    UINT demux_idx = 0, buf_size = 0;
-    DMO_OUTPUT_DATA_BUFFER output;
+    struct winedmo_demux_packet pkt = {0};
     struct wm_stream *stream;
     NTSTATUS status;
 
@@ -2701,14 +2644,11 @@ static HRESULT wm_reader_demux_one_packet(struct wm_reader *reader)
 
     for (;;)
     {
-        memset(&output, 0, sizeof(output));
-        output.pBuffer = &reader->demux_buf.IMediaBuffer_iface;
-        reader->demux_buf.length = 0;
-
-        status = winedmo_demuxer_read(reader->demuxer, &demux_idx, &output, &buf_size);
+        status = winedmo_demuxer_read_raw(reader->demuxer, reader->demux_buf.data,
+                                          reader->demux_buf.capacity, &pkt);
         if (status == STATUS_BUFFER_TOO_SMALL)
         {
-            if (!demux_buffer_reserve(&reader->demux_buf, buf_size))
+            if (!demux_buffer_reserve(&reader->demux_buf, pkt.size))
                 return E_OUTOFMEMORY;
             continue;
         }
@@ -2722,30 +2662,46 @@ static HRESULT wm_reader_demux_one_packet(struct wm_reader *reader)
     }
     if (status != STATUS_SUCCESS)
     {
-        ERR("winedmo_demuxer_read failed, status %#lx.\n", status);
+        ERR("winedmo_demuxer_read_raw failed, status %#lx.\n", status);
         reader->demuxer_eos = TRUE;
         return S_FALSE;
     }
 
     reader->demuxer_started = TRUE;
 
-    if (!(stream = get_stream_by_demux_index(reader, demux_idx)))
+    if (!(stream = get_stream_by_demux_index(reader, pkt.stream)))
         return S_OK;
     if (stream->selection == WMT_OFF)
         return S_OK;
 
-    if (reader->has_stop_time && (output.dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIME) &&
-        output.rtTimestamp >= (REFERENCE_TIME)reader->stop_time)
+    if (reader->has_stop_time && (pkt.flags & WINEDMO_DEMUX_FLAG_HAS_PTS) &&
+        pkt.pts >= (INT64)reader->stop_time)
     {
+        BOOL all_eos = TRUE;
+        WORD i;
+
         stream->eos = TRUE;
+        for (i = 0; i < reader->stream_count; ++i)
+        {
+            if (reader->streams[i].selection != WMT_OFF && !reader->streams[i].eos)
+            {
+                all_eos = FALSE;
+                break;
+            }
+        }
+        if (all_eos)
+        {
+            reader->demuxer_eos = TRUE;
+            return S_FALSE;
+        }
         return S_OK;
     }
 
-    wm_stream_process_packet(stream, reader->demux_buf.data, reader->demux_buf.length,
-                             (output.dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIME) != 0,
-                             output.rtTimestamp,
-                             (output.dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH) ? output.rtTimelength : 0,
-                             (output.dwStatus & DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT) != 0);
+    wm_stream_process_packet(stream, reader->demux_buf.data, pkt.size,
+                             (pkt.flags & WINEDMO_DEMUX_FLAG_HAS_PTS) != 0,
+                             pkt.pts,
+                             (pkt.flags & WINEDMO_DEMUX_FLAG_HAS_DURATION) ? pkt.duration : 0,
+                             (pkt.flags & WINEDMO_DEMUX_FLAG_SYNC_POINT) != 0);
     return S_OK;
 }
 

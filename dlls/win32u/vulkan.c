@@ -1182,6 +1182,7 @@ static BOOL add_instance_extension( const char *extension, size_t len, struct vu
 static void parse_instance_extensions( struct vulkan_instance_extensions *extensions, const char *str )
 {
     const char *next;
+    if (!str) return;
     for (next = str; *next; next++)
     {
         if (*next != ' ') continue;
@@ -2932,9 +2933,9 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
     swapchain->fs_hack_images = calloc( count, sizeof(struct fs_hack_image) );
     if (!real_images || !swapchain->cmd_pools || !swapchain->fs_hack_images) goto fail;
 
-    if ((res = device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &count, real_images )))
+    if ((res = device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &count, real_images )) || !count)
     {
-        WARN( "vkGetSwapchainImagesKHR failed, res=%d\n", res );
+        WARN( "vkGetSwapchainImagesKHR failed, res=%d count=%u\n", res, count );
         goto fail;
     }
 

@@ -243,6 +243,11 @@ static NTSTATUS udp_endpoint_enumerate_all( void *key_data, UINT key_size, void 
             free( endpoints );
             return STATUS_BUFFER_OVERFLOW;
         }
+        else
+        {
+            free( endpoints );
+            return ret;
+        }
     }
     SERVER_END_REQ;
 

@@ -3986,6 +3986,8 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
 
     if (!sysctlbyname( "hw.memsize", &memsize, &len, NULL, 0 ))
         info->MmHighestPhysicalPage = max(1, memsize / page_size);
+    else
+        info->MmHighestPhysicalPage = 0x7fffffff / page_size;
 #elif defined(_SC_PHYS_PAGES)
     LONG64 phys_pages = sysconf( _SC_PHYS_PAGES );
 
@@ -6498,7 +6500,7 @@ static NTSTATUS resolve_drive_symlink( UNICODE_STRING *name, SIZE_T max_name_len
     if (status == STATUS_INFO_LENGTH_MISMATCH)
     {
         /* FIXME */
-        *ret_len += 64;
+        if (ret_len) *ret_len += 64;
         return status;
     }
     if (status) return status;

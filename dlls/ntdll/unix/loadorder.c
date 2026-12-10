@@ -582,11 +582,16 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name )
         {
             ret = LO_NATIVE;
             TRACE("got hardcoded %s for %s, as this is the EAC launcher process\n", debugstr_loadorder(ret), debugstr_w(path) );
+            free( module );
             return ret;
         }
 
         len = wcslen(module + 1);
-        eac_unix_name.Buffer = malloc( (len + 10) * sizeof(WCHAR) );
+        if (!(eac_unix_name.Buffer = malloc( (len + 10) * sizeof(WCHAR) )))
+        {
+            free( module );
+            return ret;
+        }
         memcpy(eac_unix_name.Buffer, prefixW, sizeof(prefixW));
         eac_unix_name.Buffer[4] = 0;
         wcscat(eac_unix_name.Buffer, module + 1);
@@ -603,9 +608,10 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name )
         free( unix_path );
         if (!status)
         {
-            free(eac_unix_name.Buffer);
             ret = LO_BUILTIN;
             TRACE( "got hardcoded %s for %s, as the eac unix library is present\n", debugstr_loadorder(ret), debugstr_w(eac_unix_name.Buffer) );
+            free( eac_unix_name.Buffer );
+            free( module );
             return ret;
         }
         else
@@ -613,7 +619,8 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name )
             ret = LO_NATIVE;
             TRACE( "got hardcoded %s for %s, as the eac unix library (%s) is not present. status %x\n", debugstr_loadorder(ret),
                    debugstr_wn(nt_name->Buffer, nt_name->Length / sizeof(WCHAR)), debugstr_w(eac_unix_name.Buffer), (int)status );
-            free(eac_unix_name.Buffer);
+            free( eac_unix_name.Buffer );
+            free( module );
             return ret;
         }
     }
