@@ -36,6 +36,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(systray);
 #define TRAY_MINIMIZE_ALL 419
 #define TRAY_MINIMIZE_ALL_UNDO 416
 
+#define WINE_NIM_REOPEN_PID 0x80000001u
+
 struct notify_data_icon
 {
     /* data for the icon bitmap */
@@ -106,6 +108,7 @@ struct taskbar_button
 static struct list taskbar_buttons = LIST_INIT( taskbar_buttons );
 
 static HWND tray_window;
+static UINT tray_reopen_msg;
 
 static unsigned int nb_displayed;
 
@@ -1179,6 +1182,13 @@ static LRESULT WINAPI shell_traywnd_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
     }
 
     default:
+        if (tray_reopen_msg && msg == tray_reopen_msg)
+        {
+            NOTIFYICONDATAW nid = { .cbSize = sizeof(nid), .uID = (UINT)wparam };
+            NtUserMessageCall( hwnd, WINE_SYSTRAY_NOTIFY_ICON, WINE_NIM_REOPEN_PID, 0,
+                               &nid, NtUserSystemTrayCall, FALSE );
+            return 0;
+        }
         return DefWindowProcW( hwnd, msg, wparam, lparam );
     }
     return 0;
@@ -1227,6 +1237,7 @@ void initialize_systray( BOOL arg_using_root, BOOL arg_enable_shell, BOOL arg_sh
     }
 
     no_tray_items = arg_no_tray_items;
+    tray_reopen_msg = RegisterWindowMessageW( L"WineMacTrayReopen" );
 
     /* register the systray listener window class */
     if (!RegisterClassExW( &shell_traywnd_class ))

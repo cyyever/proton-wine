@@ -53,7 +53,7 @@ SOURCES = \
 	wineserver.man.in \
 	winstation.c
 
-UNIX_CFLAGS = $(INOTIFY_CFLAGS)
+UNIX_CFLAGS = $(INOTIFY_CFLAGS) -Werror=deprecated-declarations
 UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
 
 unicode_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DDATADIR="\"${datadir}\""

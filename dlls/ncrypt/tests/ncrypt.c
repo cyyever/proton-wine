@@ -25,6 +25,26 @@
 
 #include "wine/test.h"
 
+#ifndef NCRYPT_OVERWRITE_KEY_FLAG
+#define NCRYPT_OVERWRITE_KEY_FLAG 0x00000080
+#endif
+
+#ifndef NCRYPT_ECDSA_ALGORITHM_GROUP
+#define NCRYPT_ECDSA_ALGORITHM_GROUP BCRYPT_ECDSA_ALGORITHM
+#endif
+
+#ifndef NCRYPT_ECC_CURVE_NAME_PROPERTY
+#define NCRYPT_ECC_CURVE_NAME_PROPERTY BCRYPT_ECC_CURVE_NAME
+#endif
+
+SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE, DWORD);
+SECURITY_STATUS WINAPI NCryptDeriveKey(NCRYPT_SECRET_HANDLE, const WCHAR *, NCryptBufferDesc *, BYTE *, DWORD,
+                                       DWORD *, DWORD);
+SECURITY_STATUS WINAPI NCryptEnumAlgorithms(NCRYPT_PROV_HANDLE, DWORD, DWORD *, NCryptAlgorithmName **, DWORD);
+SECURITY_STATUS WINAPI NCryptFreeBuffer(PVOID);
+BOOL WINAPI NCryptIsKeyHandle(NCRYPT_KEY_HANDLE);
+SECURITY_STATUS WINAPI NCryptSecretAgreement(NCRYPT_KEY_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_SECRET_HANDLE *, DWORD);
+
 static UCHAR rsa_key_blob[] = {
     0x52, 0x53, 0x41, 0x31, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
     0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -829,6 +849,300 @@ static void test_NCryptExportKey(void)
     NCryptFreeObject(prov);
 }
 
+static void test_ecdsa_persisted_key(void)
+{
+    static const WCHAR key_name[] = L"WineNCryptTestECDSAP256DPoPKey";
+    NCRYPT_PROV_HANDLE prov = 0;
+    NCRYPT_KEY_HANDLE key = 0, pub_key = 0;
+    SECURITY_STATUS ret;
+    WCHAR str_buf[64];
+    DWORD size, dw_val, pub_len, sig_len;
+    BYTE pub_blob[128], pub_blob2[128], sig[128], sig2[128];
+    BCRYPT_ECCKEY_BLOB *ecc_hdr;
+
+    ret = NCryptOpenStorageProvider(&prov, NULL, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(!NCryptIsKeyHandle(0), "expected FALSE for null handle\n");
+    ok(!NCryptIsKeyHandle(prov), "expected FALSE for provider handle\n");
+
+    /* Clean up any leftover key from an earlier interrupted run */
+    if (NCryptOpenKey(prov, &key, key_name, 0, 0) == ERROR_SUCCESS)
+    {
+        ret = NCryptDeleteKey(key, 0);
+        ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+        key = 0;
+    }
+
+    ret = NCryptOpenKey(prov, &key, key_name, 0, 0);
+    ok(ret == NTE_BAD_KEYSET, "expected NTE_BAD_KEYSET, got %#lx\n", ret);
+
+    ret = NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDSA_P256_ALGORITHM, key_name, 0, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(NCryptIsKeyHandle(key), "expected TRUE for valid key handle\n");
+
+    size = 0;
+    ret = NCryptGetProperty(key, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)str_buf, sizeof(str_buf), &size, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(!lstrcmpW(str_buf, BCRYPT_ECDSA_P256_ALGORITHM), "got %s\n", wine_dbgstr_w(str_buf));
+
+    size = 0;
+    ret = NCryptGetProperty(key, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)str_buf, sizeof(str_buf), &size, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(!lstrcmpW(str_buf, NCRYPT_ECDSA_ALGORITHM_GROUP), "got %s\n", wine_dbgstr_w(str_buf));
+
+    dw_val = 0;
+    ret = NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, (BYTE *)&dw_val, sizeof(dw_val), &size, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(dw_val == 256, "got %lu\n", dw_val);
+
+    size = 0;
+    ret = NCryptGetProperty(key, NCRYPT_NAME_PROPERTY, (BYTE *)str_buf, sizeof(str_buf), &size, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(!lstrcmpW(str_buf, key_name), "got %s\n", wine_dbgstr_w(str_buf));
+
+    ret = NCryptFinalizeKey(key, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    pub_len = 0;
+    ret = NCryptExportKey(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, NULL, 0, &pub_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(pub_len == sizeof(BCRYPT_ECCKEY_BLOB) + 64, "got %lu\n", pub_len);
+
+    ret = NCryptExportKey(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, pub_blob, 8, &size, 0);
+    ok(ret == NTE_BUFFER_TOO_SMALL, "expected NTE_BUFFER_TOO_SMALL, got %#lx\n", ret);
+
+    ret = NCryptExportKey(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, pub_blob, sizeof(pub_blob), &pub_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ecc_hdr = (BCRYPT_ECCKEY_BLOB *)pub_blob;
+    ok(ecc_hdr->dwMagic == BCRYPT_ECDSA_PUBLIC_P256_MAGIC, "got magic %#lx\n", ecc_hdr->dwMagic);
+    ok(ecc_hdr->cbKey == 32, "got cbKey %lu\n", ecc_hdr->cbKey);
+
+    sig_len = 0;
+    ret = NCryptSignHash(key, NULL, sha256_hash, sizeof(sha256_hash), NULL, 0, &sig_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(sig_len == 64, "expected 64, got %lu\n", sig_len);
+
+    ret = NCryptSignHash(key, NULL, sha256_hash, sizeof(sha256_hash), sig, sig_len, &sig_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(sig_len == 64, "got %lu\n", sig_len);
+
+    ret = NCryptVerifySignature(key, NULL, sha256_hash, sizeof(sha256_hash), sig, sig_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    sig[0] ^= 0xff;
+    ret = NCryptVerifySignature(key, NULL, sha256_hash, sizeof(sha256_hash), sig, sig_len, 0);
+    ok(ret == NTE_BAD_SIGNATURE, "expected NTE_BAD_SIGNATURE, got %#lx\n", ret);
+    sig[0] ^= 0xff;
+
+    ret = NCryptImportKey(prov, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, &pub_key, pub_blob, pub_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ret = NCryptVerifySignature(pub_key, NULL, sha256_hash, sizeof(sha256_hash), sig, sig_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    ret = NCryptFreeObject(key);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    key = 0;
+
+    /* Creating again without NCRYPT_OVERWRITE_KEY_FLAG must fail with NTE_EXISTS */
+    ret = NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDSA_P256_ALGORITHM, key_name, 0, 0);
+    ok(ret == NTE_EXISTS, "expected NTE_EXISTS, got %#lx\n", ret);
+
+    /* Reopen persisted key and verify identity + signing */
+    ret = NCryptOpenKey(prov, &key, key_name, 0, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(NCryptIsKeyHandle(key), "expected TRUE for reopened key handle\n");
+
+    size = 0;
+    ret = NCryptExportKey(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, pub_blob2, sizeof(pub_blob2), &size, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(size == pub_len && !memcmp(pub_blob, pub_blob2, pub_len), "reopened public key mismatch\n");
+
+    sig_len = sizeof(sig2);
+    ret = NCryptSignHash(key, NULL, sha256_hash, sizeof(sha256_hash), sig2, sig_len, &sig_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(sig_len == 64, "got %lu\n", sig_len);
+
+    ret = NCryptVerifySignature(pub_key, NULL, sha256_hash, sizeof(sha256_hash), sig2, sig_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    NCryptFreeObject(key);
+    NCryptFreeObject(pub_key);
+    key = 0;
+
+    /* Overwrite existing persisted key with NCRYPT_OVERWRITE_KEY_FLAG */
+    ret = NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDSA_P256_ALGORITHM, key_name, 0, NCRYPT_OVERWRITE_KEY_FLAG);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ret = NCryptFinalizeKey(key, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    size = 0;
+    ret = NCryptExportKey(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, pub_blob2, sizeof(pub_blob2), &size, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(size == pub_len && memcmp(pub_blob, pub_blob2, pub_len), "expected new key material after overwrite\n");
+
+    ret = NCryptDeleteKey(key, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    key = 0;
+
+    ret = NCryptOpenKey(prov, &key, key_name, 0, 0);
+    ok(ret == NTE_BAD_KEYSET, "expected NTE_BAD_KEYSET after delete, got %#lx\n", ret);
+
+    NCryptFreeObject(prov);
+}
+
+static void test_ecdsa_curves(void)
+{
+    static const struct
+    {
+        const WCHAR *algid;
+        const WCHAR *curve_name;
+        DWORD expected_bits;
+        DWORD expected_key_bytes;
+        DWORD expected_sig_bytes;
+        ULONG expected_magic;
+    } cases[] = {
+        { BCRYPT_ECDSA_P384_ALGORITHM, NULL, 384, 48, 96, BCRYPT_ECDSA_PUBLIC_P384_MAGIC },
+        { BCRYPT_ECDSA_P521_ALGORITHM, NULL, 521, 66, 132, BCRYPT_ECDSA_PUBLIC_P521_MAGIC },
+        { BCRYPT_ECDSA_ALGORITHM, L"nistP384", 384, 48, 96, BCRYPT_ECDSA_PUBLIC_P384_MAGIC },
+    };
+    NCRYPT_PROV_HANDLE prov = 0;
+    unsigned int i;
+    SECURITY_STATUS ret;
+
+    ret = NCryptOpenStorageProvider(&prov, NULL, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++)
+    {
+        NCRYPT_KEY_HANDLE key = 0;
+        BYTE pub_blob[256], sig[256];
+        DWORD pub_len = 0, sig_len = 0, bitlen = 0, size = 0;
+        BCRYPT_ECCKEY_BLOB *ecc_hdr;
+
+        ret = NCryptCreatePersistedKey(prov, &key, cases[i].algid, NULL, 0, 0);
+        ok(ret == ERROR_SUCCESS, "case %u: got %#lx\n", i, ret);
+
+        if (cases[i].curve_name)
+        {
+            ret = NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (BYTE *)cases[i].curve_name,
+                                    (lstrlenW(cases[i].curve_name) + 1) * sizeof(WCHAR), 0);
+            ok(ret == ERROR_SUCCESS, "case %u: got %#lx\n", i, ret);
+        }
+
+        ret = NCryptFinalizeKey(key, 0);
+        ok(ret == ERROR_SUCCESS, "case %u: got %#lx\n", i, ret);
+
+        ret = NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen), &size, 0);
+        ok(ret == ERROR_SUCCESS && bitlen == cases[i].expected_bits, "case %u: ret %#lx bitlen %lu\n", i, ret, bitlen);
+
+        ret = NCryptExportKey(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, pub_blob, sizeof(pub_blob), &pub_len, 0);
+        ok(ret == ERROR_SUCCESS, "case %u: got %#lx\n", i, ret);
+        ecc_hdr = (BCRYPT_ECCKEY_BLOB *)pub_blob;
+        ok(ecc_hdr->dwMagic == cases[i].expected_magic, "case %u: magic %#lx\n", i, ecc_hdr->dwMagic);
+        ok(ecc_hdr->cbKey == cases[i].expected_key_bytes, "case %u: cbKey %lu\n", i, ecc_hdr->cbKey);
+
+        ret = NCryptSignHash(key, NULL, sha256_hash, sizeof(sha256_hash), NULL, 0, &sig_len, 0);
+        ok(ret == ERROR_SUCCESS && sig_len == cases[i].expected_sig_bytes,
+           "case %u: ret %#lx sig_len %lu\n", i, ret, sig_len);
+
+        ret = NCryptSignHash(key, NULL, sha256_hash, sizeof(sha256_hash), sig, sizeof(sig), &sig_len, 0);
+        ok(ret == ERROR_SUCCESS && sig_len == cases[i].expected_sig_bytes,
+           "case %u: ret %#lx sig_len %lu\n", i, ret, sig_len);
+
+        ret = NCryptVerifySignature(key, NULL, sha256_hash, sizeof(sha256_hash), sig, sig_len, 0);
+        ok(ret == ERROR_SUCCESS, "case %u: verify got %#lx\n", i, ret);
+
+        NCryptFreeObject(key);
+    }
+
+    NCryptFreeObject(prov);
+}
+
+static void test_ecdh_secret_agreement(void)
+{
+    NCRYPT_PROV_HANDLE prov = 0;
+    NCRYPT_KEY_HANDLE alice_priv = 0, bob_priv = 0, alice_pub = 0, bob_pub = 0;
+    NCRYPT_SECRET_HANDLE secret_a = 0, secret_b = 0;
+    BYTE pub_a[128], pub_b[128], derived_a[64], derived_b[64];
+    DWORD pub_a_len = 0, pub_b_len = 0, len_a = 0, len_b = 0;
+    SECURITY_STATUS ret;
+
+    ret = NCryptOpenStorageProvider(&prov, NULL, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    ret = NCryptCreatePersistedKey(prov, &alice_priv, BCRYPT_ECDH_P256_ALGORITHM, NULL, 0, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ret = NCryptFinalizeKey(alice_priv, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    ret = NCryptCreatePersistedKey(prov, &bob_priv, BCRYPT_ECDH_P256_ALGORITHM, NULL, 0, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ret = NCryptFinalizeKey(bob_priv, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    ret = NCryptExportKey(alice_priv, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, pub_a, sizeof(pub_a), &pub_a_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ret = NCryptExportKey(bob_priv, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, pub_b, sizeof(pub_b), &pub_b_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    ret = NCryptImportKey(prov, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, &alice_pub, pub_a, pub_a_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ret = NCryptImportKey(prov, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, &bob_pub, pub_b, pub_b_len, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    ret = NCryptSecretAgreement(alice_priv, bob_pub, &secret_a, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ret = NCryptSecretAgreement(bob_priv, alice_pub, &secret_b, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    ret = NCryptDeriveKey(secret_a, BCRYPT_KDF_RAW_SECRET, NULL, derived_a, sizeof(derived_a), &len_a, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ret = NCryptDeriveKey(secret_b, BCRYPT_KDF_RAW_SECRET, NULL, derived_b, sizeof(derived_b), &len_b, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    ok(len_a == 32 && len_b == 32, "got len_a %lu len_b %lu\n", len_a, len_b);
+    ok(!memcmp(derived_a, derived_b, 32), "derived ECDH secrets do not match\n");
+
+    ret = NCryptFreeObject(secret_a);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ret = NCryptFreeObject(secret_b);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    NCryptFreeObject(alice_pub);
+    NCryptFreeObject(bob_pub);
+    NCryptFreeObject(alice_priv);
+    NCryptFreeObject(bob_priv);
+    NCryptFreeObject(prov);
+}
+
+static void test_NCryptEnumAlgorithms(void)
+{
+    NCRYPT_PROV_HANDLE prov = 0;
+    NCryptAlgorithmName *list = NULL;
+    DWORD count = 0, i;
+    BOOL found_ecdsa_p256 = FALSE, found_ecdh_p256 = FALSE;
+    SECURITY_STATUS ret;
+
+    ret = NCryptOpenStorageProvider(&prov, NULL, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+
+    ret = NCryptEnumAlgorithms(prov, BCRYPT_SIGNATURE_OPERATION | BCRYPT_SECRET_AGREEMENT_OPERATION,
+                               &count, &list, 0);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    ok(count > 0 && list != NULL, "got count %lu list %p\n", count, list);
+
+    for (i = 0; i < count; i++)
+    {
+        if (!lstrcmpW(list[i].pszName, BCRYPT_ECDSA_P256_ALGORITHM)) found_ecdsa_p256 = TRUE;
+        if (!lstrcmpW(list[i].pszName, BCRYPT_ECDH_P256_ALGORITHM)) found_ecdh_p256 = TRUE;
+    }
+    ok(found_ecdsa_p256, "ECDSA_P256 not found in NCryptEnumAlgorithms\n");
+    ok(found_ecdh_p256, "ECDH_P256 not found in NCryptEnumAlgorithms\n");
+
+    ret = NCryptFreeBuffer(list);
+    ok(ret == ERROR_SUCCESS, "got %#lx\n", ret);
+    NCryptFreeObject(prov);
+}
+
 START_TEST(ncrypt)
 {
     test_key_import_rsa();
@@ -841,4 +1155,8 @@ START_TEST(ncrypt)
     test_NCryptIsAlgSupported();
     test_NCryptEncrypt();
     test_NCryptExportKey();
+    test_ecdsa_persisted_key();
+    test_ecdsa_curves();
+    test_ecdh_secret_agreement();
+    test_NCryptEnumAlgorithms();
 }

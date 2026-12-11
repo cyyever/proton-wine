@@ -46,6 +46,7 @@ static const char *dbgstr_event(int type)
         "APP_ACTIVATED",
         "APP_DEACTIVATED",
         "APP_QUIT_REQUESTED",
+        "APP_REOPEN_REQUESTED",
         "DISPLAYS_CHANGED",
         "HOTKEY_PRESS",
         "IM_SET_TEXT",
@@ -121,6 +122,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
         event_mask |= event_mask_for_type(APP_ACTIVATED);
         event_mask |= event_mask_for_type(APP_DEACTIVATED);
         event_mask |= event_mask_for_type(APP_QUIT_REQUESTED);
+        event_mask |= event_mask_for_type(APP_REOPEN_REQUESTED);
         event_mask |= event_mask_for_type(DISPLAYS_CHANGED);
         event_mask |= event_mask_for_type(IM_SET_TEXT);
         event_mask |= event_mask_for_type(LOST_PASTEBOARD_OWNERSHIP);
@@ -395,6 +397,9 @@ void macdrv_handle_event(const macdrv_event *event)
         break;
     case APP_QUIT_REQUESTED:
         macdrv_app_quit_requested(event);
+        break;
+    case APP_REOPEN_REQUESTED:
+        macdrv_app_reopen_requested();
         break;
     case DISPLAYS_CHANGED:
         macdrv_displays_changed(event);

@@ -320,11 +320,11 @@ unsigned int WINAPI __wine_dbg_ftrace( char *str, unsigned int str_size, unsigne
     int ctx_len;
 
     if (ctx == ~0u) ctx_len = 0;
-    else if (ctx) ctx_len = sprintf( ctx_str, " (end_ctx=%u)", ctx );
+    else if (ctx) ctx_len = snprintf( ctx_str, sizeof(ctx_str), " (end_ctx=%u)", ctx );
     else
     {
         ctx = __atomic_add_fetch( &curr_ctx, 1, __ATOMIC_SEQ_CST );
-        ctx_len = sprintf( ctx_str, " (begin_ctx=%u)", ctx );
+        ctx_len = snprintf( ctx_str, sizeof(ctx_str), " (begin_ctx=%u)", ctx );
     }
 
     str_len = strlen(str);
@@ -398,7 +398,8 @@ int __cdecl __wine_dbg_header( enum __wine_debug_class cls, struct __wine_debug_
             LARGE_INTEGER counter, frequency, microsecs;
             NtQueryPerformanceCounter(&counter, &frequency);
             microsecs.QuadPart = counter.QuadPart * 1000000 / frequency.QuadPart;
-            pos += sprintf( pos, "%3u.%06u:", (unsigned int)(microsecs.QuadPart / 1000000), (unsigned int)(microsecs.QuadPart % 1000000) );
+            pos += snprintf( pos, sizeof(info->output) - (pos - info->output), "%3u.%06u:",
+                             (unsigned int)(microsecs.QuadPart / 1000000), (unsigned int)(microsecs.QuadPart % 1000000) );
         }
         else if (TRACE_ON(timestamp))
         {

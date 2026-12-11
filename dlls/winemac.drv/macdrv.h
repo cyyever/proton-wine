@@ -95,6 +95,8 @@ enum macdrv_window_messages
 {
     WM_MACDRV_SET_WIN_REGION = WM_WINE_FIRST_DRIVER_MSG,
     WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS,
+    WM_MACDRV_REMOTE_LAYER_POS,
+    WM_MACDRV_REMOTE_LAYER_SIZE,
 };
 
 struct macdrv_thread_data
@@ -225,6 +227,7 @@ extern void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event);
 extern void macdrv_app_activated(const macdrv_event *event);
 extern void macdrv_app_deactivated(const macdrv_event *event);
 extern void macdrv_app_quit_requested(const macdrv_event *event);
+extern void macdrv_app_reopen_requested(void);
 extern void macdrv_window_maximize_requested(HWND hwnd);
 extern void macdrv_window_minimize_requested(HWND hwnd);
 extern void macdrv_window_did_minimize(HWND hwnd);

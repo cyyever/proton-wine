@@ -28,10 +28,11 @@
 #include <stdlib.h>
 
 #ifdef __APPLE__
-#include <CoreFoundation/CFString.h>
+#include <CoreFoundation/CoreFoundation.h>
 #define LoadResource mac_LoadResource
 #define GetCurrentThread mac_GetCurrentThread
 #include <CoreServices/CoreServices.h>
+#include <Security/Security.h>
 #undef LoadResource
 #undef GetCurrentThread
 #endif
@@ -126,154 +127,292 @@ static char *cred_wcstoumbs( const WCHAR *src, ULONG srclen, ULONG *retlen )
     return ret;
 }
 
-static SecKeychainItemRef find_credential( const WCHAR *name )
+static CFStringRef create_cfstring_utf8( const char *src, ULONG len )
 {
-    int status;
-    SecKeychainSearchRef search;
-    SecKeychainItemRef item;
+    return CFStringCreateWithBytes( kCFAllocatorDefault, (const UInt8 *)src, len,
+                                    kCFStringEncodingUTF8, false );
+}
 
-    status = SecKeychainSearchCreateFromAttributes( NULL, kSecGenericPasswordItemClass, NULL, &search );
-    if (status != noErr) return NULL;
-
-    while (SecKeychainSearchCopyNext( search, &item ) == noErr)
+static char *cf_copy_utf8( CFTypeRef val, ULONG *retlen )
+{
+    if (!val) return NULL;
+    if (CFGetTypeID( val ) == CFStringGetTypeID())
     {
-        SecKeychainAttributeInfo info;
-        SecKeychainAttributeList *attr_list;
-        UInt32 info_tags[] = { kSecServiceItemAttr };
-        WCHAR *itemname;
-        ULONG len;
+        CFStringRef str = val;
+        CFIndex str_len = CFStringGetLength( str );
+        CFIndex max_size = CFStringGetMaximumSizeForEncoding( str_len, kCFStringEncodingUTF8 ) + 1;
+        CFIndex used_len = 0;
+        char *buf = malloc( max_size );
 
-        info.count = ARRAY_SIZE(info_tags);
-        info.tag = info_tags;
-        info.format = NULL;
-        status = SecKeychainItemCopyAttributesAndData( item, &info, NULL, &attr_list, NULL, NULL );
-        if (status != noErr)
+        if (!buf) return NULL;
+        if (str_len)
         {
-            WARN( "SecKeychainItemCopyAttributesAndData returned status %d\n", status );
-            continue;
+            CFStringGetBytes( str, CFRangeMake( 0, str_len ), kCFStringEncodingUTF8,
+                              0, false, (UInt8 *)buf, max_size - 1, &used_len );
         }
-        if (attr_list->count != 1 || attr_list->attr[0].tag != kSecServiceItemAttr)
+        buf[used_len] = 0;
+        *retlen = used_len;
+        return buf;
+    }
+    if (CFGetTypeID( val ) == CFDataGetTypeID())
+    {
+        CFDataRef data = val;
+        CFIndex data_len = CFDataGetLength( data );
+        char *buf = malloc( data_len + 1 );
+
+        if (!buf) return NULL;
+        if (data_len) memcpy( buf, CFDataGetBytePtr( data ), data_len );
+        buf[data_len] = 0;
+        *retlen = data_len;
+        return buf;
+    }
+    return NULL;
+}
+
+static OSStatus copy_all_credentials( CFArrayRef *out_items )
+{
+    const void *keys[] = { kSecClass, kSecMatchLimit, kSecReturnAttributes, kSecReturnPersistentRef };
+    const void *vals[] = { kSecClassGenericPassword, kSecMatchLimitAll, kCFBooleanTrue, kCFBooleanTrue };
+    CFDictionaryRef query;
+    CFTypeRef result = NULL;
+    OSStatus status;
+
+    *out_items = NULL;
+    query = CFDictionaryCreate( kCFAllocatorDefault, keys, vals, ARRAY_SIZE(keys),
+                                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks );
+    if (!query) return errSecAllocate;
+
+    status = SecItemCopyMatching( query, &result );
+    CFRelease( query );
+    if (status != errSecSuccess)
+    {
+        if (result) CFRelease( result );
+        return status;
+    }
+    if (!result) return errSecItemNotFound;
+
+    if (CFGetTypeID( result ) == CFArrayGetTypeID())
+    {
+        *out_items = (CFArrayRef)result;
+        return errSecSuccess;
+    }
+    if (CFGetTypeID( result ) == CFDictionaryGetTypeID())
+    {
+        CFArrayRef arr = CFArrayCreate( kCFAllocatorDefault, &result, 1, &kCFTypeArrayCallBacks );
+        CFRelease( result );
+        if (!arr) return errSecAllocate;
+        *out_items = arr;
+        return errSecSuccess;
+    }
+
+    CFRelease( result );
+    return errSecInternalError;
+}
+
+static CFMutableDictionaryRef create_item_match_query( CFDictionaryRef item )
+{
+    CFMutableDictionaryRef query;
+    CFTypeRef persistent_ref, service_val, account_val;
+
+    if (!(query = CFDictionaryCreateMutable( kCFAllocatorDefault, 0,
+                                             &kCFTypeDictionaryKeyCallBacks,
+                                             &kCFTypeDictionaryValueCallBacks )))
+        return NULL;
+
+    CFDictionarySetValue( query, kSecClass, kSecClassGenericPassword );
+
+    persistent_ref = CFDictionaryGetValue( item, kSecValuePersistentRef );
+    if (persistent_ref && CFGetTypeID( persistent_ref ) == CFDataGetTypeID())
+    {
+        CFArrayRef item_list = CFArrayCreate( kCFAllocatorDefault, &persistent_ref, 1, &kCFTypeArrayCallBacks );
+        if (!item_list)
         {
-            CFRelease( item );
-            continue;
+            CFRelease( query );
+            return NULL;
         }
-        itemname = cred_umbstowcs( attr_list->attr[0].data, attr_list->attr[0].length, &len );
+        CFDictionarySetValue( query, kSecMatchItemList, item_list );
+        CFRelease( item_list );
+    }
+    else
+    {
+        service_val = CFDictionaryGetValue( item, kSecAttrService );
+        account_val = CFDictionaryGetValue( item, kSecAttrAccount );
+        if (service_val) CFDictionarySetValue( query, kSecAttrService, service_val );
+        if (account_val) CFDictionarySetValue( query, kSecAttrAccount, account_val );
+    }
+
+    return query;
+}
+
+static OSStatus copy_credential_data( CFDictionaryRef item, BOOL require_password, CFDataRef *out_data )
+{
+    CFMutableDictionaryRef query;
+    CFTypeRef result = NULL;
+    OSStatus status;
+
+    *out_data = NULL;
+    if (!(query = create_item_match_query( item ))) return errSecAllocate;
+
+    CFDictionarySetValue( query, kSecReturnData, kCFBooleanTrue );
+    CFDictionarySetValue( query, kSecMatchLimit, kSecMatchLimitOne );
+    if (!require_password)
+        CFDictionarySetValue( query, kSecUseAuthenticationUI, kSecUseAuthenticationUISkip );
+
+    status = SecItemCopyMatching( query, &result );
+    CFRelease( query );
+
+    if (status == errSecSuccess && result)
+    {
+        if (CFGetTypeID( result ) == CFDataGetTypeID())
+            *out_data = (CFDataRef)result;
+        else
+            CFRelease( result );
+    }
+    else if (result)
+    {
+        CFRelease( result );
+    }
+    return status;
+}
+
+static CFDictionaryRef copy_credential( const WCHAR *name )
+{
+    CFArrayRef items = NULL;
+    CFIndex i, count;
+    OSStatus status;
+
+    status = copy_all_credentials( &items );
+    if (status != errSecSuccess || !items) return NULL;
+
+    count = CFArrayGetCount( items );
+    for (i = 0; i < count; i++)
+    {
+        CFDictionaryRef dict = CFArrayGetValueAtIndex( items, i );
+        CFTypeRef service_val;
+        char *service_utf8;
+        ULONG service_len, len;
+        WCHAR *itemname;
+
+        if (!dict || CFGetTypeID( dict ) != CFDictionaryGetTypeID()) continue;
+        service_val = CFDictionaryGetValue( dict, kSecAttrService );
+        if (!(service_utf8 = cf_copy_utf8( service_val, &service_len ))) continue;
+
+        itemname = cred_umbstowcs( service_utf8, service_len, &len );
+        free( service_utf8 );
         if (!itemname)
         {
-            CFRelease( item );
-            CFRelease( search );
+            CFRelease( items );
             return NULL;
         }
         if (wcsicmp( itemname, name ))
         {
-            CFRelease( item );
             free( itemname );
             continue;
         }
         free( itemname );
-        SecKeychainItemFreeAttributesAndData( attr_list, NULL );
-        CFRelease( search );
-        return item;
+        CFRetain( dict );
+        CFRelease( items );
+        return dict;
     }
 
-    CFRelease( search );
+    CFRelease( items );
     return NULL;
 }
 
-static NTSTATUS fill_credential( SecKeychainItemRef item, BOOL require_password, void *buf, ULONG data_offset,
+static NTSTATUS fill_credential( CFDictionaryRef item, BOOL require_password, void *buf, ULONG data_offset,
                                  ULONG buflen, ULONG *retlen )
 {
     struct mountmgr_credential *cred = buf;
-    int status;
-    ULONG size, len;
-    UInt32 i, cred_blob_len = 0;
-    void *cred_blob;
+    OSStatus status;
+    ULONG size, len, attr_len;
+    ULONG cred_blob_len = 0;
+    const char *cred_blob = "";
+    CFDataRef cred_data = NULL;
+    CFTypeRef val;
+    char *utf8;
     WCHAR *str;
-    BOOL user_name_present = FALSE;
-    SecKeychainAttributeInfo info;
-    SecKeychainAttributeList *attr_list = NULL;
-    UInt32 info_tags[] = { kSecServiceItemAttr, kSecAccountItemAttr, kSecCommentItemAttr, kSecCreationDateItemAttr };
 
-    info.count  = ARRAY_SIZE(info_tags);
-    info.tag    = info_tags;
-    info.format = NULL;
-    status = SecKeychainItemCopyAttributesAndData( item, &info, NULL, &attr_list, &cred_blob_len, &cred_blob );
-    if (status == errSecAuthFailed && !require_password)
+    val = CFDictionaryGetValue( item, kSecAttrAccount );
+    if (!(utf8 = cf_copy_utf8( val, &attr_len )))
     {
-        cred_blob_len = 0;
-        cred_blob     = NULL;
-        status = SecKeychainItemCopyAttributesAndData( item, &info, NULL, &attr_list, &cred_blob_len, NULL );
-    }
-    if (status != noErr)
-    {
-        WARN( "SecKeychainItemCopyAttributesAndData returned status %d\n", status );
+        WARN( "no kSecAttrAccount for item\n" );
         return STATUS_NOT_FOUND;
     }
-    for (i = 0; i < attr_list->count; i++)
+    free( utf8 );
+
+    status = copy_credential_data( item, require_password, &cred_data );
+    if (status != errSecSuccess)
     {
-        if (attr_list->attr[i].tag == kSecAccountItemAttr && attr_list->attr[i].data)
+        if (require_password)
         {
-            user_name_present = TRUE;
-            break;
+            WARN( "SecItemCopyMatching returned status %d\n", (int)status );
+            return STATUS_NOT_FOUND;
         }
+        cred_data = NULL;
     }
-    if (!user_name_present)
+
+    if (cred)
     {
-        WARN( "no kSecAccountItemAttr for item\n" );
-        SecKeychainItemFreeAttributesAndData( attr_list, cred_blob );
-        return STATUS_NOT_FOUND;
+        cred->targetname_offset = cred->targetname_size = 0;
+        cred->username_offset = cred->username_size = 0;
+        cred->comment_offset = cred->comment_size = 0;
+        cred->last_written.dwLowDateTime = cred->last_written.dwHighDateTime = 0;
+        cred->blob_offset = cred->blob_size = 0;
     }
 
     *retlen = sizeof(*cred);
-    for (i = 0; i < attr_list->count; i++)
+
+    val = CFDictionaryGetValue( item, kSecAttrService );
+    if ((utf8 = cf_copy_utf8( val, &attr_len )))
     {
-        switch (attr_list->attr[i].tag)
+        TRACE( "kSecAttrService: %.*s\n", (int)attr_len, utf8 );
+        str = cred_umbstowcs( utf8, attr_len, &len );
+        free( utf8 );
+        if (str)
         {
-            case kSecServiceItemAttr:
-                TRACE( "kSecServiceItemAttr: %.*s\n", (int)attr_list->attr[i].length, (char *)attr_list->attr[i].data );
-                if (cred) cred->targetname_offset = cred->targetname_size = 0;
-                if (!attr_list->attr[i].data) continue;
-
-                if (!(str = cred_umbstowcs( attr_list->attr[i].data, attr_list->attr[i].length, &len )))
-                    continue;
-                size = (len + 1) * sizeof(WCHAR);
-                if (cred && *retlen + size <= buflen)
-                {
-                    cred->targetname_offset = data_offset;
-                    cred->targetname_size   = size;
-                    memcpy( (char *)cred + cred->targetname_offset, str, size );
-                    data_offset += size;
-                }
-                free( str );
-                *retlen += size;
-                break;
-            case kSecAccountItemAttr:
+            size = (len + 1) * sizeof(WCHAR);
+            if (cred && *retlen + size <= buflen)
             {
-                TRACE( "kSecAccountItemAttr: %.*s\n", (int)attr_list->attr[i].length, (char *)attr_list->attr[i].data );
-                if (cred) cred->username_offset = cred->username_size = 0;
-                if (!attr_list->attr[i].data) continue;
-
-                if (!(str = cred_umbstowcs( attr_list->attr[i].data, attr_list->attr[i].length, &len )))
-                    continue;
-                size = (len + 1) * sizeof(WCHAR);
-                if (cred && *retlen + size <= buflen)
-                {
-                    cred->username_offset = data_offset;
-                    cred->username_size   = size;
-                    memcpy( (char *)cred + cred->username_offset, str, size );
-                    data_offset += size;
-                }
-                free( str );
-                *retlen += size;
-                break;
+                cred->targetname_offset = data_offset;
+                cred->targetname_size   = size;
+                memcpy( (char *)cred + cred->targetname_offset, str, size );
+                data_offset += size;
             }
-            case kSecCommentItemAttr:
-                TRACE( "kSecCommentItemAttr: %.*s\n", (int)attr_list->attr[i].length, (char *)attr_list->attr[i].data );
-                if (cred) cred->comment_offset = cred->comment_size = 0;
-                if (!attr_list->attr[i].data) continue;
+            free( str );
+            *retlen += size;
+        }
+    }
 
-                if (!(str = cred_umbstowcs( attr_list->attr[i].data, attr_list->attr[i].length, &len )))
-                    continue;
+    val = CFDictionaryGetValue( item, kSecAttrAccount );
+    if ((utf8 = cf_copy_utf8( val, &attr_len )))
+    {
+        TRACE( "kSecAttrAccount: %.*s\n", (int)attr_len, utf8 );
+        str = cred_umbstowcs( utf8, attr_len, &len );
+        free( utf8 );
+        if (str)
+        {
+            size = (len + 1) * sizeof(WCHAR);
+            if (cred && *retlen + size <= buflen)
+            {
+                cred->username_offset = data_offset;
+                cred->username_size   = size;
+                memcpy( (char *)cred + cred->username_offset, str, size );
+                data_offset += size;
+            }
+            free( str );
+            *retlen += size;
+        }
+    }
+
+    val = CFDictionaryGetValue( item, kSecAttrComment );
+    if ((utf8 = cf_copy_utf8( val, &attr_len )))
+    {
+        TRACE( "kSecAttrComment: %.*s\n", (int)attr_len, utf8 );
+        if (attr_len)
+        {
+            str = cred_umbstowcs( utf8, attr_len, &len );
+            if (str)
+            {
                 size = (len + 1) * sizeof(WCHAR);
                 if (cred && *retlen + size <= buflen)
                 {
@@ -284,38 +423,31 @@ static NTSTATUS fill_credential( SecKeychainItemRef item, BOOL require_password,
                 }
                 free( str );
                 *retlen += size;
-                break;
-            case kSecCreationDateItemAttr:
-            {
-                ULONGLONG ticks;
-                struct tm tm;
-                time_t time;
-
-                TRACE( "kSecCreationDateItemAttr: %.*s\n", (int)attr_list->attr[i].length, (char *)attr_list->attr[i].data );
-                if (cred) cred->last_written.dwLowDateTime = cred->last_written.dwHighDateTime = 0;
-                if (!attr_list->attr[i].data) continue;
-
-                if (cred)
-                {
-                    memset( &tm, 0, sizeof(tm) );
-                    strptime( attr_list->attr[i].data, "%Y%m%d%H%M%SZ", &tm );
-                    time = mktime( &tm );
-                    ticks = time * (ULONGLONG)TICKSPERSEC + TICKS_1601_TO_1970;
-                    cred->last_written.dwLowDateTime = ticks;
-                    cred->last_written.dwHighDateTime = ticks >> 32;
-                }
-                break;
             }
-            default:
-                FIXME( "unhandled attribute %u\n", (unsigned)attr_list->attr[i].tag );
-                break;
         }
+        free( utf8 );
     }
 
-    if (cred) cred->blob_offset = cred->blob_size = 0;
+    val = CFDictionaryGetValue( item, kSecAttrCreationDate );
+    if (cred && val && CFGetTypeID( val ) == CFDateGetTypeID())
+    {
+        CFAbsoluteTime abs_time = CFDateGetAbsoluteTime( (CFDateRef)val );
+        LONGLONG unix_time = (LONGLONG)(abs_time + kCFAbsoluteTimeIntervalSince1970);
+        ULONGLONG ticks = (ULONGLONG)(unix_time * (LONGLONG)TICKSPERSEC + (LONGLONG)TICKS_1601_TO_1970);
+
+        cred->last_written.dwLowDateTime = ticks;
+        cred->last_written.dwHighDateTime = ticks >> 32;
+    }
+
+    if (cred_data)
+    {
+        cred_blob = (const char *)CFDataGetBytePtr( cred_data );
+        cred_blob_len = CFDataGetLength( cred_data );
+    }
+
     if (!(str = cred_umbstowcs( cred_blob, cred_blob_len, &len )))
     {
-        SecKeychainItemFreeAttributesAndData( attr_list, cred_blob );
+        if (cred_data) CFRelease( cred_data );
         return STATUS_NO_MEMORY;
     }
     size = len * sizeof(WCHAR);
@@ -323,12 +455,12 @@ static NTSTATUS fill_credential( SecKeychainItemRef item, BOOL require_password,
     {
         cred->blob_offset = data_offset;
         cred->blob_size   = size;
-        memcpy( (char *)cred + cred->blob_offset, str, size );
+        if (size) memcpy( (char *)cred + cred->blob_offset, str, size );
     }
     free( str );
     *retlen += size;
 
-    if (attr_list) SecKeychainItemFreeAttributesAndData( attr_list, cred_blob );
+    if (cred_data) CFRelease( cred_data );
     return STATUS_SUCCESS;
 }
 
@@ -337,7 +469,7 @@ NTSTATUS read_credential( void *args )
     const struct ioctl_params *params = args;
     struct mountmgr_credential *cred = params->buff;
     const WCHAR *targetname;
-    SecKeychainItemRef item;
+    CFDictionaryRef item;
     ULONG size;
     NTSTATUS status;
 
@@ -345,7 +477,7 @@ NTSTATUS read_credential( void *args )
         return STATUS_INVALID_PARAMETER;
     targetname = (const WCHAR *)((const char *)cred + cred->targetname_offset);
 
-    if (!(item = find_credential( targetname ))) return STATUS_NOT_FOUND;
+    if (!(item = copy_credential( targetname ))) return STATUS_NOT_FOUND;
 
     status = fill_credential( item, TRUE, cred, sizeof(*cred), params->outsize, &size );
     CFRelease( item );
@@ -359,13 +491,13 @@ NTSTATUS write_credential( void *args )
 {
     const struct ioctl_params *params = args;
     const struct mountmgr_credential *cred = params->buff;
-    int status;
-    ULONG len, len_password = 0;
+    OSStatus status;
+    ULONG len, len_password = 0, len_comment = 0;
     const WCHAR *ptr;
-    SecKeychainItemRef keychain_item;
-    char *targetname, *username = NULL, *password = NULL;
-    SecKeychainAttribute attrs[1];
-    SecKeychainAttributeList attr_list;
+    char *targetname = NULL, *username = NULL, *password = NULL, *comment = NULL;
+    CFStringRef cf_targetname = NULL, cf_username = NULL, cf_comment = NULL;
+    CFDataRef cf_password = NULL;
+    CFMutableDictionaryRef attrs = NULL, query = NULL, update = NULL;
     NTSTATUS ret = STATUS_NO_MEMORY;
 
     if (!check_credential_string( params->buff, params->insize, cred->targetname_size, cred->targetname_offset ) ||
@@ -378,62 +510,86 @@ NTSTATUS write_credential( void *args )
     }
 
     ptr = (const WCHAR *)((const char *)cred + cred->targetname_offset);
-    if (!(targetname = cred_wcstoumbs( ptr, cred->targetname_size / sizeof(WCHAR), &len ))) goto error;
+    if (!(targetname = cred_wcstoumbs( ptr, cred->targetname_size / sizeof(WCHAR), &len ))) goto done;
 
     ptr = (const WCHAR *)((const char *)cred + cred->username_offset);
-    if (!(username = cred_wcstoumbs( ptr, cred->username_size / sizeof(WCHAR), &len ))) goto error;
+    if (!(username = cred_wcstoumbs( ptr, cred->username_size / sizeof(WCHAR), &len ))) goto done;
 
     if (cred->blob_size)
     {
         ptr = (const WCHAR *)((const char *)cred + cred->blob_offset);
-        if (!(password = cred_wcstoumbs( ptr, cred->blob_size / sizeof(WCHAR), &len_password ))) goto error;
+        if (!(password = cred_wcstoumbs( ptr, cred->blob_size / sizeof(WCHAR), &len_password ))) goto done;
     }
 
-    TRACE("adding target %s, username %s using Keychain\n", targetname, username );
-    status = SecKeychainAddGenericPassword( NULL, strlen(targetname), targetname, strlen(username), username,
-                                            len_password, password, &keychain_item );
-    if (status != noErr) ERR( "SecKeychainAddGenericPassword returned %d\n", status );
-    if (status == errSecDuplicateItem)
-    {
-        status = SecKeychainFindGenericPassword( NULL, strlen(targetname), targetname, strlen(username), username, NULL,
-                                                 NULL, &keychain_item );
-        if (status != noErr) ERR( "SecKeychainFindGenericPassword returned %d\n", status );
-    }
-    free( username );
-    free( targetname );
-    if (status != noErr)
-    {
-        free( password );
-        return STATUS_UNSUCCESSFUL;
-    }
     if (cred->comment_size)
     {
-        attr_list.count = 1;
-        attr_list.attr  = attrs;
-        attrs[0].tag    = kSecCommentItemAttr;
         ptr = (const WCHAR *)((const char *)cred + cred->comment_offset);
-        if (!(attrs[0].data = cred_wcstoumbs( ptr, cred->comment_size / sizeof(WCHAR), &len ))) goto error;
-        attrs[0].length = len - 1;
+        if (!(comment = cred_wcstoumbs( ptr, cred->comment_size / sizeof(WCHAR), &len_comment ))) goto done;
+        if (len_comment) len_comment--;
     }
-    else
+
+    if (!(cf_targetname = create_cfstring_utf8( targetname, strlen(targetname) ))) goto done;
+    if (!(cf_username = create_cfstring_utf8( username, strlen(username) ))) goto done;
+    if (!(cf_password = CFDataCreate( kCFAllocatorDefault, (const UInt8 *)(password ? password : ""), len_password ))) goto done;
+    if (comment && !(cf_comment = create_cfstring_utf8( comment, len_comment ))) goto done;
+
+    if (!(attrs = CFDictionaryCreateMutable( kCFAllocatorDefault, 0,
+                                             &kCFTypeDictionaryKeyCallBacks,
+                                             &kCFTypeDictionaryValueCallBacks )))
+        goto done;
+
+    CFDictionarySetValue( attrs, kSecClass, kSecClassGenericPassword );
+    CFDictionarySetValue( attrs, kSecAttrService, cf_targetname );
+    CFDictionarySetValue( attrs, kSecAttrAccount, cf_username );
+    CFDictionarySetValue( attrs, kSecValueData, cf_password );
+    if (cf_comment) CFDictionarySetValue( attrs, kSecAttrComment, cf_comment );
+
+    TRACE( "adding target %s, username %s using Keychain\n", targetname, username );
+    status = SecItemAdd( attrs, NULL );
+    if (status == errSecDuplicateItem)
     {
-        attr_list.count = 0;
-        attr_list.attr  = NULL;
+        if (!(query = CFDictionaryCreateMutable( kCFAllocatorDefault, 0,
+                                                 &kCFTypeDictionaryKeyCallBacks,
+                                                 &kCFTypeDictionaryValueCallBacks )) ||
+            !(update = CFDictionaryCreateMutable( kCFAllocatorDefault, 0,
+                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks )))
+            goto done;
+
+        CFDictionarySetValue( query, kSecClass, kSecClassGenericPassword );
+        CFDictionarySetValue( query, kSecAttrService, cf_targetname );
+        CFDictionarySetValue( query, kSecAttrAccount, cf_username );
+
+        if (!cred->blob_preserve) CFDictionarySetValue( update, kSecValueData, cf_password );
+        if (cf_comment) CFDictionarySetValue( update, kSecAttrComment, cf_comment );
+
+        if (CFDictionaryGetCount( update ))
+        {
+            status = SecItemUpdate( query, update );
+            if (status != errSecSuccess) ERR( "SecItemUpdate returned %d\n", (int)status );
+        }
+        else status = errSecSuccess;
     }
-    status = SecKeychainItemModifyAttributesAndData( keychain_item, &attr_list, cred->blob_preserve ? 0 : len_password,
-                                                     cred->blob_preserve ? NULL : password );
+    else if (status != errSecSuccess)
+    {
+        ERR( "SecItemAdd returned %d\n", (int)status );
+    }
 
-    if (cred->comment_size) free( attrs[0].data );
-    free( password );
     /* FIXME: set TargetAlias attribute */
-    CFRelease( keychain_item );
-    if (status != noErr) return STATUS_UNSUCCESSFUL;
-    return STATUS_SUCCESS;
+    ret = (status == errSecSuccess) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 
-error:
+done:
+    if (update) CFRelease( update );
+    if (query) CFRelease( query );
+    if (attrs) CFRelease( attrs );
+    if (cf_comment) CFRelease( cf_comment );
+    if (cf_password) CFRelease( cf_password );
+    if (cf_username) CFRelease( cf_username );
+    if (cf_targetname) CFRelease( cf_targetname );
+    free( comment );
+    free( password );
     free( username );
     free( targetname );
-    free( password );
     return ret;
 }
 
@@ -442,20 +598,30 @@ NTSTATUS delete_credential( void *args )
     const struct ioctl_params *params = args;
     const struct mountmgr_credential *cred = params->buff;
     const WCHAR *targetname;
-    SecKeychainItemRef item;
+    CFDictionaryRef item;
+    CFMutableDictionaryRef query;
+    OSStatus status;
 
     if (!check_credential_string( params->buff, params->insize, cred->targetname_size, cred->targetname_offset ))
         return STATUS_INVALID_PARAMETER;
     targetname = (const WCHAR *)((const char *)cred + cred->targetname_offset);
 
-    if (!(item = find_credential( targetname ))) return STATUS_NOT_FOUND;
+    if (!(item = copy_credential( targetname ))) return STATUS_NOT_FOUND;
 
-    SecKeychainItemDelete( item );
+    if (!(query = create_item_match_query( item )))
+    {
+        CFRelease( item );
+        return STATUS_NO_MEMORY;
+    }
+
+    status = SecItemDelete( query );
+    if (status != errSecSuccess) WARN( "SecItemDelete returned status %d\n", (int)status );
+    CFRelease( query );
     CFRelease( item );
     return STATUS_SUCCESS;
 }
 
-static BOOL match_credential( void *data, UInt32 data_len, const WCHAR *filter )
+static BOOL match_credential( const char *data, ULONG data_len, const WCHAR *filter )
 {
     ULONG len;
     WCHAR *targetname;
@@ -468,7 +634,7 @@ static BOOL match_credential( void *data, UInt32 data_len, const WCHAR *filter )
     TRACE( "comparing filter %s to target name %s\n", debugstr_w(filter), debugstr_w(targetname) );
 
     p = wcschr( filter, '*' );
-    if (*p && !p[1]) ret = !wcsnicmp( filter, targetname, p - filter );
+    if (p && !p[1]) ret = !wcsnicmp( filter, targetname, p - filter );
     else ret = !wcsicmp( filter, targetname );
     free( targetname );
     return ret;
@@ -476,63 +642,57 @@ static BOOL match_credential( void *data, UInt32 data_len, const WCHAR *filter )
 
 static NTSTATUS search_credentials( const WCHAR *filter, struct mountmgr_credential_list *list, ULONG *ret_count, ULONG *ret_size )
 {
-    SecKeychainSearchRef search;
-    SecKeychainItemRef item;
-    int status;
+    CFArrayRef items = NULL;
+    CFIndex idx, item_count;
+    OSStatus status;
     ULONG i = 0;
     ULONG data_offset, data_size = 0, size;
     NTSTATUS ret = STATUS_NOT_FOUND;
 
-    status = SecKeychainSearchCreateFromAttributes( NULL, kSecGenericPasswordItemClass, NULL, &search );
-    if (status != noErr)
+    status = copy_all_credentials( &items );
+    if (status == errSecItemNotFound)
     {
-        ERR( "SecKeychainSearchCreateFromAttributes returned status %d\n", status );
+        if (ret_count) *ret_count = 0;
+        if (ret_size) *ret_size = FIELD_OFFSET( struct mountmgr_credential_list, creds[0] );
+        return STATUS_NOT_FOUND;
+    }
+    if (status != errSecSuccess)
+    {
+        ERR( "SecItemCopyMatching returned status %d\n", (int)status );
         return STATUS_INTERNAL_ERROR;
     }
 
-    while (SecKeychainSearchCopyNext( search, &item ) == noErr)
+    item_count = items ? CFArrayGetCount( items ) : 0;
+    for (idx = 0; idx < item_count; idx++)
     {
-        SecKeychainAttributeInfo info;
-        SecKeychainAttributeList *attr_list;
-        UInt32 info_tags[] = { kSecServiceItemAttr };
+        CFDictionaryRef item = CFArrayGetValueAtIndex( items, idx );
+        CFTypeRef service_val;
+        char *service_utf8;
+        ULONG service_len;
         BOOL match;
+        NTSTATUS item_ret;
 
-        info.count  = ARRAY_SIZE(info_tags);
-        info.tag    = info_tags;
-        info.format = NULL;
-        status = SecKeychainItemCopyAttributesAndData( item, &info, NULL, &attr_list, NULL, NULL );
-        if (status != noErr)
-        {
-            WARN( "SecKeychainItemCopyAttributesAndData returned status %d\n", status );
-            CFRelease( item );
-            continue;
-        }
-        if (attr_list->count != 1 || attr_list->attr[0].tag != kSecServiceItemAttr)
-        {
-            SecKeychainItemFreeAttributesAndData( attr_list, NULL );
-            CFRelease( item );
-            continue;
-        }
-        TRACE( "service item: %.*s\n", (int)attr_list->attr[0].length, (char *)attr_list->attr[0].data );
+        if (!item || CFGetTypeID( item ) != CFDictionaryGetTypeID()) continue;
+        service_val = CFDictionaryGetValue( item, kSecAttrService );
+        if (!(service_utf8 = cf_copy_utf8( service_val, &service_len ))) continue;
 
-        match = match_credential( attr_list->attr[0].data, attr_list->attr[0].length, filter );
-        SecKeychainItemFreeAttributesAndData( attr_list, NULL );
-        if (!match)
-        {
-            CFRelease( item );
-            continue;
-        }
+        TRACE( "service item: %.*s\n", (int)service_len, service_utf8 );
 
-        if (!list) ret = fill_credential( item, FALSE, NULL, 0, 0, &size );
+        match = match_credential( service_utf8, service_len, filter );
+        free( service_utf8 );
+        if (!match) continue;
+
+        if (!list) item_ret = fill_credential( item, FALSE, NULL, 0, 0, &size );
         else
         {
+            if (i >= list->count) break;
             data_offset = FIELD_OFFSET( struct mountmgr_credential_list, creds[list->count] ) -
                           FIELD_OFFSET( struct mountmgr_credential_list, creds[i] ) + data_size;
-            ret = fill_credential( item, FALSE, &list->creds[i], data_offset, list->size - data_offset, &size );
+            item_ret = fill_credential( item, FALSE, &list->creds[i], data_offset, list->size - data_offset, &size );
         }
 
-        CFRelease( item );
-        if (ret == STATUS_NOT_FOUND) continue;
+        if (item_ret == STATUS_NOT_FOUND) continue;
+        ret = item_ret;
         if (ret != STATUS_SUCCESS) break;
         data_size += size - sizeof(struct mountmgr_credential);
         i++;
@@ -541,7 +701,7 @@ static NTSTATUS search_credentials( const WCHAR *filter, struct mountmgr_credent
     if (ret_count) *ret_count = i;
     if (ret_size) *ret_size = FIELD_OFFSET( struct mountmgr_credential_list, creds[i] ) + data_size;
 
-    CFRelease( search );
+    if (items) CFRelease( items );
     return ret;
 }
 
@@ -551,7 +711,6 @@ NTSTATUS enumerate_credentials( void *args )
     struct mountmgr_credential_list *list = params->buff;
     WCHAR *filter;
     ULONG size, count;
-    Boolean saved_user_interaction_allowed;
     NTSTATUS status;
 
     if (!check_credential_string( params->buff, params->insize, list->filter_size, list->filter_offset ))
@@ -559,12 +718,8 @@ NTSTATUS enumerate_credentials( void *args )
     if (!(filter = malloc( list->filter_size ))) return STATUS_NO_MEMORY;
     memcpy( filter, (const char *)list + list->filter_offset, list->filter_size );
 
-    SecKeychainGetUserInteractionAllowed( &saved_user_interaction_allowed );
-    SecKeychainSetUserInteractionAllowed( false );
-
     if ((status = search_credentials( filter, NULL, &count, &size )) == STATUS_SUCCESS)
     {
-
         if (size > params->outsize)
         {
             if (size >= sizeof(list->size)) list->size = size;
@@ -580,7 +735,6 @@ NTSTATUS enumerate_credentials( void *args )
         }
     }
 
-    SecKeychainSetUserInteractionAllowed( saved_user_interaction_allowed );
     free( filter );
     return status;
 }

@@ -1955,6 +1955,17 @@ static struct region *expose_window( struct window *win, const struct rectangle 
 }
 
 
+static void check_window_gui_process( const struct window *win )
+{
+    if (!win->thread || !win->desktop || !win->parent) return;
+    if (win->is_orphan || win->parent != win->desktop->top_window) return;
+    if (!(win->style & WS_VISIBLE)) return;
+    if (win->ex_style & WS_EX_TOOLWINDOW) return;
+    if ((long long)win->visible_rect.right - win->visible_rect.left < 64) return;
+    if ((long long)win->visible_rect.bottom - win->visible_rect.top < 48) return;
+    mark_process_gui( win->thread->process );
+}
+
 /* set the window and client rectangles, updating the update region if necessary */
 static void set_window_pos( struct window *win, struct window *previous,
                             unsigned int swp_flags, const struct rectangle *window_rect,
@@ -1983,6 +1994,7 @@ static void set_window_pos( struct window *win, struct window *previous,
     if (!(swp_flags & SWP_NOZORDER) && win->parent) zorder_changed |= link_window( win, previous );
     if (swp_flags & SWP_SHOWWINDOW) win->style |= WS_VISIBLE;
     else if (swp_flags & SWP_HIDEWINDOW) win->style &= ~WS_VISIBLE;
+    if (win->style & WS_VISIBLE) check_window_gui_process( win );
 
     /* keep children at the same position relative to top right corner when the parent is mirrored */
     if (win->ex_style & WS_EX_LAYOUTRTL)
@@ -2320,6 +2332,7 @@ DECL_HANDLER(set_parent)
     reply->old_parent  = win->parent->handle;
     reply->full_parent = parent ? parent->handle : 0;
     set_parent_window( win, parent );
+    if (win->style & WS_VISIBLE) check_window_gui_process( win );
 }
 
 
@@ -2449,6 +2462,7 @@ DECL_HANDLER(init_window_info)
 
     /* changing window style triggers a non-client paint */
     win->paint_flags |= PAINT_NONCLIENT;
+    if (win->style & WS_VISIBLE) check_window_gui_process( win );
 }
 
 
@@ -2472,10 +2486,12 @@ DECL_HANDLER(set_window_info)
         fix_window_ex_style( win );
         /* changing window style triggers a non-client paint */
         win->paint_flags |= PAINT_NONCLIENT;
+        if (win->style & WS_VISIBLE) check_window_gui_process( win );
         break;
     case GWL_EXSTYLE:
         reply->old_info = win->ex_style;
         set_window_ex_style( win, req->new_info );
+        if (win->style & WS_VISIBLE) check_window_gui_process( win );
         break;
     case GWLP_ID:
         reply->old_info = win->id;

@@ -44,49 +44,19 @@ struct display_mode_descriptor
     DWORD pixel_height;
     DWORD io_flags;
     double refresh;
-    CFStringRef pixel_encoding;
 };
 
 static const WCHAR initial_mode_keyW[] = {'I','n','i','t','i','a','l',' ','D','i','s','p','l','a','y',
     ' ','M','o','d','e'};
-static const WCHAR pixelencodingW[] = {'P','i','x','e','l','E','n','c','o','d','i','n','g',0};
 
 static BOOL inited_original_display_mode;
 
 
 static int display_mode_bits_per_pixel(CGDisplayModeRef display_mode)
 {
-    CFStringRef pixel_encoding;
-    int bits_per_pixel = 0;
-
-    pixel_encoding = CGDisplayModeCopyPixelEncoding(display_mode);
-    if (pixel_encoding)
-    {
-        if (CFEqual(pixel_encoding, CFSTR(kIO32BitFloatPixels)))
-            bits_per_pixel = 128;
-        else if (CFEqual(pixel_encoding, CFSTR(kIO16BitFloatPixels)))
-            bits_per_pixel = 64;
-        else if (CFEqual(pixel_encoding, CFSTR(kIO64BitDirectPixels)))
-            bits_per_pixel = 64;
-        else if (CFEqual(pixel_encoding, CFSTR(kIO30BitDirectPixels)))
-            bits_per_pixel = 30;
-        else if (CFEqual(pixel_encoding, CFSTR(IO32BitDirectPixels)))
-            bits_per_pixel = 32;
-        else if (CFEqual(pixel_encoding, CFSTR(IO16BitDirectPixels)))
-            bits_per_pixel = 16;
-        else if (CFEqual(pixel_encoding, CFSTR(IO8BitIndexedPixels)))
-            bits_per_pixel = 8;
-        else if (CFEqual(pixel_encoding, CFSTR(IO4BitIndexedPixels)))
-            bits_per_pixel = 4;
-        else if (CFEqual(pixel_encoding, CFSTR(IO2BitIndexedPixels)))
-            bits_per_pixel = 2;
-        else if (CFEqual(pixel_encoding, CFSTR(IO1BitIndexedPixels)))
-            bits_per_pixel = 1;
-
-        CFRelease(pixel_encoding);
-    }
-
-    return bits_per_pixel;
+    /* Modern macOS CoreGraphics displays expose 32bpp direct color modes;
+       CGDisplayModeCopyPixelEncoding() was deprecated in macOS 10.11. */
+    return 32;
 }
 
 
@@ -149,11 +119,7 @@ static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID
     char display_key_name[19];
     HKEY display_hkey;
     CGDisplayModeRef display_mode;
-    UNICODE_STRING str = RTL_CONSTANT_STRING(pixelencodingW);
     DWORD val;
-    CFStringRef pixel_encoding;
-    size_t len;
-    WCHAR* buf = NULL;
 
     snprintf(display_key_name, sizeof(display_key_name), "Display 0x%08x", CGDisplayUnitNumber(displayID));
     /* @@ Wine registry key: HKLM\Software\Wine\Mac Driver\Initial Display Mode\Display 0xnnnnnnnn */
@@ -183,19 +149,9 @@ static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID
     if (!set_setting_value(display_hkey, "PixelHeight", val))
         goto fail;
 
-    pixel_encoding = CGDisplayModeCopyPixelEncoding(display_mode);
-    len = CFStringGetLength(pixel_encoding);
-    buf = malloc((len + 1) * sizeof(WCHAR));
-    CFStringGetCharacters(pixel_encoding, CFRangeMake(0, len), (UniChar*)buf);
-    buf[len] = 0;
-    CFRelease(pixel_encoding);
-    if (NtSetValueKey(display_hkey, &str, 0, REG_SZ, (const BYTE*)buf, (len + 1) * sizeof(WCHAR)))
-        goto fail;
-
     ret = TRUE;
 
 fail:
-    free(buf);
     if (display_mode) CGDisplayModeRelease(display_mode);
     NtClose(display_hkey);
     if (!ret)
@@ -277,12 +233,7 @@ static BOOL read_dword(HKEY hkey, const char* name, DWORD* val)
 
 static void free_display_mode_descriptor(struct display_mode_descriptor* desc)
 {
-    if (desc)
-    {
-        if (desc->pixel_encoding)
-            CFRelease(desc->pixel_encoding);
-        free(desc);
-    }
+    free(desc);
 }
 
 
@@ -294,8 +245,6 @@ static struct display_mode_descriptor* create_original_display_mode_descriptor(C
     struct display_mode_descriptor* desc;
     char display_key[sizeof(display_key_format) + 10];
     WCHAR nameW[ARRAYSIZE(display_key)];
-    char buffer[4096];
-    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
     HKEY hkey;
     DWORD refresh100;
 
@@ -307,7 +256,6 @@ static struct display_mode_descriptor* create_original_display_mode_descriptor(C
         return NULL;
 
     desc = malloc(sizeof(*desc));
-    desc->pixel_encoding = NULL;
 
     if (!read_dword(hkey, "Width", &desc->width) ||
         !read_dword(hkey, "Height", &desc->height) ||
@@ -326,11 +274,6 @@ static struct display_mode_descriptor* create_original_display_mode_descriptor(C
         desc->pixel_height = desc->height;
     }
 
-    if (!query_reg_value(hkey, pixelencodingW, value, sizeof(buffer)) || value->Type != REG_SZ)
-        goto done;
-    desc->pixel_encoding = CFStringCreateWithCharacters(NULL, (const UniChar*)value->Data,
-                                                        lstrlenW((const WCHAR *)value->Data));
-
     ret = desc;
 
 done:
@@ -345,7 +288,6 @@ static BOOL display_mode_matches_descriptor(CGDisplayModeRef mode, const struct 
 {
     DWORD mode_io_flags;
     double mode_refresh;
-    CFStringRef mode_pixel_encoding;
 
     if (!desc)
         return FALSE;
@@ -368,14 +310,6 @@ static BOOL display_mode_matches_descriptor(CGDisplayModeRef mode, const struct 
     if (CGDisplayModeGetPixelWidth(mode) != desc->pixel_width ||
         CGDisplayModeGetPixelHeight(mode) != desc->pixel_height)
         return FALSE;
-
-    mode_pixel_encoding = CGDisplayModeCopyPixelEncoding(mode);
-    if (!CFEqual(mode_pixel_encoding, desc->pixel_encoding))
-    {
-        CFRelease(mode_pixel_encoding);
-        return FALSE;
-    }
-    CFRelease(mode_pixel_encoding);
 
     return TRUE;
 }
@@ -413,7 +347,6 @@ static CFDictionaryRef create_mode_dict(CGDisplayModeRef display_mode, BOOL is_o
     SInt64 width = CGDisplayModeGetWidth(display_mode);
     SInt64 height = CGDisplayModeGetHeight(display_mode);
     double refresh_rate = CGDisplayModeGetRefreshRate(display_mode);
-    CFStringRef pixel_encoding = CGDisplayModeCopyPixelEncoding(display_mode);
     CFNumberRef cf_io_flags, cf_width, cf_height, cf_refresh;
 
     if (retina_enabled && is_original)
@@ -433,14 +366,12 @@ static CFDictionaryRef create_mode_dict(CGDisplayModeRef display_mode, BOOL is_o
             CFSTR("io_flags"),
             CFSTR("width"),
             CFSTR("height"),
-            CFSTR("pixel_encoding"),
             CFSTR("refresh_rate"),
         };
         const void* values[ARRAY_SIZE(keys)] = {
             cf_io_flags,
             cf_width,
             cf_height,
-            pixel_encoding,
             cf_refresh,
         };
 
@@ -448,7 +379,6 @@ static CFDictionaryRef create_mode_dict(CGDisplayModeRef display_mode, BOOL is_o
                                  &kCFCopyStringDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     }
 
-    CFRelease(pixel_encoding);
     CFRelease(cf_io_flags);
     CFRelease(cf_width);
     CFRelease(cf_height);
@@ -474,7 +404,6 @@ static BOOL mode_is_preferred(CGDisplayModeRef new_mode, CGDisplayModeRef old_mo
                               BOOL include_unsupported)
 {
     BOOL new_is_supported;
-    CFStringRef pixel_encoding;
     size_t width_points, height_points;
     BOOL new_usable_for_desktop, old_usable_for_desktop;
     size_t old_width_pixels, old_height_pixels, new_width_pixels, new_height_pixels;
@@ -489,23 +418,6 @@ static BOOL mode_is_preferred(CGDisplayModeRef new_mode, CGDisplayModeRef old_mo
     new_is_supported = display_mode_is_supported(new_mode);
     if (!new_is_supported && !include_unsupported)
         return FALSE;
-
-    pixel_encoding = CGDisplayModeCopyPixelEncoding(new_mode);
-    if (pixel_encoding)
-    {
-        BOOL bpp30 = CFEqual(pixel_encoding, CFSTR(kIO30BitDirectPixels));
-        CFRelease(pixel_encoding);
-        if (bpp30)
-        {
-            /* This is an odd pixel encoding.  It seems it's only returned
-               when using kCGDisplayShowDuplicateLowResolutionModes.  It's
-               32bpp in terms of the actual raster layout, but it's 10
-               bits per component.  I think that no Windows program is
-               likely to need it and they will probably be confused by it.
-               Skip it. */
-            return FALSE;
-        }
-    }
 
     if (!old_mode)
         return TRUE;

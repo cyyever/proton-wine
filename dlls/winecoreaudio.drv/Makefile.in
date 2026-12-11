@@ -2,6 +2,7 @@ MODULE    = winecoreaudio.drv
 UNIXLIB   = winecoreaudio.so
 IMPORTS   = uuid ole32 user32 advapi32
 DELAYIMPORTS = winmm
+UNIX_CFLAGS  = -Werror=deprecated-declarations
 UNIX_LIBS    = $(COREAUDIO_LIBS) -framework Accelerate
 
 SOURCES = \
