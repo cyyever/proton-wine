@@ -21,9 +21,10 @@
 #include "config.h"
 
 #define GL_SILENCE_DEPRECATION
-#import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/message.h>
 #include <dlfcn.h>
 
 #import "cocoa_window.h"
@@ -175,10 +176,25 @@ static inline BOOL stage_manager_enabled(void)
 @end
 
 
+@class WineDisplayLink;
+
+@interface WineDisplayLinkTarget : NSObject
+{
+    WineDisplayLink* _owner; /* unretained to avoid CADisplayLink retain cycle */
+}
+
+    - (id) initWithOwner:(WineDisplayLink*)owner;
+    - (void) clearOwner;
+    - (void) displayLinkFired:(CADisplayLink*)sender;
+
+@end
+
+
 @interface WineDisplayLink : NSObject
 {
     CGDirectDisplayID _displayID;
-    CVDisplayLinkRef _link;
+    CADisplayLink* _link;
+    WineDisplayLinkTarget* _target;
     NSMutableSet* _windows;
 
     NSTimeInterval _actualRefreshPeriod;
@@ -187,7 +203,7 @@ static inline BOOL stage_manager_enabled(void)
     NSTimeInterval _lastDisplayTime;
 }
 
-    - (id) initWithDisplayID:(CGDirectDisplayID)displayID;
+    - (id) initWithScreen:(NSScreen*)screen displayID:(CGDirectDisplayID)displayID;
 
     - (void) addWindow:(WineWindow*)window;
     - (void) removeWindow:(WineWindow*)window;
@@ -195,28 +211,58 @@ static inline BOOL stage_manager_enabled(void)
     - (NSTimeInterval) refreshPeriod;
 
     - (void) start;
+    - (void) invalidate;
+    - (void) fire:(CADisplayLink*)sender;
 
 @end
 
+
+@implementation WineDisplayLinkTarget
+
+    - (id) initWithOwner:(WineDisplayLink*)owner
+    {
+        self = [super init];
+        if (self)
+            _owner = owner;
+        return self;
+    }
+
+    - (void) clearOwner
+    {
+        _owner = nil;
+    }
+
+    - (void) displayLinkFired:(CADisplayLink*)sender
+    {
+        [_owner fire:sender];
+    }
+
+@end
+
+
 @implementation WineDisplayLink
 
-static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeStamp* inNow, const CVTimeStamp* inOutputTime, CVOptionFlags flagsIn, CVOptionFlags* flagsOut, void* displayLinkContext);
-
-    - (id) initWithDisplayID:(CGDirectDisplayID)displayID
+    - (id) initWithScreen:(NSScreen*)screen displayID:(CGDirectDisplayID)displayID
     {
         self = [super init];
         if (self)
         {
-            CVReturn status = CVDisplayLinkCreateWithCGDisplay(displayID, &_link);
-            if (status == kCVReturnSuccess && !_link)
-                status = kCVReturnError;
-            if (status == kCVReturnSuccess)
-                status = CVDisplayLinkSetOutputCallback(_link, WineDisplayLinkCallback, self);
-            if (status != kCVReturnSuccess)
+            _target = [[WineDisplayLinkTarget alloc] initWithOwner:self];
+            _link = [[screen displayLinkWithTarget:_target selector:@selector(displayLinkFired:)] retain];
+            if (!_link)
             {
+                [_target clearOwner];
+                [_target release];
+                _target = nil;
                 [self release];
                 return nil;
             }
+
+            _link.paused = YES;
+            [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+
+            NSInteger maxFPS = screen.maximumFramesPerSecond;
+            _nominalRefreshPeriod = (maxFPS > 0) ? (1.0 / (double)maxFPS) : (1.0 / 60.0);
 
             _displayID = displayID;
             _windows = [[NSMutableSet alloc] init];
@@ -224,13 +270,22 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         return self;
     }
 
-    - (void) dealloc
+    - (void) invalidate
     {
+        [_target clearOwner];
         if (_link)
         {
-            CVDisplayLinkStop(_link);
-            CVDisplayLinkRelease(_link);
+            [_link invalidate];
+            [_link release];
+            _link = nil;
         }
+        [_target release];
+        _target = nil;
+    }
+
+    - (void) dealloc
+    {
+        [self invalidate];
         [_windows release];
         [super dealloc];
     }
@@ -242,7 +297,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
             firstWindow = !_windows.count;
             [_windows addObject:window];
         }
-        if (firstWindow || !CVDisplayLinkIsRunning(_link))
+        if (firstWindow || (_link && _link.paused))
             [self start];
     }
 
@@ -255,63 +310,55 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
             if (hadWindows && !_windows.count)
                 lastWindow = TRUE;
         }
-        if (lastWindow && CVDisplayLinkIsRunning(_link))
-            CVDisplayLinkStop(_link);
+        if (lastWindow && _link && !_link.paused)
+            _link.paused = YES;
     }
 
-    - (void) fire
+    - (void) fire:(CADisplayLink*)sender
     {
+        if (sender.targetTimestamp > sender.timestamp)
+            _actualRefreshPeriod = sender.targetTimestamp - sender.timestamp;
+        else if (sender.duration > 0)
+            _actualRefreshPeriod = sender.duration;
+
         NSSet* windows;
         @synchronized(self) {
             windows = [_windows copy];
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            BOOL anyDisplayed = FALSE;
-            for (WineWindow* window in windows)
-            {
-                if ([window viewsNeedDisplay])
-                {
-                    [window displayIfNeeded];
-                    anyDisplayed = YES;
-                }
-            }
 
-            NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
-            if (anyDisplayed)
-                _lastDisplayTime = now;
-            else if (_lastDisplayTime + 2.0 < now)
-                CVDisplayLinkStop(_link);
-        });
+        BOOL anyDisplayed = FALSE;
+        for (WineWindow* window in windows)
+        {
+            if ([window viewsNeedDisplay])
+            {
+                [window displayIfNeeded];
+                anyDisplayed = YES;
+            }
+        }
         [windows release];
+
+        NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+        if (anyDisplayed)
+            _lastDisplayTime = now;
+        else if (_lastDisplayTime + 2.0 < now && _link)
+            _link.paused = YES;
     }
 
     - (NSTimeInterval) refreshPeriod
     {
-        if (_actualRefreshPeriod || (_actualRefreshPeriod = CVDisplayLinkGetActualOutputVideoRefreshPeriod(_link)))
+        if (_actualRefreshPeriod > 0)
             return _actualRefreshPeriod;
-
-        if (_nominalRefreshPeriod)
-            return _nominalRefreshPeriod;
-
-        CVTime time = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(_link);
-        if (time.flags & kCVTimeIsIndefinite)
-            return 1.0 / 60.0;
-        _nominalRefreshPeriod = time.timeValue / (double)time.timeScale;
-        return _nominalRefreshPeriod;
+        if (_link.duration > 0)
+            return _link.duration;
+        return (_nominalRefreshPeriod > 0) ? _nominalRefreshPeriod : (1.0 / 60.0);
     }
 
     - (void) start
     {
         _lastDisplayTime = [[NSProcessInfo processInfo] systemUptime];
-        CVDisplayLinkStart(_link);
+        if (_link)
+            _link.paused = NO;
     }
-
-static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeStamp* inNow, const CVTimeStamp* inOutputTime, CVOptionFlags flagsIn, CVOptionFlags* flagsOut, void* displayLinkContext)
-{
-    WineDisplayLink* link = displayLinkContext;
-    [link fire];
-    return kCVReturnSuccess;
-}
 
 @end
 
@@ -1026,6 +1073,42 @@ static atomic_int g_ime_has_marked_text;
 @end
 
 
+@interface WineRemoteLayerView : NSView
+    - (instancetype) initWithFrame:(NSRect)frame contextId:(uint32_t)contextId;
+@end
+
+@implementation WineRemoteLayerView
+
+    - (instancetype) initWithFrame:(NSRect)frame contextId:(uint32_t)contextId
+    {
+        self = [super initWithFrame:frame];
+        if (self)
+        {
+            Class hostClass = NSClassFromString(@"CALayerHost");
+            if (!hostClass)
+            {
+                [self release];
+                return nil;
+            }
+            CALayer* hostLayer = [[[hostClass alloc] init] autorelease];
+            SEL setContextIdSel = NSSelectorFromString(@"setContextId:");
+            if ([hostLayer respondsToSelector:setContextIdSel])
+                ((void (*)(id, SEL, uint32_t))objc_msgSend)(hostLayer, setContextIdSel, contextId);
+            self.layer = hostLayer;
+            self.wantsLayer = YES;
+        }
+        return self;
+    }
+
+    - (NSView*) hitTest:(NSPoint)point
+    {
+        /* Pure compositing host: let all pointer events pass through to WineContentView. */
+        return nil;
+    }
+
+@end
+
+
 @implementation WineWindow
 
     static WineWindow* causing_becomeKeyWindow;
@@ -1061,9 +1144,7 @@ static atomic_int g_ime_has_marked_text;
         [window setHidesOnDeactivate:NO];
         [window setReleasedWhenClosed:NO];
 
-        [window setOneShot:YES];
         [window disableCursorRects];
-        [window setShowsResizeIndicator:NO];
         [window setHasShadow:wf->shadow];
         [window setAcceptsMouseMovedEvents:YES];
         [window setDelegate:window];
@@ -1076,7 +1157,7 @@ static atomic_int g_ime_has_marked_text;
         window->resizable = wf->resizable;
         window->_lastDisplayTime = [[NSDate distantPast] timeIntervalSinceReferenceDate];
 
-        [window registerForDraggedTypes:@[(NSString*)kUTTypeData, (NSString*)kUTTypeContent]];
+        [window registerForDraggedTypes:@[UTTypeData.identifier, UTTypeContent.identifier]];
 
         contentView = [[[WineContentView alloc] initWithFrame:NSZeroRect] autorelease];
         if (!contentView)
@@ -1130,7 +1211,78 @@ static atomic_int g_ime_has_marked_text;
         [latentChildWindows release];
         [latentParentWindow release];
         [contentViewMaskLayer release];
+        [remoteLayerViews release];
+        [remoteLayerOrigins release];
         [super dealloc];
+    }
+
+    - (void) setRemoteLayerContext:(uint32_t)contextId posX:(int)x y:(int)y
+    {
+        if (closing || !contextId) return;
+        NSNumber* key = @(contextId);
+        if (!remoteLayerOrigins)
+            remoteLayerOrigins = [[NSMutableDictionary alloc] init];
+        remoteLayerOrigins[key] = [NSValue valueWithPoint:NSMakePoint((CGFloat)x, (CGFloat)y)];
+
+        WineRemoteLayerView* view = remoteLayerViews[key];
+        if (view)
+        {
+            CGRect macOrigin = cgrect_mac_from_win(CGRectMake(x, y, 0, 0));
+            NSRect frame = view.frame;
+            frame.origin = NSPointFromCGPoint(macOrigin.origin);
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            view.frame = frame;
+            [CATransaction commit];
+        }
+    }
+
+    - (void) setRemoteLayerContext:(uint32_t)contextId width:(int)width height:(int)height
+    {
+        if (!contextId) return;
+        NSNumber* key = @(contextId);
+        if (width <= 0 || height <= 0 || closing)
+        {
+            WineRemoteLayerView* view = remoteLayerViews[key];
+            if (view)
+            {
+                [view removeFromSuperview];
+                [remoteLayerViews removeObjectForKey:key];
+            }
+            [remoteLayerOrigins removeObjectForKey:key];
+            return;
+        }
+
+        NSPoint origin = NSZeroPoint;
+        NSValue* originVal = remoteLayerOrigins[key];
+        if (originVal)
+            origin = [originVal pointValue];
+
+        CGRect winRect = CGRectMake(origin.x, origin.y, (CGFloat)width, (CGFloat)height);
+        NSRect macFrame = NSRectFromCGRect(cgrect_mac_from_win(winRect));
+
+        if (!remoteLayerViews)
+            remoteLayerViews = [[NSMutableDictionary alloc] init];
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        WineRemoteLayerView* view = remoteLayerViews[key];
+        if (!view)
+        {
+            view = [[[WineRemoteLayerView alloc] initWithFrame:macFrame contextId:contextId] autorelease];
+            if (view)
+            {
+                NSView* content = [self contentView];
+                [content addSubview:view positioned:NSWindowAbove relativeTo:nil];
+                remoteLayerViews[key] = view;
+                [self windowDidDrawContent];
+            }
+        }
+        else if (!NSEqualRects(view.frame, macFrame))
+        {
+            view.frame = macFrame;
+        }
+        [CATransaction commit];
     }
 
     - (BOOL) preventResizing
@@ -1157,10 +1309,9 @@ static atomic_int g_ime_has_marked_text;
             [[self standardWindowButton:NSWindowCloseButton] setEnabled:!self.disabled];
         if (style & NSWindowStyleMaskMiniaturizable)
             [[self standardWindowButton:NSWindowMiniaturizeButton] setEnabled:!self.disabled];
-        if (style & NSWindowStyleMaskResizable)
+        if ((style & NSWindowStyleMaskResizable) ||
+            ([self collectionBehavior] & NSWindowCollectionBehaviorFullScreenPrimary))
             [[self standardWindowButton:NSWindowZoomButton] setEnabled:!self.disabled];
-        if ([self collectionBehavior] & NSWindowCollectionBehaviorFullScreenPrimary)
-            [[self standardWindowButton:NSWindowFullScreenButton] setEnabled:!self.disabled];
 
         if ([self preventResizing])
         {
@@ -1458,8 +1609,6 @@ static atomic_int g_ime_has_marked_text;
         {
             if ([self level] > [child level])
                 [child setLevel:[self level]];
-            if (![child isVisible])
-                [child setAutodisplay:YES];
             [self addChildWindow:child ordered:NSWindowAbove];
             [child checkWineDisplayLink];
             [latentChildWindows removeObjectIdenticalTo:child];
@@ -1789,8 +1938,6 @@ static atomic_int g_ime_has_marked_text;
             if (activate)
                 [controller tryToActivateIgnoringOtherApps:YES];
 
-            NSDisableScreenUpdates();
-
             if ([self becameEligibleParentOrChild])
                 needAdjustWindowLevels = TRUE;
 
@@ -1807,7 +1954,6 @@ static atomic_int g_ime_has_marked_text;
                     [self getSiblingWindowsForWindow:other ancestor:&ancestor ancestorOfOther:&ancestorOfOther];
                     if (ancestor)
                     {
-                        [self setAutodisplay:YES];
                         if (ancestorOfOther)
                         {
                             // This window level may not be right for this window based
@@ -1856,7 +2002,6 @@ static atomic_int g_ime_has_marked_text;
                 next = [controller frontWineWindow];
                 if (next && [self level] < [next level])
                     [self setLevel:[next level]];
-                [self setAutodisplay:YES];
                 [self orderFront:nil];
                 [self checkWineDisplayLink];
                 needAdjustWindowLevels = TRUE;
@@ -1879,8 +2024,6 @@ static atomic_int g_ime_has_marked_text;
                 [super miniaturize:nil];
                 pendingMinimize = FALSE;
             }
-
-            NSEnableScreenUpdates();
 
             /* Cocoa may adjust the frame when the window is ordered onto the screen.
                Generate a frame-changed event just in case.  The back end will ignore
@@ -2054,7 +2197,6 @@ static atomic_int g_ime_has_marked_text;
             if (!NSEqualRects(frame, oldFrame))
             {
                 BOOL equalSizes = NSEqualSizes(frame.size, oldFrame.size);
-                BOOL needEnableScreenUpdates = FALSE;
 
                 if ([self preventResizing])
                 {
@@ -2075,9 +2217,6 @@ static atomic_int g_ime_has_marked_text;
                     NSRect bogusFrame = frame;
                     bogusFrame.size.width++;
 
-                    NSDisableScreenUpdates();
-                    needEnableScreenUpdates = TRUE;
-
                     ignore_windowResize = TRUE;
                     [self setFrame:bogusFrame display:NO];
                     ignore_windowResize = FALSE;
@@ -2089,9 +2228,6 @@ static atomic_int g_ime_has_marked_text;
                     [self setContentMinSize:contentRect.size];
                     [self setContentMaxSize:contentRect.size];
                 }
-
-                if (needEnableScreenUpdates)
-                    NSEnableScreenUpdates();
 
                 if (!enteringFullScreen &&
                     [[NSProcessInfo processInfo] systemUptime] - enteredFullScreenTime > 1.0)
@@ -2338,6 +2474,11 @@ static atomic_int g_ime_has_marked_text;
                 NSMutableSet* badDisplayIDs = [NSMutableSet setWithArray:displayIDToDisplayLinkMap.allKeys];
                 NSSet* validDisplayIDs = [NSSet setWithArray:[[NSScreen screens] valueForKeyPath:@"deviceDescription.NSScreenNumber"]];
                 [badDisplayIDs minusSet:validDisplayIDs];
+                for (NSNumber* badDisplayID in badDisplayIDs)
+                {
+                    WineDisplayLink* link = displayIDToDisplayLinkMap[badDisplayID];
+                    [link invalidate];
+                }
                 [displayIDToDisplayLinkMap removeObjectsForKeys:[badDisplayIDs allObjects]];
             }];
         }
@@ -2377,8 +2518,9 @@ static atomic_int g_ime_has_marked_text;
             WineDisplayLink* link = displayIDToDisplayLinkMap[displayIDNumber];
             if (!link)
             {
-                link = [[[WineDisplayLink alloc] initWithDisplayID:displayID] autorelease];
-                [displayIDToDisplayLinkMap setObject:link forKey:displayIDNumber];
+                link = [[[WineDisplayLink alloc] initWithScreen:screen displayID:displayID] autorelease];
+                if (link)
+                    [displayIDToDisplayLinkMap setObject:link forKey:displayIDNumber];
             }
             [link addWindow:self];
             [self displayIfNeeded];
@@ -2471,7 +2613,7 @@ static atomic_int g_ime_has_marked_text;
         NSImage* dockIcon = [[[NSImage alloc] initWithSize:NSMakeSize(256, 256)] autorelease];
         [dockIcon lockFocus];
 
-        CGContextRef cgcontext = [[NSGraphicsContext currentContext] graphicsPort];
+        CGContextRef cgcontext = [[NSGraphicsContext currentContext] CGContext];
 
         CGRect rect = CGRectMake(8, 8, 240, 240);
         size_t width = CGImageGetWidth(windowImage);
@@ -2636,7 +2778,7 @@ static atomic_int g_ime_has_marked_text;
                 titleBar.size.height = NSMaxY(titleBar) - NSMaxY(contentRect);
                 titleBar.origin.y = NSMaxY(contentRect);
 
-                dragStartPosition = [self convertBaseToScreen:event.locationInWindow];
+                dragStartPosition = [self convertPointToScreen:event.locationInWindow];
 
                 if (NSMouseInRect(dragStartPosition, titleBar, NO))
                 {
@@ -2644,7 +2786,6 @@ static atomic_int g_ime_has_marked_text;
                         NSWindowCloseButton,
                         NSWindowMiniaturizeButton,
                         NSWindowZoomButton,
-                        NSWindowFullScreenButton,
                     };
                     BOOL hitButton = NO;
                     int i;
@@ -2671,7 +2812,7 @@ static atomic_int g_ime_has_marked_text;
             {
                 if ([self isMovable])
                 {
-                    NSPoint point = [self convertBaseToScreen:event.locationInWindow];
+                    NSPoint point = [self convertPointToScreen:event.locationInWindow];
                     NSPoint newTopLeft = dragWindowStartPosition;
 
                     newTopLeft.x += point.x - dragStartPosition.x;
@@ -2748,16 +2889,12 @@ static atomic_int g_ime_has_marked_text;
             if (link)
             {
                 NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
-                if (_lastDisplayTime + [link refreshPeriod] < now)
-                    [self setAutodisplay:YES];
-                else
+                if (_lastDisplayTime + [link refreshPeriod] >= now)
                 {
                     [link start];
                     _lastDisplayTime = now;
                 }
             }
-            else
-                [self setAutodisplay:YES];
         }
         [super setViewsNeedDisplay:value];
     }
@@ -2766,30 +2903,12 @@ static atomic_int g_ime_has_marked_text;
     {
         _lastDisplayTime = [[NSProcessInfo processInfo] systemUptime];
         [super display];
-        if (_lastDisplayID)
-            [self setAutodisplay:NO];
     }
 
     - (void) displayIfNeeded
     {
         _lastDisplayTime = [[NSProcessInfo processInfo] systemUptime];
         [super displayIfNeeded];
-        if (_lastDisplayID)
-            [self setAutodisplay:NO];
-    }
-
-    - (void) setFrame:(NSRect)frameRect display:(BOOL)flag
-    {
-        if (flag)
-            [self setAutodisplay:YES];
-        [super setFrame:frameRect display:flag];
-    }
-
-    - (void) setFrame:(NSRect)frameRect display:(BOOL)displayFlag animate:(BOOL)animateFlag
-    {
-        if (displayFlag)
-            [self setAutodisplay:YES];
-        [super setFrame:frameRect display:displayFlag animate:animateFlag];
     }
 
     - (void) windowDidDrawContent
@@ -3111,7 +3230,7 @@ static atomic_int g_ime_has_marked_text;
     {
         exitingFullScreen = FALSE;
         [self setFrameAndWineFrame:nonFullscreenFrame];
-        [self windowDidResize:nil];
+        [self windowDidResize:nil skipSizeMove:FALSE];
         if (pendingOrderOut)
             [self doOrderOut];
     }
@@ -3127,7 +3246,7 @@ static atomic_int g_ime_has_marked_text;
     - (void) windowDidFailToExitFullScreen:(NSWindow*)window
     {
         exitingFullScreen = FALSE;
-        [self windowDidResize:nil];
+        [self windowDidResize:nil skipSizeMove:FALSE];
         if (pendingOrderOut)
             [self doOrderOut];
     }
@@ -4089,6 +4208,40 @@ void macdrv_view_release_metal_view(macdrv_metal_view v)
         [view removeFromSuperview];
         [view release];
     });
+}
+
+bool macdrv_remote_layer_supported(void)
+{
+    static int supported = -1;
+    if (supported < 0)
+        supported = (NSClassFromString(@"CALayerHost") != Nil) ? 1 : 0;
+    return supported != 0;
+}
+
+void macdrv_window_set_remote_layer_pos(macdrv_window w, uint32_t context_id, int x, int y)
+{
+@autoreleasepool
+{
+    WineWindow* window = (WineWindow*)w;
+    if (!window || !context_id) return;
+
+    OnMainThreadAsync(^{
+        [window setRemoteLayerContext:context_id posX:x y:y];
+    });
+}
+}
+
+void macdrv_window_set_remote_layer_size(macdrv_window w, uint32_t context_id, int width, int height)
+{
+@autoreleasepool
+{
+    WineWindow* window = (WineWindow*)w;
+    if (!window || !context_id) return;
+
+    OnMainThreadAsync(^{
+        [window setRemoteLayerContext:context_id width:width height:height];
+    });
+}
 }
 
 bool macdrv_get_view_backing_size(macdrv_view v, int backing_size[2])

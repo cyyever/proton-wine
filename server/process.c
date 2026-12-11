@@ -71,8 +71,10 @@
 
 static struct list process_list = LIST_INIT(process_list);
 static int running_processes, user_processes;
+static int gui_processes, gui_session_active;
 static struct event *shutdown_event;           /* signaled when shutdown starts */
 static struct timeout_user *shutdown_timeout;  /* timeout for server shutdown */
+static struct timeout_user *gui_reap_timeout;  /* grace timer before reaping headless helpers */
 static int shutdown_stage;  /* current stage in the shutdown process */
 
 static const WCHAR process_name[] = {'P','r','o','c','e','s','s'};
@@ -573,10 +575,20 @@ static void set_process_startup_state( struct process *process, enum startup_sta
     }
 }
 
+static void cancel_gui_reap_timeout(void)
+{
+    if (gui_reap_timeout)
+    {
+        remove_timeout_user( gui_reap_timeout );
+        gui_reap_timeout = NULL;
+    }
+}
+
 /* callback for server shutdown */
 static void server_shutdown_timeout( void *arg )
 {
     shutdown_timeout = NULL;
+    cancel_gui_reap_timeout();
     if (!running_processes)
     {
         close_master_socket( 0 );
@@ -596,11 +608,69 @@ static void server_shutdown_timeout( void *arg )
     }
 }
 
+/* callback for reaping orphaned background helpers after all GUI apps exit */
+static void gui_session_reap_timeout( void *arg )
+{
+    gui_reap_timeout = NULL;
+    if (!reap_background_helpers || gui_processes || !gui_session_active ||
+        !user_processes || shutdown_stage || master_socket_timeout == TIMEOUT_INFINITE)
+        return;
+
+    if (debug_level)
+        fprintf( stderr, "wineserver: reaping %d background helper process(es) after GUI session ended\n",
+                 user_processes );
+
+    gui_session_active = 0;
+
+    /* terminate remaining non-system user processes */
+    for (;;)
+    {
+        struct process *process;
+
+        LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+            if (!process->is_system) break;
+
+        if (&process->entry == &process_list) break;
+        terminate_process( process, NULL, 1 );
+    }
+
+    /* initiate server shutdown so system daemons exit cleanly and no helper respawns */
+    if (shutdown_timeout)
+    {
+        remove_timeout_user( shutdown_timeout );
+        shutdown_timeout = NULL;
+    }
+    if (!shutdown_stage)
+        server_shutdown_timeout( NULL );
+}
+
+static void schedule_gui_reap_if_needed(void)
+{
+    if (!reap_background_helpers) return;
+    if (gui_processes || !gui_session_active) return;
+    if (!user_processes || shutdown_stage || master_socket_timeout == TIMEOUT_INFINITE) return;
+    if (!gui_reap_timeout)
+        gui_reap_timeout = add_timeout_user( 3 * -TICKS_PER_SEC, gui_session_reap_timeout, NULL );
+}
+
+void mark_process_gui( struct process *process )
+{
+    if (!reap_background_helpers || !process || process->is_system ||
+        process->is_gui_process || !process->running_threads || shutdown_stage)
+        return;
+
+    process->is_gui_process = 1;
+    gui_processes++;
+    gui_session_active = 1;
+    cancel_gui_reap_timeout();
+}
+
 /* forced shutdown, used for wineserver -k */
 void shutdown_master_socket(void)
 {
     kill_all_processes();
     shutdown_stage = 2;
+    cancel_gui_reap_timeout();
     if (shutdown_timeout)
     {
         remove_timeout_user( shutdown_timeout );
@@ -613,10 +683,22 @@ void shutdown_master_socket(void)
 static void process_died( struct process *process )
 {
     if (debug_level) fprintf( stderr, "%04x: *process killed*\n", process->id );
+    if (process->is_gui_process)
+    {
+        process->is_gui_process = 0;
+        gui_processes--;
+    }
     if (!process->is_system)
     {
-        if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
-            shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
+        if (!--user_processes)
+        {
+            cancel_gui_reap_timeout();
+            gui_session_active = 0;
+            if (!shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
+                shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
+        }
+        else if (!gui_processes)
+            schedule_gui_reap_if_needed();
     }
     release_object( process );
     if (!--running_processes && shutdown_stage) close_master_socket( 0 );
@@ -686,6 +768,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->is_system       = 0;
     process->debug_children  = 1;
     process->is_terminating  = 0;
+    process->is_gui_process  = 0;
     process->imagelen        = 0;
     process->image           = NULL;
     process->job             = NULL;
@@ -1855,8 +1938,20 @@ DECL_HANDLER(make_process_system)
         LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
             release_thread_desktop( thread, 0 );
         process->is_system = 1;
-        if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
-            shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
+        if (process->is_gui_process)
+        {
+            process->is_gui_process = 0;
+            gui_processes--;
+        }
+        if (!--user_processes)
+        {
+            cancel_gui_reap_timeout();
+            gui_session_active = 0;
+            if (!shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
+                shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
+        }
+        else if (!gui_processes)
+            schedule_gui_reap_if_needed();
     }
     release_object( process );
 }

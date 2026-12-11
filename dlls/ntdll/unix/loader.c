@@ -450,10 +450,21 @@ static void init_paths(void)
              strlen( bundle_contents ) >= sizeof("/Contents") - 1 &&
              !strcmp( bundle_contents + strlen(bundle_contents) - (sizeof("/Contents") - 1), "/Contents" ))
     {
+        char self_path[PATH_MAX], real_self[PATH_MAX];
+        uint32_t self_size = sizeof(self_path);
+        const char *env_loader = getenv( "WINELOADER" );
+
         dll_dir = build_path( bundle_contents, "Resources/Wine" );
         bin_dir = build_path( bundle_contents, "Helpers" );
         data_dir = build_path( dll_dir, "share/wine" );
-        wineloader = build_path( bundle_contents, "MacOS/wine" );
+        if (env_loader && env_loader[0] == '/' && !access( env_loader, X_OK ))
+            wineloader = strdup( env_loader );
+        else if (!_NSGetExecutablePath( self_path, &self_size ) &&
+                 realpath( self_path, real_self ) &&
+                 strstr( real_self, ".app/Contents/MacOS/" ))
+            wineloader = strdup( real_self );
+        else
+            wineloader = build_path( bundle_contents, "MacOS/wine" );
         /* Do not load stale user/system ICDs alongside the bundled driver.
          * Explicit Vulkan driver overrides remain available for diagnostics. */
         setenv( "VK_LOADER_SEARCH_ONLY_IN_BUNDLE", "1", 0 );

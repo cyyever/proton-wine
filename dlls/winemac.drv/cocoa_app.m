@@ -672,8 +672,6 @@ static inline void invalidate_using_input_method_cache(void)
             }
         }
 
-        NSDisableScreenUpdates();
-
         // Go from back to front so that all windows in front of one which is
         // elevated for full-screen are also elevated.
         [wineWindows enumerateObjectsWithOptions:NSEnumerationReverse
@@ -724,8 +722,6 @@ static inline void invalidate_using_input_method_cache(void)
 
             prev = window;
         }];
-
-        NSEnableScreenUpdates();
 
         [wineWindows release];
 
@@ -829,7 +825,6 @@ static inline void invalidate_using_input_method_cache(void)
     // match in their most salient features, even if they aren't identical.
     - (BOOL) mode:(CGDisplayModeRef)mode1 matchesMode:(CGDisplayModeRef)mode2
     {
-        NSString *encoding1, *encoding2;
         uint32_t ioflags1, ioflags2, different;
         double refresh1, refresh2;
 
@@ -837,10 +832,6 @@ static inline void invalidate_using_input_method_cache(void)
         if (CGDisplayModeGetHeight(mode1) != CGDisplayModeGetHeight(mode2)) return FALSE;
         if (CGDisplayModeGetPixelWidth(mode1) != CGDisplayModeGetPixelWidth(mode2)) return FALSE;
         if (CGDisplayModeGetPixelHeight(mode1) != CGDisplayModeGetPixelHeight(mode2)) return FALSE;
-
-        encoding1 = [(NSString*)CGDisplayModeCopyPixelEncoding(mode1) autorelease];
-        encoding2 = [(NSString*)CGDisplayModeCopyPixelEncoding(mode2) autorelease];
-        if (![encoding1 isEqualToString:encoding2]) return FALSE;
 
         ioflags1 = CGDisplayModeGetIOFlags(mode1);
         ioflags2 = CGDisplayModeGetIOFlags(mode2);
@@ -1221,22 +1212,11 @@ static inline void invalidate_using_input_method_cache(void)
                 [clipCursorHandler clipCursorLocation:&pos];
 
             // Annoyingly, CGWarpMouseCursorPosition() effectively disassociates
-            // the mouse from the cursor position for 0.25 seconds.  This means
-            // that mouse movement during that interval doesn't move the cursor
-            // and events carry a constant location (the warped-to position)
-            // even though they have delta values.  For apps which warp the
-            // cursor frequently (like after every mouse move), this makes
-            // cursor movement horribly laggy and jerky, as only a fraction of
-            // mouse move events have any effect.
-            //
-            // On some versions of OS X, it's sufficient to forcibly reassociate
-            // the mouse and cursor position.  On others, it's necessary to set
-            // the local events suppression interval to 0 for the warp.  That's
-            // deprecated, but I'm not aware of any other way.  For good
-            // measure, we do both.
-            CGSetLocalEventsSuppressionInterval(0);
+            // the mouse from the cursor position for 0.25 seconds.  Forcibly
+            // reassociating the mouse and cursor position immediately after the
+            // warp prevents laggy/jerky cursor movement for apps which warp the
+            // cursor frequently.
             ret = (CGWarpMouseCursorPosition(pos) == kCGErrorSuccess);
-            CGSetLocalEventsSuppressionInterval(0.25);
             if (ret)
             {
                 lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
@@ -2185,12 +2165,12 @@ static inline void invalidate_using_input_method_cache(void)
         }
     }
 
-    - (void) unminimizeWindowIfNoneVisible
+    - (BOOL) unminimizeWindowIfNoneVisible
     {
         WineWindow *bestOption = nil;
 
         if ([self isAnyWineWindowVisible])
-            return;
+            return YES;
 
         for (WineWindow *window in [NSApp windows])
         {
@@ -2204,7 +2184,13 @@ static inline void invalidate_using_input_method_cache(void)
                 break;
         }
 
-        [bestOption deminiaturize:self];
+        if (bestOption)
+        {
+            [bestOption deminiaturize:self];
+            return YES;
+        }
+
+        return NO;
     }
 
     - (void) setRetinaMode:(BOOL)mode
@@ -2307,7 +2293,20 @@ static inline void invalidate_using_input_method_cache(void)
     {
         // Note that "flag" is often wrong.  WineWindows are NSPanels and NSPanels
         // don't count as "visible windows" for this purpose.
-        [self unminimizeWindowIfNoneVisible];
+        if (![self unminimizeWindowIfNoneVisible])
+        {
+            macdrv_event* event = macdrv_create_event(APP_REOPEN_REQUESTED, nil);
+            WineEventQueue* queue;
+
+            atomic_store_explicit(&event->deliver, 1, memory_order_relaxed);
+
+            [eventQueuesLock lock];
+            for (queue in eventQueues)
+                [queue postEvent:event];
+            [eventQueuesLock unlock];
+
+            macdrv_release_event(event);
+        }
         return YES;
     }
 

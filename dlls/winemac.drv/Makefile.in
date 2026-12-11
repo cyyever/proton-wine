@@ -2,17 +2,18 @@ MODULE    = winemac.drv
 UNIXLIB   = winemac.so
 IMPORTS   = uuid rpcrt4 user32 gdi32 win32u
 DELAYIMPORTS = ole32 shell32 imm32
+UNIX_CFLAGS  = -Werror=deprecated-declarations
 UNIX_LIBS    = \
 	-lwin32u \
 	-framework AppKit \
 	-framework Carbon \
-	-framework CoreVideo \
 	-framework Foundation \
 	-framework IOKit \
 	-framework Metal \
 	-framework OpenGL \
 	-framework QuartzCore \
 	-framework Security \
+	-framework UniformTypeIdentifiers \
 
 SOURCES = \
 	clipboard.c \

@@ -119,8 +119,7 @@ CFArrayRef macdrv_copy_pasteboard_types(CFTypeRef pasteboard)
             // can offer all of the types that it can output, too.  For example,
             // if TIFF is on the pasteboard, we can offer PNG, BMP, etc. to the
             // Windows program.  We'll convert on demand.
-            if ([types firstObjectCommonWithArray:[NSBitmapImageRep imageTypes]] ||
-                [types firstObjectCommonWithArray:[NSBitmapImageRep imagePasteboardTypes]])
+            if ([types firstObjectCommonWithArray:[NSBitmapImageRep imageTypes]])
             {
                 NSMutableArray<NSString *> *newTypes = [[BitmapOutputTypeMap allKeys] mutableCopy];
                 [newTypes removeObjectsInArray:types];
@@ -168,7 +167,7 @@ CFDataRef macdrv_copy_pasteboard_data(CFTypeRef pasteboard, CFStringRef type)
                     NSArray* reps = [NSBitmapImageRep imageRepsWithPasteboard:local_pb];
                     ret = [NSBitmapImageRep representationOfImageRepsInArray:reps
                                                                    usingType:[bitmapType unsignedIntegerValue]
-                                                                  properties:nil];
+                                                                  properties:@{}];
                     ret = [ret copy];
                 }
             }

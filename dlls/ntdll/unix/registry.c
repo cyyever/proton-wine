@@ -91,20 +91,20 @@ int dump_strW( const WCHAR *str, data_size_t len, FILE *f, const char escape[2] 
         if (*str > 127)  /* hex escape */
         {
             if (len > 1 && str[1] < 128 && isxdigit( (char)str[1] ))
-                pos += sprintf( pos, "\\x%04x", *str );
+                pos += snprintf( pos, sizeof(buffer) - (pos - buffer), "\\x%04x", *str );
             else
-                pos += sprintf( pos, "\\x%x", *str );
+                pos += snprintf( pos, sizeof(buffer) - (pos - buffer), "\\x%x", *str );
             continue;
         }
         if (*str < 32)  /* octal or C escape */
         {
             if (!*str && len == 1) continue;  /* do not output terminating NULL */
             if (escapes[*str] != '.')
-                pos += sprintf( pos, "\\%c", escapes[*str] );
+                pos += snprintf( pos, sizeof(buffer) - (pos - buffer), "\\%c", escapes[*str] );
             else if (len > 1 && str[1] >= '0' && str[1] <= '7')
-                pos += sprintf( pos, "\\%03o", *str );
+                pos += snprintf( pos, sizeof(buffer) - (pos - buffer), "\\%03o", *str );
             else
-                pos += sprintf( pos, "\\%o", *str );
+                pos += snprintf( pos, sizeof(buffer) - (pos - buffer), "\\%o", *str );
             continue;
         }
         if (*str == '\\' || *str == escape[0] || *str == escape[1]) *pos++ = '\\';
@@ -951,7 +951,7 @@ static NTSTATUS save_registry_branch( char **data )
 {
     static const char temp_fn[] = "savereg.tmp";
     char *file_name, *path = NULL, *tmp = NULL;
-    int file_name_len, path_len, fd;
+    int file_name_len, path_len, tmp_len, fd;
     struct stat st;
     NTSTATUS ret;
     FILE *f;
@@ -963,7 +963,7 @@ static NTSTATUS save_registry_branch( char **data )
 
     path_len = strlen( config_dir ) + 1 + file_name_len + 1;
     if (!(path = malloc( path_len ))) return STATUS_NO_MEMORY;
-    sprintf( path, "%s/%s", config_dir, file_name );
+    snprintf( path, path_len, "%s/%s", config_dir, file_name );
 
     if ((fd = open( path, O_WRONLY )) != -1)
     {
@@ -978,12 +978,13 @@ static NTSTATUS save_registry_branch( char **data )
     }
 
     /* create a temp file in the same directory */
-    if (!(tmp = malloc( strlen( config_dir ) + 1 + strlen( temp_fn ) + 1 )))
+    tmp_len = strlen( config_dir ) + 1 + strlen( temp_fn ) + 1;
+    if (!(tmp = malloc( tmp_len )))
     {
         ret = STATUS_NO_MEMORY;
         goto done;
     }
-    sprintf( tmp, "%s/%s", config_dir, temp_fn );
+    snprintf( tmp, tmp_len, "%s/%s", config_dir, temp_fn );
 
     if ((fd = open( tmp, O_CREAT | O_EXCL | O_WRONLY, 0666 )) == -1)
     {

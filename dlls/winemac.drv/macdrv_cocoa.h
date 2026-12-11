@@ -273,6 +273,7 @@ enum {
     APP_ACTIVATED,
     APP_DEACTIVATED,
     APP_QUIT_REQUESTED,
+    APP_REOPEN_REQUESTED,
     DISPLAYS_CHANGED,
     HOTKEY_PRESS,
     IM_SET_TEXT,
@@ -541,6 +542,9 @@ extern macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_met
 extern void macdrv_metal_view_set_dpi_ratio(macdrv_metal_view v, double ratio);
 extern macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v);
 extern void macdrv_view_release_metal_view(macdrv_metal_view v);
+extern bool macdrv_remote_layer_supported(void);
+extern void macdrv_window_set_remote_layer_pos(macdrv_window w, uint32_t context_id, int x, int y);
+extern void macdrv_window_set_remote_layer_size(macdrv_window w, uint32_t context_id, int width, int height);
 extern bool macdrv_get_view_backing_size(macdrv_view v, int backing_size[2]);
 extern void macdrv_set_view_backing_size(macdrv_view v, const int backing_size[2]);
 extern uint32_t macdrv_window_background_color(void);
