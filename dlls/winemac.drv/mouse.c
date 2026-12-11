@@ -774,8 +774,10 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
         info.cbSize = sizeof(info);
         if (!get_icon_info(cursor, &info))
         {
-            WARN("GetIconInfoExW failed\n");
-            return;
+            /* Keep the cursor visible rather than retaining a hidden one. */
+            WARN("GetIconInfoExW failed, using arrow cursor\n");
+            cursor_name = CFRetain(CFSTR("arrowCursor"));
+            goto done;
         }
 
         if ((cursor_name = copy_system_cursor_name(&info)))

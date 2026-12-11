@@ -2225,14 +2225,97 @@ int WINAPI WSAGetServiceClassNameByClassIdW( GUID *class, WCHAR *service, DWORD 
 }
 
 
+/* NS_NLA lookups enumerate connected networks; Chromium (Edge WebView2, CEF)
+ * treats an empty enumeration as "offline". Report one network while a
+ * non-loopback interface is up with a unicast address. */
+struct nla_lookup
+{
+    DWORD magic;
+    BOOL done;
+};
+
+#define NLA_LOOKUP_MAGIC 0x414c4e57 /* "WNLA" */
+
+static const WCHAR nla_network_name[] = L"Network";
+
+static struct nla_lookup *nla_lookup_from_handle( HANDLE lookup )
+{
+    struct nla_lookup *nla = lookup;
+
+    if (!lookup || lookup == (HANDLE)(ULONG_PTR)1) return NULL;
+    return nla->magic == NLA_LOOKUP_MAGIC ? nla : NULL;
+}
+
+static BOOL nla_has_connected_network(void)
+{
+    IP_ADAPTER_ADDRESSES *adapters = NULL, *adapter;
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG size = 0, ret;
+    BOOL connected = FALSE;
+
+    ret = GetAdaptersAddresses( AF_UNSPEC, flags, NULL, NULL, &size );
+    while (ret == ERROR_BUFFER_OVERFLOW)
+    {
+        free( adapters );
+        if (!(adapters = malloc( size ))) return FALSE;
+        ret = GetAdaptersAddresses( AF_UNSPEC, flags, NULL, adapters, &size );
+    }
+    if (ret == ERROR_SUCCESS)
+    {
+        for (adapter = adapters; adapter && !connected; adapter = adapter->Next)
+            connected = adapter->OperStatus == IfOperStatusUp
+                        && adapter->IfType != IF_TYPE_SOFTWARE_LOOPBACK
+                        && adapter->FirstUnicastAddress;
+    }
+    free( adapters );
+    return connected;
+}
+
+static int nla_lookup_begin( const DWORD *namespace, HANDLE *lookup )
+{
+    struct nla_lookup *nla;
+
+    if (!lookup)
+    {
+        SetLastError( WSAEFAULT );
+        return -1;
+    }
+    if (!namespace || *namespace != NS_NLA)
+    {
+        *lookup = (HANDLE)(ULONG_PTR)1;
+        return 0;
+    }
+    if (!(nla = calloc( 1, sizeof(*nla) )))
+    {
+        SetLastError( WSA_NOT_ENOUGH_MEMORY );
+        return -1;
+    }
+    nla->magic = NLA_LOOKUP_MAGIC;
+    *lookup = nla;
+    return 0;
+}
+
+/* Returns the size the caller needs, or 0 when the enumeration is exhausted. */
+static DWORD nla_lookup_next_size( struct nla_lookup *nla, DWORD flags, DWORD header, DWORD char_size )
+{
+    if (nla->done) return 0;
+    if (!nla_has_connected_network())
+    {
+        nla->done = TRUE;
+        return 0;
+    }
+    return header + ((flags & LUP_RETURN_NAME) ? ARRAY_SIZE(nla_network_name) * char_size : 0);
+}
+
 /***********************************************************************
  *      WSALookupServiceBeginA   (ws2_32.@)
  */
 int WINAPI WSALookupServiceBeginA( WSAQUERYSETA *query, DWORD flags, HANDLE *lookup )
 {
-    FIXME( "(%p %#lx %p) semi-stub: returning empty result set\n", query, flags, lookup );
-    *lookup = (HANDLE)(ULONG_PTR)1;
-    return 0;
+    TRACE( "(%p %#lx %p)\n", query, flags, lookup );
+    if (!query || query->dwNameSpace != NS_NLA)
+        FIXME( "(%p %#lx %p) semi-stub: returning empty result set\n", query, flags, lookup );
+    return nla_lookup_begin( query ? &query->dwNameSpace : NULL, lookup );
 }
 
 
@@ -2241,9 +2324,10 @@ int WINAPI WSALookupServiceBeginA( WSAQUERYSETA *query, DWORD flags, HANDLE *loo
  */
 int WINAPI WSALookupServiceBeginW( WSAQUERYSETW *query, DWORD flags, HANDLE *lookup )
 {
-    FIXME( "(%p %#lx %p) semi-stub: returning empty result set\n", query, flags, lookup );
-    *lookup = (HANDLE)(ULONG_PTR)1;
-    return 0;
+    TRACE( "(%p %#lx %p)\n", query, flags, lookup );
+    if (!query || query->dwNameSpace != NS_NLA)
+        FIXME( "(%p %#lx %p) semi-stub: returning empty result set\n", query, flags, lookup );
+    return nla_lookup_begin( query ? &query->dwNameSpace : NULL, lookup );
 }
 
 
@@ -2252,7 +2336,14 @@ int WINAPI WSALookupServiceBeginW( WSAQUERYSETW *query, DWORD flags, HANDLE *loo
  */
 int WINAPI WSALookupServiceEnd( HANDLE lookup )
 {
-    FIXME("(%p) Stub!\n", lookup );
+    struct nla_lookup *nla = nla_lookup_from_handle( lookup );
+
+    TRACE( "(%p)\n", lookup );
+    if (nla)
+    {
+        nla->magic = 0;
+        free( nla );
+    }
     return 0;
 }
 
@@ -2262,9 +2353,33 @@ int WINAPI WSALookupServiceEnd( HANDLE lookup )
  */
 int WINAPI WSALookupServiceNextA( HANDLE lookup, DWORD flags, DWORD *len, WSAQUERYSETA *results )
 {
-    FIXME( "(%p %#lx %p %p) Stub!\n", lookup, flags, len, results );
-    SetLastError( WSA_E_NO_MORE );
-    return -1;
+    struct nla_lookup *nla = nla_lookup_from_handle( lookup );
+    DWORD needed;
+
+    TRACE( "(%p %#lx %p %p)\n", lookup, flags, len, results );
+    if (!nla || !(needed = nla_lookup_next_size( nla, flags, sizeof(*results), sizeof(char) )))
+    {
+        if (!nla) FIXME( "(%p %#lx %p %p) Stub!\n", lookup, flags, len, results );
+        SetLastError( WSA_E_NO_MORE );
+        return -1;
+    }
+    if (!len || !results || *len < needed)
+    {
+        if (len) *len = needed;
+        SetLastError( WSAEFAULT );
+        return -1;
+    }
+    memset( results, 0, sizeof(*results) );
+    results->dwSize = sizeof(*results);
+    results->dwNameSpace = NS_NLA;
+    if (flags & LUP_RETURN_NAME)
+    {
+        char *name = (char *)(results + 1);
+        WideCharToMultiByte( CP_ACP, 0, nla_network_name, -1, name, ARRAY_SIZE(nla_network_name), NULL, NULL );
+        results->lpszServiceInstanceName = name;
+    }
+    nla->done = TRUE;
+    return 0;
 }
 
 
@@ -2273,9 +2388,33 @@ int WINAPI WSALookupServiceNextA( HANDLE lookup, DWORD flags, DWORD *len, WSAQUE
  */
 int WINAPI WSALookupServiceNextW( HANDLE lookup, DWORD flags, DWORD *len, WSAQUERYSETW *results )
 {
-    FIXME( "(%p %#lx %p %p) Stub!\n", lookup, flags, len, results );
-    SetLastError( WSA_E_NO_MORE );
-    return -1;
+    struct nla_lookup *nla = nla_lookup_from_handle( lookup );
+    DWORD needed;
+
+    TRACE( "(%p %#lx %p %p)\n", lookup, flags, len, results );
+    if (!nla || !(needed = nla_lookup_next_size( nla, flags, sizeof(*results), sizeof(WCHAR) )))
+    {
+        if (!nla) FIXME( "(%p %#lx %p %p) Stub!\n", lookup, flags, len, results );
+        SetLastError( WSA_E_NO_MORE );
+        return -1;
+    }
+    if (!len || !results || *len < needed)
+    {
+        if (len) *len = needed;
+        SetLastError( WSAEFAULT );
+        return -1;
+    }
+    memset( results, 0, sizeof(*results) );
+    results->dwSize = sizeof(*results);
+    results->dwNameSpace = NS_NLA;
+    if (flags & LUP_RETURN_NAME)
+    {
+        WCHAR *name = (WCHAR *)(results + 1);
+        memcpy( name, nla_network_name, sizeof(nla_network_name) );
+        results->lpszServiceInstanceName = name;
+    }
+    nla->done = TRUE;
+    return 0;
 }
 
 
