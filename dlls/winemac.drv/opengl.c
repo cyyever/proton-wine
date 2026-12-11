@@ -1557,8 +1557,11 @@ static BOOL set_swap_interval(struct macdrv_context *context, long interval)
 static BOOL get_iokit_display_property(CGLRendererInfoObj renderer_info, GLint renderer, CFStringRef property, GLuint* value)
 {
     GLint accelerated;
-    GLint display_mask;
-    int i;
+    GLint reg_id_low, reg_id_high;
+    uint64_t registry_id;
+    io_service_t service;
+    CFDataRef data;
+    uint32_t prop_value;
 
     if (!get_renderer_property(renderer_info, renderer, kCGLRPAccelerated, &accelerated) || !accelerated)
     {
@@ -1566,60 +1569,48 @@ static BOOL get_iokit_display_property(CGLRendererInfoObj renderer_info, GLint r
         return FALSE;
     }
 
-    if (!get_renderer_property(renderer_info, renderer, kCGLRPDisplayMask, &display_mask))
+    if (!get_renderer_property(renderer_info, renderer, kCGLRPRegistryIDLow, &reg_id_low) ||
+        !get_renderer_property(renderer_info, renderer, kCGLRPRegistryIDHigh, &reg_id_high))
     {
-        WARN("failed to get kCGLRPDisplayMask\n");
+        WARN("failed to get kCGLRPRegistryID\n");
         return FALSE;
     }
 
-    for (i = 0; i < sizeof(GLint) * 8; i++)
+    registry_id = ((uint64_t)(uint32_t)reg_id_high << 32) | (uint32_t)reg_id_low;
+    service = IOServiceGetMatchingService(0, IORegistryEntryIDMatching(registry_id));
+    if (!service)
     {
-        GLint this_display_mask = (GLint)(1U << i);
-        if (this_display_mask & display_mask)
-        {
-            CGDirectDisplayID display_id = CGOpenGLDisplayMaskToDisplayID(this_display_mask);
-            io_service_t service;
-            CFDataRef data;
-            uint32_t prop_value;
-
-            if (!display_id)
-                continue;
-            service = CGDisplayIOServicePort(display_id);
-            if (!service)
-            {
-                WARN("CGDisplayIOServicePort(%u) failed\n", display_id);
-                continue;
-            }
-
-            data = IORegistryEntrySearchCFProperty(service, kIOServicePlane, property, NULL,
-                                                   kIORegistryIterateRecursively | kIORegistryIterateParents);
-            if (!data)
-            {
-                WARN("IORegistryEntrySearchCFProperty(%s) failed for display %u\n", debugstr_cf(property), display_id);
-                continue;
-            }
-            if (CFGetTypeID(data) != CFDataGetTypeID())
-            {
-                WARN("property %s is not a data object: %s\n", debugstr_cf(property), debugstr_cf(data));
-                CFRelease(data);
-                continue;
-            }
-            if (CFDataGetLength(data) != sizeof(prop_value))
-            {
-                WARN("%s data for display %u has unexpected length %llu\n", debugstr_cf(property), display_id,
-                     (unsigned long long)CFDataGetLength(data));
-                CFRelease(data);
-                continue;
-            }
-
-            CFDataGetBytes(data, CFRangeMake(0, sizeof(prop_value)), (UInt8*)&prop_value);
-            CFRelease(data);
-            *value = prop_value;
-            return TRUE;
-        }
+        WARN("IOServiceGetMatchingService(0x%llx) failed\n", (unsigned long long)registry_id);
+        return FALSE;
     }
 
-    return FALSE;
+    data = IORegistryEntrySearchCFProperty(service, kIOServicePlane, property, NULL,
+                                           kIORegistryIterateRecursively | kIORegistryIterateParents);
+    IOObjectRelease(service);
+    if (!data)
+    {
+        WARN("IORegistryEntrySearchCFProperty(%s) failed for renderer 0x%llx\n",
+             debugstr_cf(property), (unsigned long long)registry_id);
+        return FALSE;
+    }
+    if (CFGetTypeID(data) != CFDataGetTypeID())
+    {
+        WARN("property %s is not a data object: %s\n", debugstr_cf(property), debugstr_cf(data));
+        CFRelease(data);
+        return FALSE;
+    }
+    if (CFDataGetLength(data) != sizeof(prop_value))
+    {
+        WARN("%s data for renderer 0x%llx has unexpected length %llu\n", debugstr_cf(property),
+             (unsigned long long)registry_id, (unsigned long long)CFDataGetLength(data));
+        CFRelease(data);
+        return FALSE;
+    }
+
+    CFDataGetBytes(data, CFRangeMake(0, sizeof(prop_value)), (UInt8*)&prop_value);
+    CFRelease(data);
+    *value = prop_value;
+    return TRUE;
 }
 
 

@@ -451,6 +451,9 @@ static void sync_window_min_max_info(HWND hwnd)
  *
  * Create the whole Mac window for a given window
  */
+static const WCHAR remote_layer_propW[] =
+    {'_','_','w','i','n','e','_','m','a','c','_','r','e','m','o','t','e','_','l','a','y','e','r','_','v','1',0};
+
 static void create_cocoa_window(struct macdrv_win_data *data)
 {
     struct macdrv_thread_data *thread_data = macdrv_init_thread_data();
@@ -487,6 +490,9 @@ static void create_cocoa_window(struct macdrv_win_data *data)
     data->cocoa_window = macdrv_create_cocoa_window(&wf, frame, data->hwnd, thread_data->queue);
     if (!data->cocoa_window) goto done;
 
+    if (macdrv_remote_layer_supported())
+        NtUserSetProp(data->hwnd, remote_layer_propW, (HANDLE)(INT_PTR)1);
+
     set_cocoa_window_properties(data);
 
     /* set the window text */
@@ -516,6 +522,7 @@ static void destroy_cocoa_window(struct macdrv_win_data *data)
 
     TRACE("win %p Cocoa win %p\n", data->hwnd, data->cocoa_window);
 
+    NtUserRemoveProp(data->hwnd, remote_layer_propW);
     macdrv_destroy_cocoa_window(data->cocoa_window);
     data->cocoa_window = 0;
     data->on_screen = FALSE;
@@ -1558,6 +1565,31 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         activate_on_following_focus();
         TRACE("WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS time %u\n", activate_on_focus_time);
         return 0;
+    case WM_MACDRV_REMOTE_LAYER_POS:
+        if ((data = get_win_data(hwnd)))
+        {
+            if (data->cocoa_window && wp)
+            {
+                int ox = data->rects.client.left - data->rects.visible.left;
+                int oy = data->rects.client.top - data->rects.visible.top;
+                macdrv_window_set_remote_layer_pos(data->cocoa_window, (uint32_t)wp,
+                                                   ox + (short)LOWORD(lp), oy + (short)HIWORD(lp));
+            }
+            release_win_data(data);
+        }
+        return 0;
+    case WM_MACDRV_REMOTE_LAYER_SIZE:
+        if ((data = get_win_data(hwnd)))
+        {
+            if (data->cocoa_window && wp)
+            {
+                macdrv_window_set_remote_layer_size(data->cocoa_window, (uint32_t)wp,
+                                                    (int)(unsigned short)LOWORD(lp),
+                                                    (int)(unsigned short)HIWORD(lp));
+            }
+            release_win_data(data);
+        }
+        return 0;
     }
 
     FIXME("unrecognized window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (unsigned long)wp, lp);
@@ -2273,6 +2305,41 @@ void macdrv_app_quit_requested(const macdrv_event *event)
         params.flags = ENDSESSION_LOGOFF;
 
     KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
+}
+
+
+/***********************************************************************
+ *              macdrv_app_reopen_requested
+ *
+ * Handler for APP_REOPEN_REQUESTED events.
+ */
+void macdrv_app_reopen_requested(void)
+{
+    static const WCHAR shell_tray_classW[] = {'S','h','e','l','l','_','T','r','a','y','W','n','d',0};
+    static const WCHAR tray_reopen_msgW[] = {'W','i','n','e','M','a','c','T','r','a','y','R','e','o','p','e','n',0};
+    static atomic_uint tray_reopen_msg;
+    UNICODE_STRING class_str = RTL_CONSTANT_STRING(shell_tray_classW);
+    UINT msg = atomic_load_explicit(&tray_reopen_msg, memory_order_relaxed);
+    HWND tray_wnd;
+
+    if (!msg)
+    {
+        UNICODE_STRING msg_str = RTL_CONSTANT_STRING(tray_reopen_msgW);
+        msg = NtUserRegisterWindowMessage(&msg_str);
+        if (!msg) return;
+        atomic_store_explicit(&tray_reopen_msg, msg, memory_order_relaxed);
+    }
+
+    tray_wnd = NtUserFindWindowEx(NULL, NULL, &class_str, NULL, 0);
+    if (!tray_wnd)
+    {
+        TRACE("Shell_TrayWnd not found\n");
+        return;
+    }
+
+    TRACE("notifying tray window %p to reopen pid 0x%x\n", tray_wnd, (unsigned int)GetCurrentProcessId());
+    NtUserMessageCall(tray_wnd, msg, GetCurrentProcessId(), 0,
+                      NULL, NtUserSendNotifyMessage, FALSE);
 }
 
 

@@ -37,6 +37,7 @@
 
 #include "object.h"
 #include "file.h"
+#include "process.h"
 #include "thread.h"
 #include "request.h"
 #include "unicode.h"
@@ -49,6 +50,7 @@
 /* command-line options */
 int debug_level = 0;
 int foreground = 0;
+int reap_background_helpers = 0;
 timeout_t master_socket_timeout = 0; /* master socket timeout, default is 3 seconds */
 const char *server_argv0;
 
@@ -248,9 +250,13 @@ static void init_limits(void)
 
 int main( int argc, char *argv[] )
 {
+    const char *reap_env;
+
     setvbuf( stderr, NULL, _IOLBF, 0 );
     server_argv0 = argv[0];
     parse_options( argc, argv, "d::fhk::p::vw", long_options, option_callback );
+    reap_env = getenv( "PROTON_REAP_BACKGROUND_HELPERS" );
+    reap_background_helpers = reap_env && strtol( reap_env, NULL, 10 ) != 0;
 
     /* setup temporary handlers before the real signal initialization is done */
     signal( SIGPIPE, SIG_IGN );

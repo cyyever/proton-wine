@@ -86,6 +86,8 @@
     BOOL lastOccluded;
 
     CAShapeLayer* contentViewMaskLayer;
+    NSMutableDictionary* remoteLayerViews;
+    NSMutableDictionary* remoteLayerOrigins;
 }
 
 @property (retain, readonly, nonatomic) WineEventQueue* queue;

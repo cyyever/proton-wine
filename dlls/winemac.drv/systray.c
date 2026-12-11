@@ -56,7 +56,10 @@ struct tray_icon
 static struct list icon_list = LIST_INIT(icon_list);
 
 
+#define WINE_NIM_REOPEN_PID 0x80000001u
+
 static BOOL delete_icon(struct tray_icon *icon);
+static BOOL reopen_pid_icon(DWORD pid);
 
 
 
@@ -269,6 +272,9 @@ LRESULT macdrv_NotifyIcon(HWND hwnd, UINT msg, NOTIFYICONDATAW *data)
             ret = TRUE;
         }
         break;
+    case WINE_NIM_REOPEN_PID:
+        ret = data ? reopen_pid_icon(data->uID) : FALSE;
+        break;
     default:
         ERR("Unexpected NotifyIconProc call\n");
         return -1;
@@ -297,6 +303,44 @@ static BOOL notify_owner(struct tray_icon *icon, UINT msg, int x, int y)
         return FALSE;
     }
     return TRUE;
+}
+
+
+/***********************************************************************
+ *              reopen_pid_icon
+ *
+ * Synthesize a tray icon activation for the first visible tray icon
+ * owned by the given process ID (used on macOS Dock icon reopen).
+ */
+static BOOL reopen_pid_icon(DWORD pid)
+{
+    struct tray_icon *icon, *next;
+
+    TRACE("pid 0x%x\n", (unsigned int)pid);
+
+    if (!pid) return FALSE;
+
+    LIST_FOR_EACH_ENTRY_SAFE(icon, next, &icon_list, struct tray_icon, entry)
+    {
+        if (icon->state & NIS_HIDDEN) continue;
+        if (!icon->callback_message) continue;
+        if (NtUserQueryWindow(icon->owner, WindowProcess) != UlongToHandle(pid)) continue;
+
+        TRACE("reopening tray icon %p owner %p id 0x%x version %u for pid 0x%x\n",
+              icon, icon->owner, icon->id, icon->version, (unsigned int)pid);
+
+        NtUserMessageCall(icon->owner, WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS, 0, 0,
+                          0, NtUserSendNotifyMessage, FALSE);
+
+        if (!notify_owner(icon, WM_LBUTTONDBLCLK, 0, 0))
+            continue;
+        if (notify_owner(icon, WM_LBUTTONUP, 0, 0) && icon->version)
+            notify_owner(icon, NIN_SELECT, 0, 0);
+
+        return TRUE;
+    }
+
+    return FALSE;
 }
 
 /***********************************************************************
