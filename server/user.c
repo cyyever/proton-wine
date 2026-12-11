@@ -101,10 +101,22 @@ static const user_entry_t *alloc_user_entry( struct obj_locator locator, unsigne
     return entry;
 }
 
+#define CLIENT_OBJECT ((void *)-1)  /* server-side placeholder for client-side user objects */
+#define MAX_CURSOR_IMAGE_SIZE (16 * 1024 * 1024)
+
+struct cursor_image
+{
+    data_size_t size;
+    char        data[1];
+};
+
 static void free_user_entry( user_entry_t *entry )
 {
     user_entry_t *handles = shared_session->user_entries;
     size_t index = entry - handles;
+    void *ptr = set_server_object( entry, NULL );
+
+    if (entry->type == NTUSER_OBJ_ICON && ptr && ptr != CLIENT_OBJECT) free( ptr );
 
     WriteRelease64( &entry->uniq, MAKELONG(0, entry->generation) );
     entry->offset = freelist;
@@ -222,7 +234,7 @@ void free_process_user_handles( struct process *process )
 /* allocate an arbitrary user handle */
 DECL_HANDLER(alloc_user_handle)
 {
-    reply->handle = alloc_user_handle( (void *)-1 /* never used */, NULL, req->type );
+    reply->handle = alloc_user_handle( CLIENT_OBJECT, NULL, req->type );
 }
 
 
@@ -235,4 +247,56 @@ DECL_HANDLER(free_user_handle)
         free_user_entry( entry );
     else
         set_error( STATUS_INVALID_HANDLE );
+}
+
+
+/* publish the serialized image of a cursor owned by the current process */
+DECL_HANDLER(set_cursor_image)
+{
+    data_size_t size = get_req_data_size();
+    struct cursor_image *image, *old;
+    user_entry_t *entry;
+
+    if (!(entry = handle_to_entry( req->handle )) || entry->type != NTUSER_OBJ_ICON)
+    {
+        set_error( STATUS_INVALID_HANDLE );
+        return;
+    }
+    if (entry->pid != get_process_id( current->process ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!size || size > MAX_CURSOR_IMAGE_SIZE)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (!(image = mem_alloc( offsetof( struct cursor_image, data[size] ) ))) return;
+    image->size = size;
+    memcpy( image->data, get_req_data(), size );
+    old = set_server_object( entry, image );
+    if (old && old != CLIENT_OBJECT) free( old );
+}
+
+
+/* retrieve the serialized image of a cursor owned by any process */
+DECL_HANDLER(get_cursor_image)
+{
+    struct cursor_image *image;
+    user_entry_t *entry;
+
+    if (!(entry = handle_to_entry( req->handle )) || entry->type != NTUSER_OBJ_ICON)
+    {
+        set_error( STATUS_INVALID_HANDLE );
+        return;
+    }
+    image = get_server_object( entry );
+    if (!image || image == CLIENT_OBJECT)
+    {
+        set_error( STATUS_NOT_FOUND );
+        return;
+    }
+    reply->total = image->size;
+    set_reply_data( image->data, min( image->size, get_reply_max_size() ));
 }

@@ -29,6 +29,7 @@
 #endif
 
 #include <assert.h>
+#include <pthread.h>
 #include "ntgdi_private.h"
 #include "ntuser_private.h"
 #include "wine/server.h"
@@ -48,6 +49,7 @@ struct cursoricon_object
     BOOL                    is_shared;  /* whether this object is shared */
     BOOL                    is_icon;    /* whether icon or cursor */
     BOOL                    is_ani;     /* whether this object is a static cursor or an animated cursor */
+    BOOL                    published;  /* whether the image was published to the server */
     UINT                    delay;      /* delay between this frame and the next (in jiffies) */
     union
     {
@@ -74,9 +76,413 @@ static struct cursoricon_object *get_icon_ptr( HICON handle )
     return obj;
 }
 
+static BOOL free_icon_handle( HICON handle );
+
+/* Cursors are per-process user objects, but the cursor shown over a window may
+ * be set by a thread of another process sharing its input (for instance an
+ * embedded browser process). The owner publishes a serialized copy of the
+ * cursor to the server when it is set, and the process receiving
+ * WM_WINE_SETCURSOR rebuilds a local proxy cursor for its display driver. */
+
+#define CURSOR_IMAGE_VERSION 1
+#define MAX_CURSOR_IMAGE_SIZE (16 * 1024 * 1024)
+#define MAX_FOREIGN_CURSORS 32
+
+struct cursor_image_bitmap
+{
+    INT  width;
+    INT  height;
+    UINT planes;
+    UINT bpp;
+    UINT size;      /* size of the bitmap bits, 0 if there is no bitmap */
+};
+
+struct cursor_image_frame
+{
+    UINT  width;
+    UINT  height;
+    INT   hotspot_x;
+    INT   hotspot_y;
+    UINT  delay;
+    struct cursor_image_bitmap color;
+    struct cursor_image_bitmap alpha;
+    struct cursor_image_bitmap mask;
+};
+
+struct cursor_image_header
+{
+    UINT  version;
+    UINT  is_icon;
+    UINT  num_steps;    /* 0 for a static cursor */
+    UINT  delay;
+    UINT  module_size;  /* size of the module name in bytes */
+    UINT  resname_size; /* size of the resource name in bytes, 0 for an integer resource */
+    UINT  resname_id;   /* integer resource id */
+    UINT  has_resname;
+    /* followed by frames, module name, resource name and bitmap bits */
+};
+
+struct foreign_cursor
+{
+    struct list entry;
+    HCURSOR     foreign;
+    HCURSOR     local;
+};
+
+static struct list foreign_cursors = LIST_INIT( foreign_cursors );
+static unsigned int foreign_cursor_count;
+static pthread_mutex_t foreign_cursor_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static BOOL describe_cursor_bitmap( HBITMAP bitmap, struct cursor_image_bitmap *desc )
+{
+    BITMAP bm;
+
+    memset( desc, 0, sizeof(*desc) );
+    if (!bitmap) return TRUE;
+    if (!NtGdiExtGetObjectW( bitmap, sizeof(bm), &bm )) return FALSE;
+    if (bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidthBytes <= 0) return FALSE;
+    if ((size_t)bm.bmWidthBytes * bm.bmHeight > MAX_CURSOR_IMAGE_SIZE) return FALSE;
+    desc->width  = bm.bmWidth;
+    desc->height = bm.bmHeight;
+    desc->planes = bm.bmPlanes;
+    desc->bpp    = bm.bmBitsPixel;
+    desc->size   = bm.bmWidthBytes * bm.bmHeight;
+    return TRUE;
+}
+
+static BOOL describe_cursor_frame( const struct cursoricon_object *frame_obj, UINT delay,
+                                   struct cursor_image_frame *frame, size_t *bits_size )
+{
+    frame->width     = frame_obj->frame.width;
+    frame->height    = frame_obj->frame.height;
+    frame->hotspot_x = frame_obj->frame.hotspot.x;
+    frame->hotspot_y = frame_obj->frame.hotspot.y;
+    frame->delay     = delay;
+    if (!describe_cursor_bitmap( frame_obj->frame.color, &frame->color ) ||
+        !describe_cursor_bitmap( frame_obj->frame.alpha, &frame->alpha ) ||
+        !describe_cursor_bitmap( frame_obj->frame.mask, &frame->mask ) || !frame->mask.size)
+        return FALSE;
+    *bits_size += frame->color.size + frame->alpha.size + frame->mask.size;
+    return *bits_size <= MAX_CURSOR_IMAGE_SIZE;
+}
+
+static char *copy_cursor_bitmap_bits( HBITMAP bitmap, const struct cursor_image_bitmap *desc, char *ptr )
+{
+    if (!desc->size) return ptr;
+    if (NtGdiGetBitmapBits( bitmap, desc->size, ptr ) != desc->size) return NULL;
+    return ptr + desc->size;
+}
+
+/* serialize a cursor owned by the current process; must be called with the object locked */
+static void *serialize_cursor_image( struct cursoricon_object *obj, size_t *ret_size )
+{
+    struct cursoricon_object *frame_objs[256];
+    struct cursor_image_header header = {0};
+    struct cursor_image_frame *frames;
+    UINT i, count = obj->is_ani ? obj->ani.num_steps : 1;
+    size_t bits_size = 0, size;
+    char *data = NULL, *ptr;
+
+    if (!count || count > ARRAY_SIZE(frame_objs)) return NULL;
+    if (!(frames = calloc( count, sizeof(*frames) ))) return NULL;
+
+    for (i = 0; i < count; i++)
+    {
+        frame_objs[i] = obj->is_ani ? get_icon_ptr( obj->ani.frames[i] ) : obj;
+        if (!frame_objs[i] ||
+            !describe_cursor_frame( frame_objs[i], obj->is_ani ? frame_objs[i]->delay : 0,
+                                    &frames[i], &bits_size ))
+        {
+            count = i + !!frame_objs[i];
+            goto done;
+        }
+    }
+
+    header.version   = CURSOR_IMAGE_VERSION;
+    header.is_icon   = obj->is_icon;
+    header.num_steps = obj->is_ani ? count : 0;
+    header.delay     = obj->delay;
+    if (obj->module.Length)
+    {
+        header.module_size = obj->module.Length;
+        if (IS_INTRESOURCE( obj->resname ))
+        {
+            header.has_resname = !!obj->resname;
+            header.resname_id  = LOWORD( obj->resname );
+        }
+        else
+        {
+            header.has_resname  = TRUE;
+            header.resname_size = lstrlenW( obj->resname ) * sizeof(WCHAR);
+        }
+    }
+
+    size = sizeof(header) + count * sizeof(*frames) + header.module_size + header.resname_size + bits_size;
+    if (size > MAX_CURSOR_IMAGE_SIZE || !(data = malloc( size ))) goto done;
+
+    ptr = data;
+    memcpy( ptr, &header, sizeof(header) );
+    ptr += sizeof(header);
+    memcpy( ptr, frames, count * sizeof(*frames) );
+    ptr += count * sizeof(*frames);
+    memcpy( ptr, obj->module.Buffer, header.module_size );
+    ptr += header.module_size;
+    memcpy( ptr, obj->resname, header.resname_size );
+    ptr += header.resname_size;
+    for (i = 0; i < count && ptr; i++)
+    {
+        if ((ptr = copy_cursor_bitmap_bits( frame_objs[i]->frame.color, &frames[i].color, ptr )) &&
+            (ptr = copy_cursor_bitmap_bits( frame_objs[i]->frame.alpha, &frames[i].alpha, ptr )))
+            ptr = copy_cursor_bitmap_bits( frame_objs[i]->frame.mask, &frames[i].mask, ptr );
+    }
+    if (ptr) *ret_size = size;
+    else
+    {
+        free( data );
+        data = NULL;
+    }
+
+done:
+    if (obj->is_ani)
+        for (i = 0; i < count; i++) if (frame_objs[i]) release_user_handle_ptr( frame_objs[i] );
+    free( frames );
+    return data;
+}
+
+static void publish_cursor_image( HCURSOR cursor )
+{
+    struct cursoricon_object *obj;
+    size_t size = 0;
+    void *data;
+
+    if (!(obj = get_user_handle_ptr( cursor, NTUSER_OBJ_ICON )) || obj == OBJ_OTHER_PROCESS) return;
+    if (obj->published || (!obj->is_ani && !obj->frame.width))
+    {
+        release_user_handle_ptr( obj );
+        return;
+    }
+    data = serialize_cursor_image( obj, &size );
+    obj->published = TRUE;
+    release_user_handle_ptr( obj );
+
+    if (!data)
+    {
+        WARN( "failed to serialize cursor %p\n", cursor );
+        return;
+    }
+    SERVER_START_REQ( set_cursor_image )
+    {
+        req->handle = wine_server_user_handle( cursor );
+        wine_server_add_data( req, data, size );
+        if (wine_server_call( req )) WARN( "failed to publish cursor %p\n", cursor );
+    }
+    SERVER_END_REQ;
+    free( data );
+}
+
+static void *fetch_cursor_image( HCURSOR cursor, size_t *ret_size )
+{
+    data_size_t size = 4096, total = 0;
+    void *data = NULL;
+    NTSTATUS status;
+
+    for (;;)
+    {
+        free( data );
+        if (!(data = malloc( size ))) return NULL;
+        SERVER_START_REQ( get_cursor_image )
+        {
+            req->handle = wine_server_user_handle( cursor );
+            wine_server_set_reply( req, data, size );
+            if (!(status = wine_server_call( req ))) total = reply->total;
+        }
+        SERVER_END_REQ;
+        if (status || total > MAX_CURSOR_IMAGE_SIZE)
+        {
+            free( data );
+            return NULL;
+        }
+        if (total <= size) break;
+        size = total;
+    }
+    *ret_size = total;
+    return data;
+}
+
+static HBITMAP create_cursor_bitmap( const struct cursor_image_bitmap *desc, const char **ptr, const char *end )
+{
+    HBITMAP bitmap;
+
+    if (!desc->size) return 0;
+    if (desc->size > end - *ptr) return 0;
+    bitmap = NtGdiCreateBitmap( desc->width, desc->height, desc->planes, desc->bpp, *ptr );
+    *ptr += desc->size;
+    return bitmap;
+}
+
+static void delete_cursor_frames( struct cursoricon_frame *frames, UINT count )
+{
+    UINT i;
+
+    for (i = 0; i < count; i++)
+    {
+        if (frames[i].color) NtGdiDeleteObjectApp( frames[i].color );
+        if (frames[i].alpha) NtGdiDeleteObjectApp( frames[i].alpha );
+        if (frames[i].mask)  NtGdiDeleteObjectApp( frames[i].mask );
+    }
+}
+
+static HCURSOR create_cursor_from_image( const char *data, size_t size )
+{
+    const struct cursor_image_header *header = (const void *)data;
+    const struct cursor_image_frame *image_frames;
+    const char *ptr, *end = data + size;
+    struct cursoricon_frame *frames = NULL;
+    struct cursoricon_desc desc = {0};
+    UNICODE_STRING module, res_name;
+    DWORD *rates = NULL, *seq = NULL;
+    UINT i, count;
+    HCURSOR cursor = 0;
+
+    if (size < sizeof(*header) || header->version != CURSOR_IMAGE_VERSION) return 0;
+    count = header->num_steps ? header->num_steps : 1;
+    if (count > 256 || (size - sizeof(*header)) / sizeof(*image_frames) < count) return 0;
+    image_frames = (const void *)(header + 1);
+    ptr = (const char *)(image_frames + count);
+    if ((size_t)(end - ptr) < (size_t)header->module_size + header->resname_size) return 0;
+    if ((header->module_size | header->resname_size) & 1) return 0;
+
+    if (!(frames = calloc( count, sizeof(*frames) ))) return 0;
+    if (header->num_steps && (!(rates = calloc( count, sizeof(*rates) )) || !(seq = calloc( count, sizeof(*seq) ))))
+        goto done;
+
+    module.Buffer = (WCHAR *)ptr;
+    module.Length = module.MaximumLength = header->module_size;
+    ptr += header->module_size;
+    if (header->resname_size)
+    {
+        res_name.Buffer = (WCHAR *)ptr;
+        res_name.Length = res_name.MaximumLength = header->resname_size;
+    }
+    else
+    {
+        res_name.Buffer = (WCHAR *)(ULONG_PTR)header->resname_id;
+        res_name.Length = res_name.MaximumLength = 0;
+    }
+    ptr += header->resname_size;
+
+    for (i = 0; i < count; i++)
+    {
+        const struct cursor_image_frame *src = &image_frames[i];
+
+        frames[i].width     = src->width;
+        frames[i].height    = src->height;
+        frames[i].hotspot.x = src->hotspot_x;
+        frames[i].hotspot.y = src->hotspot_y;
+        frames[i].color     = create_cursor_bitmap( &src->color, &ptr, end );
+        frames[i].alpha     = create_cursor_bitmap( &src->alpha, &ptr, end );
+        frames[i].mask      = create_cursor_bitmap( &src->mask, &ptr, end );
+        if (!frames[i].mask || (src->color.size && !frames[i].color) || (src->alpha.size && !frames[i].alpha))
+        {
+            delete_cursor_frames( frames, i + 1 );
+            goto done;
+        }
+        if (rates) rates[i] = src->delay;
+        if (seq) seq[i] = i;
+    }
+
+    desc.num_steps   = header->num_steps;
+    desc.num_frames  = header->num_steps;
+    desc.delay       = header->delay;
+    desc.frames      = frames;
+    desc.frame_seq   = seq;
+    desc.frame_rates = rates;
+    if (!(cursor = alloc_cursoricon_handle( header->is_icon )))
+    {
+        delete_cursor_frames( frames, count );
+        goto done;
+    }
+    if (!NtUserSetCursorIconData( cursor, header->module_size ? &module : NULL,
+                                  header->has_resname ? &res_name : NULL, &desc ))
+    {
+        /* a static cursor fails before taking ownership of its bitmaps */
+        if (!header->num_steps) delete_cursor_frames( frames, count );
+        free_icon_handle( cursor );
+        cursor = 0;
+    }
+
+done:
+    free( seq );
+    free( rates );
+    free( frames );
+    return cursor;
+}
+
+/* return a local cursor equivalent to a cursor owned by another process */
+static HCURSOR get_foreign_cursor( HCURSOR handle )
+{
+    struct foreign_cursor *entry, *evicted = NULL;
+    HCURSOR local = 0;
+    size_t size;
+    void *data;
+
+    pthread_mutex_lock( &foreign_cursor_lock );
+    LIST_FOR_EACH_ENTRY( entry, &foreign_cursors, struct foreign_cursor, entry )
+    {
+        if (entry->foreign != handle) continue;
+        list_remove( &entry->entry );
+        list_add_head( &foreign_cursors, &entry->entry );
+        local = entry->local;
+        break;
+    }
+    pthread_mutex_unlock( &foreign_cursor_lock );
+    if (local) return local;
+
+    if (!(data = fetch_cursor_image( handle, &size )))
+    {
+        WARN( "no image published for cursor %p\n", handle );
+        return 0;
+    }
+    local = create_cursor_from_image( data, size );
+    free( data );
+    if (!local || !(entry = malloc( sizeof(*entry) )))
+    {
+        if (local) free_icon_handle( local );
+        return 0;
+    }
+    entry->foreign = handle;
+    entry->local = local;
+
+    pthread_mutex_lock( &foreign_cursor_lock );
+    list_add_head( &foreign_cursors, &entry->entry );
+    if (++foreign_cursor_count > MAX_FOREIGN_CURSORS)
+    {
+        evicted = LIST_ENTRY( list_tail( &foreign_cursors ), struct foreign_cursor, entry );
+        list_remove( &evicted->entry );
+        foreign_cursor_count--;
+    }
+    pthread_mutex_unlock( &foreign_cursor_lock );
+
+    if (evicted)
+    {
+        free_icon_handle( evicted->local );
+        free( evicted );
+    }
+    TRACE( "using local cursor %p for cursor %p from other process\n", local, handle );
+    return local;
+}
+
 BOOL process_wine_setcursor( HWND hwnd, HWND window, HCURSOR handle )
 {
+    struct cursoricon_object *obj;
+    HCURSOR local;
+
     TRACE( "hwnd %p, window %p, hcursor %p\n", hwnd, window, handle );
+    if (handle && (obj = get_user_handle_ptr( handle, NTUSER_OBJ_ICON )))
+    {
+        if (obj != OBJ_OTHER_PROCESS) release_user_handle_ptr( obj );
+        else if ((local = get_foreign_cursor( handle ))) handle = local;
+    }
     user_driver->pSetCursor( window, handle );
     return TRUE;
 }
@@ -112,6 +518,8 @@ HCURSOR WINAPI NtUserSetCursor( HCURSOR cursor )
     BOOL ret;
 
     TRACE( "%p\n", cursor );
+
+    if (cursor) publish_cursor_image( cursor );
 
     SERVER_START_REQ( set_cursor )
     {
