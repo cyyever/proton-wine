@@ -97,6 +97,7 @@ DECL_HANDLER(create_key);
 DECL_HANDLER(open_key);
 DECL_HANDLER(delete_key);
 DECL_HANDLER(flush_key);
+DECL_HANDLER(flush_key_done);
 DECL_HANDLER(enum_key);
 DECL_HANDLER(set_key_value);
 DECL_HANDLER(get_key_value);
@@ -129,6 +130,7 @@ DECL_HANDLER(get_process_idle_event);
 DECL_HANDLER(send_message);
 DECL_HANDLER(post_quit_message);
 DECL_HANDLER(send_hardware_message);
+DECL_HANDLER(track_mouse_from_pointer);
 DECL_HANDLER(get_message);
 DECL_HANDLER(reply_message);
 DECL_HANDLER(accept_hardware_message);
@@ -196,7 +198,7 @@ DECL_HANDLER(register_hotkey);
 DECL_HANDLER(unregister_hotkey);
 DECL_HANDLER(attach_thread_input);
 DECL_HANDLER(get_thread_input);
-DECL_HANDLER(get_last_input_time);
+DECL_HANDLER(set_user_input_time);
 DECL_HANDLER(get_key_state);
 DECL_HANDLER(set_key_state);
 DECL_HANDLER(set_foreground_window);
@@ -249,6 +251,7 @@ DECL_HANDLER(set_mailslot_info);
 DECL_HANDLER(create_directory);
 DECL_HANDLER(open_directory);
 DECL_HANDLER(get_directory_entries);
+DECL_HANDLER(query_directory_file);
 DECL_HANDLER(create_symlink);
 DECL_HANDLER(open_symlink);
 DECL_HANDLER(query_symlink);
@@ -286,6 +289,8 @@ DECL_HANDLER(get_window_layered_info);
 DECL_HANDLER(set_window_layered_info);
 DECL_HANDLER(alloc_user_handle);
 DECL_HANDLER(free_user_handle);
+DECL_HANDLER(set_cursor_image);
+DECL_HANDLER(get_cursor_image);
 DECL_HANDLER(set_cursor);
 DECL_HANDLER(get_cursor_history);
 DECL_HANDLER(get_rawinput_buffer);
@@ -313,317 +318,327 @@ DECL_HANDLER(d3dkmt_share_objects);
 DECL_HANDLER(d3dkmt_object_open_name);
 DECL_HANDLER(d3dkmt_mutex_acquire);
 DECL_HANDLER(d3dkmt_mutex_release);
+DECL_HANDLER(fsync_free_shm_idx);
 
-typedef void (*req_handler)( const void *req, void *reply );
-static const req_handler req_handlers[REQ_NB_REQUESTS] =
+static inline void dispatch_req_handler( enum request req, const void *req_data, void *reply )
 {
-    (req_handler)req_new_process,
-    (req_handler)req_get_new_process_info,
-    (req_handler)req_new_thread,
-    (req_handler)req_get_startup_info,
-    (req_handler)req_init_process_done,
-    (req_handler)req_init_first_thread,
-    (req_handler)req_init_thread,
-    (req_handler)req_terminate_process,
-    (req_handler)req_terminate_thread,
-    (req_handler)req_get_process_info,
-    (req_handler)req_get_process_debug_info,
-    (req_handler)req_get_process_image_name,
-    (req_handler)req_get_process_vm_counters,
-    (req_handler)req_set_process_info,
-    (req_handler)req_get_thread_info,
-    (req_handler)req_get_thread_times,
-    (req_handler)req_set_thread_info,
-    (req_handler)req_suspend_thread,
-    (req_handler)req_resume_thread,
-    (req_handler)req_queue_apc,
-    (req_handler)req_get_apc_result,
-    (req_handler)req_close_handle,
-    (req_handler)req_set_handle_info,
-    (req_handler)req_dup_handle,
-    (req_handler)req_allocate_reserve_object,
-    (req_handler)req_compare_objects,
-    (req_handler)req_set_object_permanence,
-    (req_handler)req_open_process,
-    (req_handler)req_open_thread,
-    (req_handler)req_select,
-    (req_handler)req_create_event,
-    (req_handler)req_event_op,
-    (req_handler)req_query_event,
-    (req_handler)req_open_event,
-    (req_handler)req_create_keyed_event,
-    (req_handler)req_open_keyed_event,
-    (req_handler)req_create_mutex,
-    (req_handler)req_release_mutex,
-    (req_handler)req_open_mutex,
-    (req_handler)req_query_mutex,
-    (req_handler)req_create_semaphore,
-    (req_handler)req_release_semaphore,
-    (req_handler)req_query_semaphore,
-    (req_handler)req_open_semaphore,
-    (req_handler)req_create_file,
-    (req_handler)req_open_file_object,
-    (req_handler)req_alloc_file_handle,
-    (req_handler)req_get_handle_unix_name,
-    (req_handler)req_get_handle_fd,
-    (req_handler)req_get_directory_cache_entry,
-    (req_handler)req_flush,
-    (req_handler)req_get_file_info,
-    (req_handler)req_get_volume_info,
-    (req_handler)req_lock_file,
-    (req_handler)req_unlock_file,
-    (req_handler)req_recv_socket,
-    (req_handler)req_send_socket,
-    (req_handler)req_socket_get_events,
-    (req_handler)req_socket_send_icmp_id,
-    (req_handler)req_socket_get_icmp_id,
-    (req_handler)req_get_next_console_request,
-    (req_handler)req_read_directory_changes,
-    (req_handler)req_read_change,
-    (req_handler)req_create_mapping,
-    (req_handler)req_open_mapping,
-    (req_handler)req_get_mapping_info,
-    (req_handler)req_get_image_map_address,
-    (req_handler)req_map_view,
-    (req_handler)req_map_image_view,
-    (req_handler)req_map_builtin_view,
-    (req_handler)req_get_image_view_info,
-    (req_handler)req_unmap_view,
-    (req_handler)req_get_mapping_committed_range,
-    (req_handler)req_add_mapping_committed_range,
-    (req_handler)req_is_same_mapping,
-    (req_handler)req_get_mapping_filename,
-    (req_handler)req_list_processes,
-    (req_handler)req_create_debug_obj,
-    (req_handler)req_wait_debug_event,
-    (req_handler)req_queue_exception_event,
-    (req_handler)req_get_exception_status,
-    (req_handler)req_continue_debug_event,
-    (req_handler)req_debug_process,
-    (req_handler)req_set_debug_obj_info,
-    (req_handler)req_read_process_memory,
-    (req_handler)req_write_process_memory,
-    (req_handler)req_create_key,
-    (req_handler)req_open_key,
-    (req_handler)req_delete_key,
-    (req_handler)req_flush_key,
-    (req_handler)req_enum_key,
-    (req_handler)req_set_key_value,
-    (req_handler)req_get_key_value,
-    (req_handler)req_enum_key_value,
-    (req_handler)req_delete_key_value,
-    (req_handler)req_load_registry,
-    (req_handler)req_unload_registry,
-    (req_handler)req_save_registry,
-    (req_handler)req_set_registry_notification,
-    (req_handler)req_rename_key,
-    (req_handler)req_create_timer,
-    (req_handler)req_open_timer,
-    (req_handler)req_set_timer,
-    (req_handler)req_cancel_timer,
-    (req_handler)req_get_timer_info,
-    (req_handler)req_get_thread_context,
-    (req_handler)req_set_thread_context,
-    (req_handler)req_add_atom,
-    (req_handler)req_delete_atom,
-    (req_handler)req_find_atom,
-    (req_handler)req_get_atom_information,
-    (req_handler)req_add_user_atom,
-    (req_handler)req_get_user_atom_name,
-    (req_handler)req_get_msg_queue_handle,
-    (req_handler)req_get_msg_queue,
-    (req_handler)req_set_queue_fd,
-    (req_handler)req_set_queue_mask,
-    (req_handler)req_get_queue_status,
-    (req_handler)req_get_process_idle_event,
-    (req_handler)req_send_message,
-    (req_handler)req_post_quit_message,
-    (req_handler)req_send_hardware_message,
-    (req_handler)req_get_message,
-    (req_handler)req_reply_message,
-    (req_handler)req_accept_hardware_message,
-    (req_handler)req_get_message_reply,
-    (req_handler)req_set_win_timer,
-    (req_handler)req_kill_win_timer,
-    (req_handler)req_is_window_hung,
-    (req_handler)req_get_serial_info,
-    (req_handler)req_set_serial_info,
-    (req_handler)req_cancel_sync,
-    (req_handler)req_register_async,
-    (req_handler)req_cancel_async,
-    (req_handler)req_get_async_result,
-    (req_handler)req_set_async_direct_result,
-    (req_handler)req_read,
-    (req_handler)req_write,
-    (req_handler)req_ioctl,
-    (req_handler)req_set_irp_result,
-    (req_handler)req_create_named_pipe,
-    (req_handler)req_set_named_pipe_info,
-    (req_handler)req_create_window,
-    (req_handler)req_destroy_window,
-    (req_handler)req_get_desktop_window,
-    (req_handler)req_set_window_owner,
-    (req_handler)req_get_window_info,
-    (req_handler)req_init_window_info,
-    (req_handler)req_set_window_info,
-    (req_handler)req_set_parent,
-    (req_handler)req_get_window_parents,
-    (req_handler)req_get_window_list,
-    (req_handler)req_get_class_windows,
-    (req_handler)req_get_window_children_from_point,
-    (req_handler)req_get_window_tree,
-    (req_handler)req_set_window_pos,
-    (req_handler)req_get_window_rectangles,
-    (req_handler)req_get_window_text,
-    (req_handler)req_set_window_text,
-    (req_handler)req_get_windows_offset,
-    (req_handler)req_get_visible_region,
-    (req_handler)req_get_window_region,
-    (req_handler)req_set_window_region,
-    (req_handler)req_get_update_region,
-    (req_handler)req_update_window_zorder,
-    (req_handler)req_redraw_window,
-    (req_handler)req_set_window_property,
-    (req_handler)req_remove_window_property,
-    (req_handler)req_get_window_property,
-    (req_handler)req_get_window_properties,
-    (req_handler)req_create_winstation,
-    (req_handler)req_open_winstation,
-    (req_handler)req_close_winstation,
-    (req_handler)req_set_winstation_monitors,
-    (req_handler)req_get_process_winstation,
-    (req_handler)req_set_process_winstation,
-    (req_handler)req_enum_winstation,
-    (req_handler)req_create_desktop,
-    (req_handler)req_open_desktop,
-    (req_handler)req_open_input_desktop,
-    (req_handler)req_set_input_desktop,
-    (req_handler)req_close_desktop,
-    (req_handler)req_get_thread_desktop,
-    (req_handler)req_set_thread_desktop,
-    (req_handler)req_set_user_object_info,
-    (req_handler)req_register_hotkey,
-    (req_handler)req_unregister_hotkey,
-    (req_handler)req_attach_thread_input,
-    (req_handler)req_get_thread_input,
-    (req_handler)req_get_last_input_time,
-    (req_handler)req_get_key_state,
-    (req_handler)req_set_key_state,
-    (req_handler)req_set_foreground_window,
-    (req_handler)req_set_focus_window,
-    (req_handler)req_set_active_window,
-    (req_handler)req_set_capture_window,
-    (req_handler)req_set_caret_window,
-    (req_handler)req_set_caret_info,
-    (req_handler)req_set_hook,
-    (req_handler)req_remove_hook,
-    (req_handler)req_start_hook_chain,
-    (req_handler)req_finish_hook_chain,
-    (req_handler)req_get_hook_info,
-    (req_handler)req_create_class,
-    (req_handler)req_destroy_class,
-    (req_handler)req_set_class_info,
-    (req_handler)req_get_class_info,
-    (req_handler)req_open_clipboard,
-    (req_handler)req_close_clipboard,
-    (req_handler)req_empty_clipboard,
-    (req_handler)req_set_clipboard_data,
-    (req_handler)req_get_clipboard_data,
-    (req_handler)req_get_clipboard_formats,
-    (req_handler)req_enum_clipboard_formats,
-    (req_handler)req_release_clipboard,
-    (req_handler)req_get_clipboard_info,
-    (req_handler)req_set_clipboard_viewer,
-    (req_handler)req_add_clipboard_listener,
-    (req_handler)req_remove_clipboard_listener,
-    (req_handler)req_create_token,
-    (req_handler)req_open_token,
-    (req_handler)req_set_desktop_shell_windows,
-    (req_handler)req_adjust_token_privileges,
-    (req_handler)req_get_token_privileges,
-    (req_handler)req_check_token_privileges,
-    (req_handler)req_duplicate_token,
-    (req_handler)req_filter_token,
-    (req_handler)req_access_check,
-    (req_handler)req_get_token_sid,
-    (req_handler)req_get_token_groups,
-    (req_handler)req_get_token_default_dacl,
-    (req_handler)req_set_token_default_dacl,
-    (req_handler)req_set_security_object,
-    (req_handler)req_get_security_object,
-    (req_handler)req_get_system_handles,
-    (req_handler)req_get_tcp_connections,
-    (req_handler)req_get_udp_endpoints,
-    (req_handler)req_create_mailslot,
-    (req_handler)req_set_mailslot_info,
-    (req_handler)req_create_directory,
-    (req_handler)req_open_directory,
-    (req_handler)req_get_directory_entries,
-    (req_handler)req_create_symlink,
-    (req_handler)req_open_symlink,
-    (req_handler)req_query_symlink,
-    (req_handler)req_get_object_info,
-    (req_handler)req_get_object_name,
-    (req_handler)req_get_object_type,
-    (req_handler)req_get_object_types,
-    (req_handler)req_allocate_locally_unique_id,
-    (req_handler)req_create_device_manager,
-    (req_handler)req_create_device,
-    (req_handler)req_delete_device,
-    (req_handler)req_get_next_device_request,
-    (req_handler)req_get_kernel_object_ptr,
-    (req_handler)req_set_kernel_object_ptr,
-    (req_handler)req_grab_kernel_object,
-    (req_handler)req_release_kernel_object,
-    (req_handler)req_get_kernel_object_handle,
-    (req_handler)req_make_process_system,
-    (req_handler)req_grant_process_admin_token,
-    (req_handler)req_get_token_info,
-    (req_handler)req_create_linked_token,
-    (req_handler)req_create_completion,
-    (req_handler)req_open_completion,
-    (req_handler)req_add_completion,
-    (req_handler)req_remove_completion,
-    (req_handler)req_get_thread_completion,
-    (req_handler)req_query_completion,
-    (req_handler)req_set_completion_info,
-    (req_handler)req_add_fd_completion,
-    (req_handler)req_set_fd_completion_mode,
-    (req_handler)req_set_fd_disp_info,
-    (req_handler)req_set_fd_name_info,
-    (req_handler)req_set_fd_eof_info,
-    (req_handler)req_get_window_layered_info,
-    (req_handler)req_set_window_layered_info,
-    (req_handler)req_alloc_user_handle,
-    (req_handler)req_free_user_handle,
-    (req_handler)req_set_cursor,
-    (req_handler)req_get_cursor_history,
-    (req_handler)req_get_rawinput_buffer,
-    (req_handler)req_update_rawinput_devices,
-    (req_handler)req_create_job,
-    (req_handler)req_open_job,
-    (req_handler)req_assign_job,
-    (req_handler)req_process_in_job,
-    (req_handler)req_set_job_limits,
-    (req_handler)req_set_job_completion_port,
-    (req_handler)req_get_job_info,
-    (req_handler)req_terminate_job,
-    (req_handler)req_suspend_process,
-    (req_handler)req_resume_process,
-    (req_handler)req_get_next_process,
-    (req_handler)req_get_next_thread,
-    (req_handler)req_set_keyboard_repeat,
-    (req_handler)req_get_inproc_sync_fd,
-    (req_handler)req_get_inproc_alert_fd,
-    (req_handler)req_d3dkmt_object_create,
-    (req_handler)req_d3dkmt_object_update,
-    (req_handler)req_d3dkmt_object_query,
-    (req_handler)req_d3dkmt_object_open,
-    (req_handler)req_d3dkmt_share_objects,
-    (req_handler)req_d3dkmt_object_open_name,
-    (req_handler)req_d3dkmt_mutex_acquire,
-    (req_handler)req_d3dkmt_mutex_release,
-};
+    switch (req)
+    {
+    case REQ_new_process: req_new_process( req_data, reply ); break;
+    case REQ_get_new_process_info: req_get_new_process_info( req_data, reply ); break;
+    case REQ_new_thread: req_new_thread( req_data, reply ); break;
+    case REQ_get_startup_info: req_get_startup_info( req_data, reply ); break;
+    case REQ_init_process_done: req_init_process_done( req_data, reply ); break;
+    case REQ_init_first_thread: req_init_first_thread( req_data, reply ); break;
+    case REQ_init_thread: req_init_thread( req_data, reply ); break;
+    case REQ_terminate_process: req_terminate_process( req_data, reply ); break;
+    case REQ_terminate_thread: req_terminate_thread( req_data, reply ); break;
+    case REQ_get_process_info: req_get_process_info( req_data, reply ); break;
+    case REQ_get_process_debug_info: req_get_process_debug_info( req_data, reply ); break;
+    case REQ_get_process_image_name: req_get_process_image_name( req_data, reply ); break;
+    case REQ_get_process_vm_counters: req_get_process_vm_counters( req_data, reply ); break;
+    case REQ_set_process_info: req_set_process_info( req_data, reply ); break;
+    case REQ_get_thread_info: req_get_thread_info( req_data, reply ); break;
+    case REQ_get_thread_times: req_get_thread_times( req_data, reply ); break;
+    case REQ_set_thread_info: req_set_thread_info( req_data, reply ); break;
+    case REQ_suspend_thread: req_suspend_thread( req_data, reply ); break;
+    case REQ_resume_thread: req_resume_thread( req_data, reply ); break;
+    case REQ_queue_apc: req_queue_apc( req_data, reply ); break;
+    case REQ_get_apc_result: req_get_apc_result( req_data, reply ); break;
+    case REQ_close_handle: req_close_handle( req_data, reply ); break;
+    case REQ_set_handle_info: req_set_handle_info( req_data, reply ); break;
+    case REQ_dup_handle: req_dup_handle( req_data, reply ); break;
+    case REQ_allocate_reserve_object: req_allocate_reserve_object( req_data, reply ); break;
+    case REQ_compare_objects: req_compare_objects( req_data, reply ); break;
+    case REQ_set_object_permanence: req_set_object_permanence( req_data, reply ); break;
+    case REQ_open_process: req_open_process( req_data, reply ); break;
+    case REQ_open_thread: req_open_thread( req_data, reply ); break;
+    case REQ_select: req_select( req_data, reply ); break;
+    case REQ_create_event: req_create_event( req_data, reply ); break;
+    case REQ_event_op: req_event_op( req_data, reply ); break;
+    case REQ_query_event: req_query_event( req_data, reply ); break;
+    case REQ_open_event: req_open_event( req_data, reply ); break;
+    case REQ_create_keyed_event: req_create_keyed_event( req_data, reply ); break;
+    case REQ_open_keyed_event: req_open_keyed_event( req_data, reply ); break;
+    case REQ_create_mutex: req_create_mutex( req_data, reply ); break;
+    case REQ_release_mutex: req_release_mutex( req_data, reply ); break;
+    case REQ_open_mutex: req_open_mutex( req_data, reply ); break;
+    case REQ_query_mutex: req_query_mutex( req_data, reply ); break;
+    case REQ_create_semaphore: req_create_semaphore( req_data, reply ); break;
+    case REQ_release_semaphore: req_release_semaphore( req_data, reply ); break;
+    case REQ_query_semaphore: req_query_semaphore( req_data, reply ); break;
+    case REQ_open_semaphore: req_open_semaphore( req_data, reply ); break;
+    case REQ_create_file: req_create_file( req_data, reply ); break;
+    case REQ_open_file_object: req_open_file_object( req_data, reply ); break;
+    case REQ_alloc_file_handle: req_alloc_file_handle( req_data, reply ); break;
+    case REQ_get_handle_unix_name: req_get_handle_unix_name( req_data, reply ); break;
+    case REQ_get_handle_fd: req_get_handle_fd( req_data, reply ); break;
+    case REQ_get_directory_cache_entry: req_get_directory_cache_entry( req_data, reply ); break;
+    case REQ_flush: req_flush( req_data, reply ); break;
+    case REQ_get_file_info: req_get_file_info( req_data, reply ); break;
+    case REQ_get_volume_info: req_get_volume_info( req_data, reply ); break;
+    case REQ_lock_file: req_lock_file( req_data, reply ); break;
+    case REQ_unlock_file: req_unlock_file( req_data, reply ); break;
+    case REQ_recv_socket: req_recv_socket( req_data, reply ); break;
+    case REQ_send_socket: req_send_socket( req_data, reply ); break;
+    case REQ_socket_get_events: req_socket_get_events( req_data, reply ); break;
+    case REQ_socket_send_icmp_id: req_socket_send_icmp_id( req_data, reply ); break;
+    case REQ_socket_get_icmp_id: req_socket_get_icmp_id( req_data, reply ); break;
+    case REQ_get_next_console_request: req_get_next_console_request( req_data, reply ); break;
+    case REQ_read_directory_changes: req_read_directory_changes( req_data, reply ); break;
+    case REQ_read_change: req_read_change( req_data, reply ); break;
+    case REQ_create_mapping: req_create_mapping( req_data, reply ); break;
+    case REQ_open_mapping: req_open_mapping( req_data, reply ); break;
+    case REQ_get_mapping_info: req_get_mapping_info( req_data, reply ); break;
+    case REQ_get_image_map_address: req_get_image_map_address( req_data, reply ); break;
+    case REQ_map_view: req_map_view( req_data, reply ); break;
+    case REQ_map_image_view: req_map_image_view( req_data, reply ); break;
+    case REQ_map_builtin_view: req_map_builtin_view( req_data, reply ); break;
+    case REQ_get_image_view_info: req_get_image_view_info( req_data, reply ); break;
+    case REQ_unmap_view: req_unmap_view( req_data, reply ); break;
+    case REQ_get_mapping_committed_range: req_get_mapping_committed_range( req_data, reply ); break;
+    case REQ_add_mapping_committed_range: req_add_mapping_committed_range( req_data, reply ); break;
+    case REQ_is_same_mapping: req_is_same_mapping( req_data, reply ); break;
+    case REQ_get_mapping_filename: req_get_mapping_filename( req_data, reply ); break;
+    case REQ_list_processes: req_list_processes( req_data, reply ); break;
+    case REQ_create_debug_obj: req_create_debug_obj( req_data, reply ); break;
+    case REQ_wait_debug_event: req_wait_debug_event( req_data, reply ); break;
+    case REQ_queue_exception_event: req_queue_exception_event( req_data, reply ); break;
+    case REQ_get_exception_status: req_get_exception_status( req_data, reply ); break;
+    case REQ_continue_debug_event: req_continue_debug_event( req_data, reply ); break;
+    case REQ_debug_process: req_debug_process( req_data, reply ); break;
+    case REQ_set_debug_obj_info: req_set_debug_obj_info( req_data, reply ); break;
+    case REQ_read_process_memory: req_read_process_memory( req_data, reply ); break;
+    case REQ_write_process_memory: req_write_process_memory( req_data, reply ); break;
+    case REQ_create_key: req_create_key( req_data, reply ); break;
+    case REQ_open_key: req_open_key( req_data, reply ); break;
+    case REQ_delete_key: req_delete_key( req_data, reply ); break;
+    case REQ_flush_key: req_flush_key( req_data, reply ); break;
+    case REQ_flush_key_done: req_flush_key_done( req_data, reply ); break;
+    case REQ_enum_key: req_enum_key( req_data, reply ); break;
+    case REQ_set_key_value: req_set_key_value( req_data, reply ); break;
+    case REQ_get_key_value: req_get_key_value( req_data, reply ); break;
+    case REQ_enum_key_value: req_enum_key_value( req_data, reply ); break;
+    case REQ_delete_key_value: req_delete_key_value( req_data, reply ); break;
+    case REQ_load_registry: req_load_registry( req_data, reply ); break;
+    case REQ_unload_registry: req_unload_registry( req_data, reply ); break;
+    case REQ_save_registry: req_save_registry( req_data, reply ); break;
+    case REQ_set_registry_notification: req_set_registry_notification( req_data, reply ); break;
+    case REQ_rename_key: req_rename_key( req_data, reply ); break;
+    case REQ_create_timer: req_create_timer( req_data, reply ); break;
+    case REQ_open_timer: req_open_timer( req_data, reply ); break;
+    case REQ_set_timer: req_set_timer( req_data, reply ); break;
+    case REQ_cancel_timer: req_cancel_timer( req_data, reply ); break;
+    case REQ_get_timer_info: req_get_timer_info( req_data, reply ); break;
+    case REQ_get_thread_context: req_get_thread_context( req_data, reply ); break;
+    case REQ_set_thread_context: req_set_thread_context( req_data, reply ); break;
+    case REQ_add_atom: req_add_atom( req_data, reply ); break;
+    case REQ_delete_atom: req_delete_atom( req_data, reply ); break;
+    case REQ_find_atom: req_find_atom( req_data, reply ); break;
+    case REQ_get_atom_information: req_get_atom_information( req_data, reply ); break;
+    case REQ_add_user_atom: req_add_user_atom( req_data, reply ); break;
+    case REQ_get_user_atom_name: req_get_user_atom_name( req_data, reply ); break;
+    case REQ_get_msg_queue_handle: req_get_msg_queue_handle( req_data, reply ); break;
+    case REQ_get_msg_queue: req_get_msg_queue( req_data, reply ); break;
+    case REQ_set_queue_fd: req_set_queue_fd( req_data, reply ); break;
+    case REQ_set_queue_mask: req_set_queue_mask( req_data, reply ); break;
+    case REQ_get_queue_status: req_get_queue_status( req_data, reply ); break;
+    case REQ_get_process_idle_event: req_get_process_idle_event( req_data, reply ); break;
+    case REQ_send_message: req_send_message( req_data, reply ); break;
+    case REQ_post_quit_message: req_post_quit_message( req_data, reply ); break;
+    case REQ_send_hardware_message: req_send_hardware_message( req_data, reply ); break;
+    case REQ_track_mouse_from_pointer: req_track_mouse_from_pointer( req_data, reply ); break;
+    case REQ_get_message: req_get_message( req_data, reply ); break;
+    case REQ_reply_message: req_reply_message( req_data, reply ); break;
+    case REQ_accept_hardware_message: req_accept_hardware_message( req_data, reply ); break;
+    case REQ_get_message_reply: req_get_message_reply( req_data, reply ); break;
+    case REQ_set_win_timer: req_set_win_timer( req_data, reply ); break;
+    case REQ_kill_win_timer: req_kill_win_timer( req_data, reply ); break;
+    case REQ_is_window_hung: req_is_window_hung( req_data, reply ); break;
+    case REQ_get_serial_info: req_get_serial_info( req_data, reply ); break;
+    case REQ_set_serial_info: req_set_serial_info( req_data, reply ); break;
+    case REQ_cancel_sync: req_cancel_sync( req_data, reply ); break;
+    case REQ_register_async: req_register_async( req_data, reply ); break;
+    case REQ_cancel_async: req_cancel_async( req_data, reply ); break;
+    case REQ_get_async_result: req_get_async_result( req_data, reply ); break;
+    case REQ_set_async_direct_result: req_set_async_direct_result( req_data, reply ); break;
+    case REQ_read: req_read( req_data, reply ); break;
+    case REQ_write: req_write( req_data, reply ); break;
+    case REQ_ioctl: req_ioctl( req_data, reply ); break;
+    case REQ_set_irp_result: req_set_irp_result( req_data, reply ); break;
+    case REQ_create_named_pipe: req_create_named_pipe( req_data, reply ); break;
+    case REQ_set_named_pipe_info: req_set_named_pipe_info( req_data, reply ); break;
+    case REQ_create_window: req_create_window( req_data, reply ); break;
+    case REQ_destroy_window: req_destroy_window( req_data, reply ); break;
+    case REQ_get_desktop_window: req_get_desktop_window( req_data, reply ); break;
+    case REQ_set_window_owner: req_set_window_owner( req_data, reply ); break;
+    case REQ_get_window_info: req_get_window_info( req_data, reply ); break;
+    case REQ_init_window_info: req_init_window_info( req_data, reply ); break;
+    case REQ_set_window_info: req_set_window_info( req_data, reply ); break;
+    case REQ_set_parent: req_set_parent( req_data, reply ); break;
+    case REQ_get_window_parents: req_get_window_parents( req_data, reply ); break;
+    case REQ_get_window_list: req_get_window_list( req_data, reply ); break;
+    case REQ_get_class_windows: req_get_class_windows( req_data, reply ); break;
+    case REQ_get_window_children_from_point: req_get_window_children_from_point( req_data, reply ); break;
+    case REQ_get_window_tree: req_get_window_tree( req_data, reply ); break;
+    case REQ_set_window_pos: req_set_window_pos( req_data, reply ); break;
+    case REQ_get_window_rectangles: req_get_window_rectangles( req_data, reply ); break;
+    case REQ_get_window_text: req_get_window_text( req_data, reply ); break;
+    case REQ_set_window_text: req_set_window_text( req_data, reply ); break;
+    case REQ_get_windows_offset: req_get_windows_offset( req_data, reply ); break;
+    case REQ_get_visible_region: req_get_visible_region( req_data, reply ); break;
+    case REQ_get_window_region: req_get_window_region( req_data, reply ); break;
+    case REQ_set_window_region: req_set_window_region( req_data, reply ); break;
+    case REQ_get_update_region: req_get_update_region( req_data, reply ); break;
+    case REQ_update_window_zorder: req_update_window_zorder( req_data, reply ); break;
+    case REQ_redraw_window: req_redraw_window( req_data, reply ); break;
+    case REQ_set_window_property: req_set_window_property( req_data, reply ); break;
+    case REQ_remove_window_property: req_remove_window_property( req_data, reply ); break;
+    case REQ_get_window_property: req_get_window_property( req_data, reply ); break;
+    case REQ_get_window_properties: req_get_window_properties( req_data, reply ); break;
+    case REQ_create_winstation: req_create_winstation( req_data, reply ); break;
+    case REQ_open_winstation: req_open_winstation( req_data, reply ); break;
+    case REQ_close_winstation: req_close_winstation( req_data, reply ); break;
+    case REQ_set_winstation_monitors: req_set_winstation_monitors( req_data, reply ); break;
+    case REQ_get_process_winstation: req_get_process_winstation( req_data, reply ); break;
+    case REQ_set_process_winstation: req_set_process_winstation( req_data, reply ); break;
+    case REQ_enum_winstation: req_enum_winstation( req_data, reply ); break;
+    case REQ_create_desktop: req_create_desktop( req_data, reply ); break;
+    case REQ_open_desktop: req_open_desktop( req_data, reply ); break;
+    case REQ_open_input_desktop: req_open_input_desktop( req_data, reply ); break;
+    case REQ_set_input_desktop: req_set_input_desktop( req_data, reply ); break;
+    case REQ_close_desktop: req_close_desktop( req_data, reply ); break;
+    case REQ_get_thread_desktop: req_get_thread_desktop( req_data, reply ); break;
+    case REQ_set_thread_desktop: req_set_thread_desktop( req_data, reply ); break;
+    case REQ_set_user_object_info: req_set_user_object_info( req_data, reply ); break;
+    case REQ_register_hotkey: req_register_hotkey( req_data, reply ); break;
+    case REQ_unregister_hotkey: req_unregister_hotkey( req_data, reply ); break;
+    case REQ_attach_thread_input: req_attach_thread_input( req_data, reply ); break;
+    case REQ_get_thread_input: req_get_thread_input( req_data, reply ); break;
+    case REQ_set_user_input_time: req_set_user_input_time( req_data, reply ); break;
+    case REQ_get_key_state: req_get_key_state( req_data, reply ); break;
+    case REQ_set_key_state: req_set_key_state( req_data, reply ); break;
+    case REQ_set_foreground_window: req_set_foreground_window( req_data, reply ); break;
+    case REQ_set_focus_window: req_set_focus_window( req_data, reply ); break;
+    case REQ_set_active_window: req_set_active_window( req_data, reply ); break;
+    case REQ_set_capture_window: req_set_capture_window( req_data, reply ); break;
+    case REQ_set_caret_window: req_set_caret_window( req_data, reply ); break;
+    case REQ_set_caret_info: req_set_caret_info( req_data, reply ); break;
+    case REQ_set_hook: req_set_hook( req_data, reply ); break;
+    case REQ_remove_hook: req_remove_hook( req_data, reply ); break;
+    case REQ_start_hook_chain: req_start_hook_chain( req_data, reply ); break;
+    case REQ_finish_hook_chain: req_finish_hook_chain( req_data, reply ); break;
+    case REQ_get_hook_info: req_get_hook_info( req_data, reply ); break;
+    case REQ_create_class: req_create_class( req_data, reply ); break;
+    case REQ_destroy_class: req_destroy_class( req_data, reply ); break;
+    case REQ_set_class_info: req_set_class_info( req_data, reply ); break;
+    case REQ_get_class_info: req_get_class_info( req_data, reply ); break;
+    case REQ_open_clipboard: req_open_clipboard( req_data, reply ); break;
+    case REQ_close_clipboard: req_close_clipboard( req_data, reply ); break;
+    case REQ_empty_clipboard: req_empty_clipboard( req_data, reply ); break;
+    case REQ_set_clipboard_data: req_set_clipboard_data( req_data, reply ); break;
+    case REQ_get_clipboard_data: req_get_clipboard_data( req_data, reply ); break;
+    case REQ_get_clipboard_formats: req_get_clipboard_formats( req_data, reply ); break;
+    case REQ_enum_clipboard_formats: req_enum_clipboard_formats( req_data, reply ); break;
+    case REQ_release_clipboard: req_release_clipboard( req_data, reply ); break;
+    case REQ_get_clipboard_info: req_get_clipboard_info( req_data, reply ); break;
+    case REQ_set_clipboard_viewer: req_set_clipboard_viewer( req_data, reply ); break;
+    case REQ_add_clipboard_listener: req_add_clipboard_listener( req_data, reply ); break;
+    case REQ_remove_clipboard_listener: req_remove_clipboard_listener( req_data, reply ); break;
+    case REQ_create_token: req_create_token( req_data, reply ); break;
+    case REQ_open_token: req_open_token( req_data, reply ); break;
+    case REQ_set_desktop_shell_windows: req_set_desktop_shell_windows( req_data, reply ); break;
+    case REQ_adjust_token_privileges: req_adjust_token_privileges( req_data, reply ); break;
+    case REQ_get_token_privileges: req_get_token_privileges( req_data, reply ); break;
+    case REQ_check_token_privileges: req_check_token_privileges( req_data, reply ); break;
+    case REQ_duplicate_token: req_duplicate_token( req_data, reply ); break;
+    case REQ_filter_token: req_filter_token( req_data, reply ); break;
+    case REQ_access_check: req_access_check( req_data, reply ); break;
+    case REQ_get_token_sid: req_get_token_sid( req_data, reply ); break;
+    case REQ_get_token_groups: req_get_token_groups( req_data, reply ); break;
+    case REQ_get_token_default_dacl: req_get_token_default_dacl( req_data, reply ); break;
+    case REQ_set_token_default_dacl: req_set_token_default_dacl( req_data, reply ); break;
+    case REQ_set_security_object: req_set_security_object( req_data, reply ); break;
+    case REQ_get_security_object: req_get_security_object( req_data, reply ); break;
+    case REQ_get_system_handles: req_get_system_handles( req_data, reply ); break;
+    case REQ_get_tcp_connections: req_get_tcp_connections( req_data, reply ); break;
+    case REQ_get_udp_endpoints: req_get_udp_endpoints( req_data, reply ); break;
+    case REQ_create_mailslot: req_create_mailslot( req_data, reply ); break;
+    case REQ_set_mailslot_info: req_set_mailslot_info( req_data, reply ); break;
+    case REQ_create_directory: req_create_directory( req_data, reply ); break;
+    case REQ_open_directory: req_open_directory( req_data, reply ); break;
+    case REQ_get_directory_entries: req_get_directory_entries( req_data, reply ); break;
+    case REQ_query_directory_file: req_query_directory_file( req_data, reply ); break;
+    case REQ_create_symlink: req_create_symlink( req_data, reply ); break;
+    case REQ_open_symlink: req_open_symlink( req_data, reply ); break;
+    case REQ_query_symlink: req_query_symlink( req_data, reply ); break;
+    case REQ_get_object_info: req_get_object_info( req_data, reply ); break;
+    case REQ_get_object_name: req_get_object_name( req_data, reply ); break;
+    case REQ_get_object_type: req_get_object_type( req_data, reply ); break;
+    case REQ_get_object_types: req_get_object_types( req_data, reply ); break;
+    case REQ_allocate_locally_unique_id: req_allocate_locally_unique_id( req_data, reply ); break;
+    case REQ_create_device_manager: req_create_device_manager( req_data, reply ); break;
+    case REQ_create_device: req_create_device( req_data, reply ); break;
+    case REQ_delete_device: req_delete_device( req_data, reply ); break;
+    case REQ_get_next_device_request: req_get_next_device_request( req_data, reply ); break;
+    case REQ_get_kernel_object_ptr: req_get_kernel_object_ptr( req_data, reply ); break;
+    case REQ_set_kernel_object_ptr: req_set_kernel_object_ptr( req_data, reply ); break;
+    case REQ_grab_kernel_object: req_grab_kernel_object( req_data, reply ); break;
+    case REQ_release_kernel_object: req_release_kernel_object( req_data, reply ); break;
+    case REQ_get_kernel_object_handle: req_get_kernel_object_handle( req_data, reply ); break;
+    case REQ_make_process_system: req_make_process_system( req_data, reply ); break;
+    case REQ_grant_process_admin_token: req_grant_process_admin_token( req_data, reply ); break;
+    case REQ_get_token_info: req_get_token_info( req_data, reply ); break;
+    case REQ_create_linked_token: req_create_linked_token( req_data, reply ); break;
+    case REQ_create_completion: req_create_completion( req_data, reply ); break;
+    case REQ_open_completion: req_open_completion( req_data, reply ); break;
+    case REQ_add_completion: req_add_completion( req_data, reply ); break;
+    case REQ_remove_completion: req_remove_completion( req_data, reply ); break;
+    case REQ_get_thread_completion: req_get_thread_completion( req_data, reply ); break;
+    case REQ_query_completion: req_query_completion( req_data, reply ); break;
+    case REQ_set_completion_info: req_set_completion_info( req_data, reply ); break;
+    case REQ_add_fd_completion: req_add_fd_completion( req_data, reply ); break;
+    case REQ_set_fd_completion_mode: req_set_fd_completion_mode( req_data, reply ); break;
+    case REQ_set_fd_disp_info: req_set_fd_disp_info( req_data, reply ); break;
+    case REQ_set_fd_name_info: req_set_fd_name_info( req_data, reply ); break;
+    case REQ_set_fd_eof_info: req_set_fd_eof_info( req_data, reply ); break;
+    case REQ_get_window_layered_info: req_get_window_layered_info( req_data, reply ); break;
+    case REQ_set_window_layered_info: req_set_window_layered_info( req_data, reply ); break;
+    case REQ_alloc_user_handle: req_alloc_user_handle( req_data, reply ); break;
+    case REQ_free_user_handle: req_free_user_handle( req_data, reply ); break;
+    case REQ_set_cursor_image: req_set_cursor_image( req_data, reply ); break;
+    case REQ_get_cursor_image: req_get_cursor_image( req_data, reply ); break;
+    case REQ_set_cursor: req_set_cursor( req_data, reply ); break;
+    case REQ_get_cursor_history: req_get_cursor_history( req_data, reply ); break;
+    case REQ_get_rawinput_buffer: req_get_rawinput_buffer( req_data, reply ); break;
+    case REQ_update_rawinput_devices: req_update_rawinput_devices( req_data, reply ); break;
+    case REQ_create_job: req_create_job( req_data, reply ); break;
+    case REQ_open_job: req_open_job( req_data, reply ); break;
+    case REQ_assign_job: req_assign_job( req_data, reply ); break;
+    case REQ_process_in_job: req_process_in_job( req_data, reply ); break;
+    case REQ_set_job_limits: req_set_job_limits( req_data, reply ); break;
+    case REQ_set_job_completion_port: req_set_job_completion_port( req_data, reply ); break;
+    case REQ_get_job_info: req_get_job_info( req_data, reply ); break;
+    case REQ_terminate_job: req_terminate_job( req_data, reply ); break;
+    case REQ_suspend_process: req_suspend_process( req_data, reply ); break;
+    case REQ_resume_process: req_resume_process( req_data, reply ); break;
+    case REQ_get_next_process: req_get_next_process( req_data, reply ); break;
+    case REQ_get_next_thread: req_get_next_thread( req_data, reply ); break;
+    case REQ_set_keyboard_repeat: req_set_keyboard_repeat( req_data, reply ); break;
+    case REQ_get_inproc_sync_fd: req_get_inproc_sync_fd( req_data, reply ); break;
+    case REQ_get_inproc_alert_fd: req_get_inproc_alert_fd( req_data, reply ); break;
+    case REQ_d3dkmt_object_create: req_d3dkmt_object_create( req_data, reply ); break;
+    case REQ_d3dkmt_object_update: req_d3dkmt_object_update( req_data, reply ); break;
+    case REQ_d3dkmt_object_query: req_d3dkmt_object_query( req_data, reply ); break;
+    case REQ_d3dkmt_object_open: req_d3dkmt_object_open( req_data, reply ); break;
+    case REQ_d3dkmt_share_objects: req_d3dkmt_share_objects( req_data, reply ); break;
+    case REQ_d3dkmt_object_open_name: req_d3dkmt_object_open_name( req_data, reply ); break;
+    case REQ_d3dkmt_mutex_acquire: req_d3dkmt_mutex_acquire( req_data, reply ); break;
+    case REQ_d3dkmt_mutex_release: req_d3dkmt_mutex_release( req_data, reply ); break;
+    case REQ_fsync_free_shm_idx: req_fsync_free_shm_idx( req_data, reply ); break;
+    default: set_error( STATUS_NOT_IMPLEMENTED ); break;
+    }
+}
 
 C_ASSERT( sizeof(abstime_t) == 8 );
 C_ASSERT( sizeof(affinity_t) == 8 );
@@ -644,11 +659,11 @@ C_ASSERT( sizeof(object_id_t) == 8 );
 C_ASSERT( sizeof(process_id_t) == 4 );
 C_ASSERT( sizeof(short int) == 2 );
 C_ASSERT( sizeof(struct async_data) == 40 );
-C_ASSERT( sizeof(struct context_data) == 1720 );
+C_ASSERT( sizeof(struct context_data) == 1712 );
 C_ASSERT( sizeof(struct cursor_pos) == 24 );
 C_ASSERT( sizeof(struct filesystem_event) == 12 );
 C_ASSERT( sizeof(struct generic_map) == 16 );
-C_ASSERT( sizeof(struct handle_info) == 20 );
+C_ASSERT( sizeof(struct handle_info) == 32 );
 C_ASSERT( sizeof(struct luid) == 8 );
 C_ASSERT( sizeof(struct luid_attr) == 12 );
 C_ASSERT( sizeof(struct obj_locator) == 16 );
@@ -712,7 +727,8 @@ C_ASSERT( offsetof(struct get_startup_info_reply, machine) == 12 );
 C_ASSERT( sizeof(struct get_startup_info_reply) == 16 );
 C_ASSERT( offsetof(struct init_process_done_request, teb) == 16 );
 C_ASSERT( offsetof(struct init_process_done_request, peb) == 24 );
-C_ASSERT( sizeof(struct init_process_done_request) == 32 );
+C_ASSERT( offsetof(struct init_process_done_request, ldt_copy) == 32 );
+C_ASSERT( sizeof(struct init_process_done_request) == 40 );
 C_ASSERT( offsetof(struct init_process_done_reply, suspend) == 8 );
 C_ASSERT( sizeof(struct init_process_done_reply) == 16 );
 C_ASSERT( offsetof(struct init_first_thread_request, unix_pid) == 12 );
@@ -822,8 +838,10 @@ C_ASSERT( offsetof(struct set_thread_info_request, disable_boost) == 52 );
 C_ASSERT( offsetof(struct set_thread_info_request, mask) == 56 );
 C_ASSERT( sizeof(struct set_thread_info_request) == 64 );
 C_ASSERT( offsetof(struct suspend_thread_request, handle) == 12 );
-C_ASSERT( sizeof(struct suspend_thread_request) == 16 );
+C_ASSERT( offsetof(struct suspend_thread_request, waited_handle) == 16 );
+C_ASSERT( sizeof(struct suspend_thread_request) == 24 );
 C_ASSERT( offsetof(struct suspend_thread_reply, count) == 8 );
+C_ASSERT( offsetof(struct suspend_thread_reply, wait_handle) == 12 );
 C_ASSERT( sizeof(struct suspend_thread_reply) == 16 );
 C_ASSERT( offsetof(struct resume_thread_request, handle) == 12 );
 C_ASSERT( sizeof(struct resume_thread_request) == 16 );
@@ -1033,6 +1051,7 @@ C_ASSERT( sizeof(struct recv_socket_request) == 64 );
 C_ASSERT( offsetof(struct recv_socket_reply, wait) == 8 );
 C_ASSERT( offsetof(struct recv_socket_reply, options) == 12 );
 C_ASSERT( offsetof(struct recv_socket_reply, nonblocking) == 16 );
+C_ASSERT( offsetof(struct recv_socket_reply, ctrlrecv_options) == 20 );
 C_ASSERT( sizeof(struct recv_socket_reply) == 24 );
 C_ASSERT( offsetof(struct send_socket_request, flags) == 12 );
 C_ASSERT( offsetof(struct send_socket_request, async) == 16 );
@@ -1045,6 +1064,7 @@ C_ASSERT( offsetof(struct socket_get_events_request, handle) == 12 );
 C_ASSERT( offsetof(struct socket_get_events_request, event) == 16 );
 C_ASSERT( sizeof(struct socket_get_events_request) == 24 );
 C_ASSERT( offsetof(struct socket_get_events_reply, flags) == 8 );
+C_ASSERT( offsetof(struct socket_get_events_reply, options) == 12 );
 C_ASSERT( sizeof(struct socket_get_events_reply) == 16 );
 C_ASSERT( offsetof(struct socket_send_icmp_id_request, handle) == 12 );
 C_ASSERT( offsetof(struct socket_send_icmp_id_request, icmp_id) == 16 );
@@ -1187,6 +1207,7 @@ C_ASSERT( offsetof(struct write_process_memory_request, handle) == 12 );
 C_ASSERT( offsetof(struct write_process_memory_request, addr) == 16 );
 C_ASSERT( sizeof(struct write_process_memory_request) == 24 );
 C_ASSERT( offsetof(struct write_process_memory_reply, written) == 8 );
+C_ASSERT( offsetof(struct write_process_memory_reply, flush_icache) == 12 );
 C_ASSERT( sizeof(struct write_process_memory_reply) == 16 );
 C_ASSERT( offsetof(struct create_key_request, access) == 12 );
 C_ASSERT( offsetof(struct create_key_request, options) == 16 );
@@ -1203,6 +1224,13 @@ C_ASSERT( offsetof(struct delete_key_request, hkey) == 12 );
 C_ASSERT( sizeof(struct delete_key_request) == 16 );
 C_ASSERT( offsetof(struct flush_key_request, hkey) == 12 );
 C_ASSERT( sizeof(struct flush_key_request) == 16 );
+C_ASSERT( offsetof(struct flush_key_reply, timestamp_counter) == 8 );
+C_ASSERT( offsetof(struct flush_key_reply, total) == 16 );
+C_ASSERT( offsetof(struct flush_key_reply, branch_count) == 20 );
+C_ASSERT( sizeof(struct flush_key_reply) == 24 );
+C_ASSERT( offsetof(struct flush_key_done_request, timestamp_counter) == 16 );
+C_ASSERT( offsetof(struct flush_key_done_request, branch) == 24 );
+C_ASSERT( sizeof(struct flush_key_done_request) == 32 );
 C_ASSERT( offsetof(struct enum_key_request, hkey) == 12 );
 C_ASSERT( offsetof(struct enum_key_request, index) == 16 );
 C_ASSERT( offsetof(struct enum_key_request, info_class) == 20 );
@@ -1242,8 +1270,9 @@ C_ASSERT( offsetof(struct unload_registry_request, parent) == 12 );
 C_ASSERT( offsetof(struct unload_registry_request, attributes) == 16 );
 C_ASSERT( sizeof(struct unload_registry_request) == 24 );
 C_ASSERT( offsetof(struct save_registry_request, hkey) == 12 );
-C_ASSERT( offsetof(struct save_registry_request, file) == 16 );
-C_ASSERT( sizeof(struct save_registry_request) == 24 );
+C_ASSERT( sizeof(struct save_registry_request) == 16 );
+C_ASSERT( offsetof(struct save_registry_reply, total) == 8 );
+C_ASSERT( sizeof(struct save_registry_reply) == 16 );
 C_ASSERT( offsetof(struct set_registry_notification_request, hkey) == 12 );
 C_ASSERT( offsetof(struct set_registry_notification_request, event) == 16 );
 C_ASSERT( offsetof(struct set_registry_notification_request, subtree) == 20 );
@@ -1360,6 +1389,12 @@ C_ASSERT( offsetof(struct send_hardware_message_reply, prev_y) == 16 );
 C_ASSERT( offsetof(struct send_hardware_message_reply, new_x) == 20 );
 C_ASSERT( offsetof(struct send_hardware_message_reply, new_y) == 24 );
 C_ASSERT( sizeof(struct send_hardware_message_reply) == 32 );
+C_ASSERT( offsetof(struct track_mouse_from_pointer_request, win) == 12 );
+C_ASSERT( offsetof(struct track_mouse_from_pointer_request, msg) == 16 );
+C_ASSERT( offsetof(struct track_mouse_from_pointer_request, pointer_id) == 20 );
+C_ASSERT( sizeof(struct track_mouse_from_pointer_request) == 24 );
+C_ASSERT( offsetof(struct track_mouse_from_pointer_reply, cursor_pos_updated) == 8 );
+C_ASSERT( sizeof(struct track_mouse_from_pointer_reply) == 16 );
 C_ASSERT( offsetof(struct get_message_request, flags) == 12 );
 C_ASSERT( offsetof(struct get_message_request, get_win) == 16 );
 C_ASSERT( offsetof(struct get_message_request, get_first) == 20 );
@@ -1712,7 +1747,8 @@ C_ASSERT( sizeof(struct set_thread_desktop_reply) == 24 );
 C_ASSERT( offsetof(struct set_user_object_info_request, handle) == 12 );
 C_ASSERT( offsetof(struct set_user_object_info_request, flags) == 16 );
 C_ASSERT( offsetof(struct set_user_object_info_request, obj_flags) == 20 );
-C_ASSERT( sizeof(struct set_user_object_info_request) == 24 );
+C_ASSERT( offsetof(struct set_user_object_info_request, close_timeout) == 24 );
+C_ASSERT( sizeof(struct set_user_object_info_request) == 32 );
 C_ASSERT( offsetof(struct set_user_object_info_reply, is_desktop) == 8 );
 C_ASSERT( offsetof(struct set_user_object_info_reply, old_obj_flags) == 12 );
 C_ASSERT( sizeof(struct set_user_object_info_reply) == 16 );
@@ -1739,9 +1775,10 @@ C_ASSERT( offsetof(struct get_thread_input_request, tid) == 12 );
 C_ASSERT( sizeof(struct get_thread_input_request) == 16 );
 C_ASSERT( offsetof(struct get_thread_input_reply, locator) == 8 );
 C_ASSERT( sizeof(struct get_thread_input_reply) == 24 );
-C_ASSERT( sizeof(struct get_last_input_time_request) == 16 );
-C_ASSERT( offsetof(struct get_last_input_time_reply, time) == 8 );
-C_ASSERT( sizeof(struct get_last_input_time_reply) == 16 );
+C_ASSERT( offsetof(struct set_user_input_time_request, set) == 12 );
+C_ASSERT( sizeof(struct set_user_input_time_request) == 16 );
+C_ASSERT( offsetof(struct set_user_input_time_reply, time) == 8 );
+C_ASSERT( sizeof(struct set_user_input_time_reply) == 16 );
 C_ASSERT( offsetof(struct get_key_state_request, async) == 12 );
 C_ASSERT( offsetof(struct get_key_state_request, key) == 16 );
 C_ASSERT( sizeof(struct get_key_state_request) == 24 );
@@ -2049,6 +2086,11 @@ C_ASSERT( sizeof(struct get_directory_entries_request) == 24 );
 C_ASSERT( offsetof(struct get_directory_entries_reply, total_len) == 8 );
 C_ASSERT( offsetof(struct get_directory_entries_reply, count) == 12 );
 C_ASSERT( sizeof(struct get_directory_entries_reply) == 16 );
+C_ASSERT( offsetof(struct query_directory_file_request, handle) == 12 );
+C_ASSERT( offsetof(struct query_directory_file_request, restart_scan) == 16 );
+C_ASSERT( sizeof(struct query_directory_file_request) == 24 );
+C_ASSERT( offsetof(struct query_directory_file_reply, total_len) == 8 );
+C_ASSERT( sizeof(struct query_directory_file_reply) == 16 );
 C_ASSERT( offsetof(struct create_symlink_request, access) == 12 );
 C_ASSERT( sizeof(struct create_symlink_request) == 16 );
 C_ASSERT( offsetof(struct create_symlink_reply, handle) == 8 );
@@ -2130,7 +2172,8 @@ C_ASSERT( sizeof(struct get_kernel_object_handle_request) == 32 );
 C_ASSERT( offsetof(struct get_kernel_object_handle_reply, handle) == 8 );
 C_ASSERT( sizeof(struct get_kernel_object_handle_reply) == 16 );
 C_ASSERT( offsetof(struct make_process_system_request, handle) == 12 );
-C_ASSERT( sizeof(struct make_process_system_request) == 16 );
+C_ASSERT( offsetof(struct make_process_system_request, desktop_close_timeout) == 16 );
+C_ASSERT( sizeof(struct make_process_system_request) == 24 );
 C_ASSERT( offsetof(struct make_process_system_reply, event) == 8 );
 C_ASSERT( sizeof(struct make_process_system_reply) == 16 );
 C_ASSERT( offsetof(struct grant_process_admin_token_request, handle) == 12 );
@@ -2231,6 +2274,12 @@ C_ASSERT( sizeof(struct alloc_user_handle_reply) == 16 );
 C_ASSERT( offsetof(struct free_user_handle_request, type) == 12 );
 C_ASSERT( offsetof(struct free_user_handle_request, handle) == 16 );
 C_ASSERT( sizeof(struct free_user_handle_request) == 24 );
+C_ASSERT( offsetof(struct set_cursor_image_request, handle) == 12 );
+C_ASSERT( sizeof(struct set_cursor_image_request) == 16 );
+C_ASSERT( offsetof(struct get_cursor_image_request, handle) == 12 );
+C_ASSERT( sizeof(struct get_cursor_image_request) == 16 );
+C_ASSERT( offsetof(struct get_cursor_image_reply, total) == 8 );
+C_ASSERT( sizeof(struct get_cursor_image_reply) == 16 );
 C_ASSERT( offsetof(struct set_cursor_request, flags) == 12 );
 C_ASSERT( offsetof(struct set_cursor_request, handle) == 16 );
 C_ASSERT( offsetof(struct set_cursor_request, show_count) == 20 );
@@ -2317,9 +2366,11 @@ C_ASSERT( offsetof(struct get_inproc_sync_fd_request, handle) == 12 );
 C_ASSERT( sizeof(struct get_inproc_sync_fd_request) == 16 );
 C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, type) == 8 );
 C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, access) == 12 );
-C_ASSERT( sizeof(struct get_inproc_sync_fd_reply) == 16 );
+C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, fsync_shm_idx) == 16 );
+C_ASSERT( sizeof(struct get_inproc_sync_fd_reply) == 24 );
 C_ASSERT( sizeof(struct get_inproc_alert_fd_request) == 16 );
 C_ASSERT( offsetof(struct get_inproc_alert_fd_reply, handle) == 8 );
+C_ASSERT( offsetof(struct get_inproc_alert_fd_reply, fsync_shm_idx) == 12 );
 C_ASSERT( sizeof(struct get_inproc_alert_fd_reply) == 16 );
 C_ASSERT( offsetof(struct d3dkmt_object_create_request, type) == 12 );
 C_ASSERT( offsetof(struct d3dkmt_object_create_request, fd) == 16 );
@@ -2374,3 +2425,6 @@ C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, key_value) == 20 );
 C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, fence_value) == 24 );
 C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, runtime_size) == 32 );
 C_ASSERT( sizeof(struct d3dkmt_mutex_release_request) == 40 );
+C_ASSERT( offsetof(struct fsync_free_shm_idx_request, shm_idx) == 12 );
+C_ASSERT( sizeof(struct fsync_free_shm_idx_request) == 16 );
+C_ASSERT( sizeof(struct fsync_free_shm_idx_reply) == 8 );

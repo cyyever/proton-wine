@@ -4086,6 +4086,22 @@ struct handle_info
 @END
 
 
+/* Publish the serialized image of a cursor owned by the current process */
+@REQ(set_cursor_image)
+    user_handle_t  handle;        /* cursor handle */
+    VARARG(data,bytes);           /* serialized cursor image */
+@END
+
+
+/* Retrieve the serialized image of a cursor owned by any process */
+@REQ(get_cursor_image)
+    user_handle_t  handle;        /* cursor handle */
+@REPLY
+    data_size_t    total;         /* total size of the serialized image */
+    VARARG(data,bytes);           /* serialized cursor image */
+@END
+
+
 /* Set/get the current cursor */
 @REQ(set_cursor)
     unsigned int   flags;         /* flags for fields to set (see below) */
