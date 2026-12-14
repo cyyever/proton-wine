@@ -637,41 +637,188 @@ static const char * const CRYPT_knownLocations[] = {
  "/etc/security/cacerts",  /* Android */
 };
 
+#ifdef __APPLE__
+struct osx_root_cert_cache_header
+{
+    uint32_t magic;
+    uint32_t count;
+    int64_t  stamp[4];
+};
+
+#define OSX_ROOT_CERT_CACHE_MAGIC 0x464c4331u /* 'FLC1' */
+
+static int64_t stat_mtime_stamp(const char *path)
+{
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return 0;
+    return ((int64_t)st.st_mtimespec.tv_sec << 20) ^ (int64_t)st.st_size ^ (int64_t)st.st_mtimespec.tv_nsec;
+}
+
+static void compute_osx_keychain_stamps(int64_t stamp[4])
+{
+    const char *home = getenv("HOME");
+    char user_kc[512];
+
+    stamp[0] = stat_mtime_stamp("/System/Library/Keychains/SystemRootCertificates.keychain");
+    stamp[1] = stat_mtime_stamp("/Library/Keychains/System.keychain");
+    stamp[2] = stat_mtime_stamp("/Library/Security/Trust Settings/Admin.plist");
+    if (home && snprintf(user_kc, sizeof(user_kc), "%s/Library/Keychains/login.keychain-db", home) < (int)sizeof(user_kc))
+        stamp[3] = stat_mtime_stamp(user_kc);
+    else
+        stamp[3] = 0;
+}
+
+static BOOL read_exact(int fd, void *buf, size_t len)
+{
+    BYTE *p = buf;
+    while (len)
+    {
+        ssize_t r = read(fd, p, len);
+        if (r <= 0) return FALSE;
+        p += r;
+        len -= (size_t)r;
+    }
+    return TRUE;
+}
+
+static BOOL write_exact(int fd, const void *buf, size_t len)
+{
+    const BYTE *p = buf;
+    while (len)
+    {
+        ssize_t w = write(fd, p, len);
+        if (w <= 0) return FALSE;
+        p += w;
+        len -= (size_t)w;
+    }
+    return TRUE;
+}
+
+static BOOL load_osx_root_certs_cache(const char *cache_path, const int64_t stamp[4])
+{
+    struct osx_root_cert_cache_header hdr;
+    struct stat st;
+    int fd;
+    uint32_t i;
+
+    fd = open(cache_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return FALSE;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+        !read_exact(fd, &hdr, sizeof(hdr)) ||
+        hdr.magic != OSX_ROOT_CERT_CACHE_MAGIC ||
+        hdr.count == 0 || hdr.count > 4096 ||
+        memcmp(hdr.stamp, stamp, sizeof(hdr.stamp)) != 0)
+    {
+        close(fd);
+        return FALSE;
+    }
+
+    for (i = 0; i < hdr.count; i++)
+    {
+        uint32_t len = 0;
+        BYTE *data;
+        if (!read_exact(fd, &len, sizeof(len)) || len == 0 || len > 65536)
+        {
+            close(fd);
+            return FALSE;
+        }
+        if (!(data = add_cert(len)) || !read_exact(fd, data, len))
+        {
+            close(fd);
+            return FALSE;
+        }
+    }
+    close(fd);
+    return TRUE;
+}
+
+static void save_osx_root_certs_cache(const char *cache_path, const int64_t stamp[4])
+{
+    struct osx_root_cert_cache_header hdr;
+    struct root_cert *cert;
+    char tmp_path[128];
+    int fd;
+
+    hdr.magic = OSX_ROOT_CERT_CACHE_MAGIC;
+    hdr.count = 0;
+    memcpy(hdr.stamp, stamp, sizeof(hdr.stamp));
+    LIST_FOR_EACH_ENTRY(cert, &root_cert_list, struct root_cert, entry)
+        hdr.count++;
+    if (!hdr.count) return;
+
+    snprintf(tmp_path, sizeof(tmp_path), "%s.%d.tmp", cache_path, (int)getpid());
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+
+    if (!write_exact(fd, &hdr, sizeof(hdr))) goto fail;
+    LIST_FOR_EACH_ENTRY(cert, &root_cert_list, struct root_cert, entry)
+    {
+        uint32_t len = (uint32_t)cert->size;
+        if (!write_exact(fd, &len, sizeof(len)) || !write_exact(fd, cert->data, len))
+            goto fail;
+    }
+    close(fd);
+    if (rename(tmp_path, cache_path) != 0) unlink(tmp_path);
+    return;
+
+fail:
+    close(fd);
+    unlink(tmp_path);
+}
+#endif
+
 static void load_root_certs(void)
 {
     const char *additional_dir;
     unsigned int i;
 
 #ifdef __APPLE__
-    const SecTrustSettingsDomain domains[] = {
-        kSecTrustSettingsDomainSystem,
-        kSecTrustSettingsDomainAdmin,
-        kSecTrustSettingsDomainUser
-    };
-    OSStatus status;
-    CFArrayRef certs;
-    DWORD domain;
+    char cache_path[96];
+    int64_t stamp[4];
 
-    for (domain = 0; domain < ARRAY_SIZE(domains); domain++)
+    snprintf(cache_path, sizeof(cache_path), "/tmp/flagon-root-certs-%u.bin", (unsigned int)getuid());
+    compute_osx_keychain_stamps(stamp);
+    if (!load_osx_root_certs_cache(cache_path, stamp))
     {
-        status = SecTrustSettingsCopyCertificates(domains[domain], &certs);
-        if (status == noErr)
+        const SecTrustSettingsDomain domains[] = {
+            kSecTrustSettingsDomainSystem,
+            kSecTrustSettingsDomainAdmin,
+            kSecTrustSettingsDomainUser
+        };
+        OSStatus status;
+        CFArrayRef certs;
+        DWORD domain;
+
+        /* Clear any partial entries from a corrupt cache read before reloading. */
+        while (!list_empty(&root_cert_list))
         {
-            for (i = 0; i < CFArrayGetCount(certs); i++)
-            {
-                SecCertificateRef cert = (SecCertificateRef)CFArrayGetValueAtIndex(certs, i);
-                CFDataRef certData;
-                if ((status = SecItemExport(cert, kSecFormatX509Cert, 0, NULL, &certData)) == noErr)
-                {
-                    BYTE *data = add_cert( CFDataGetLength(certData) );
-                    if (data) memcpy( data, CFDataGetBytePtr(certData), CFDataGetLength(certData) );
-                    CFRelease(certData);
-                }
-                else
-                    WARN("could not export certificate %u to X509 format: 0x%08x\n", i, (unsigned int)status);
-            }
-            CFRelease(certs);
+            struct root_cert *c = LIST_ENTRY(list_head(&root_cert_list), struct root_cert, entry);
+            list_remove(&c->entry);
+            free(c);
         }
+
+        for (domain = 0; domain < ARRAY_SIZE(domains); domain++)
+        {
+            status = SecTrustSettingsCopyCertificates(domains[domain], &certs);
+            if (status == noErr)
+            {
+                for (i = 0; i < CFArrayGetCount(certs); i++)
+                {
+                    SecCertificateRef cert = (SecCertificateRef)CFArrayGetValueAtIndex(certs, i);
+                    CFDataRef certData = SecCertificateCopyData(cert);
+                    if (certData)
+                    {
+                        BYTE *data = add_cert( CFDataGetLength(certData) );
+                        if (data) memcpy( data, CFDataGetBytePtr(certData), CFDataGetLength(certData) );
+                        CFRelease(certData);
+                    }
+                    else
+                        WARN("could not copy certificate %u DER data\n", i);
+                }
+                CFRelease(certs);
+            }
+        }
+        save_osx_root_certs_cache(cache_path, stamp);
     }
 #endif
 
