@@ -78,6 +78,8 @@ enum {
     int         cursorFrame;
     NSTimer*    cursorTimer;
     NSCursor*   cursor;
+    NSMutableDictionary* cursorObjectCache;
+    BOOL        cursorObjectCacheRetina;
     BOOL        cursorIsCurrent;
     BOOL        cursorHidden;
     BOOL        clientWantsCursorHidden;

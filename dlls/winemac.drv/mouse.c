@@ -35,6 +35,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 
 static pthread_mutex_t cursor_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 static CFMutableDictionaryRef cursor_cache;
+static CFTypeRef last_dispatched_cursor;
+static BOOL last_dispatched_valid;
 
 
 struct system_cursors
@@ -649,7 +651,15 @@ void macdrv_DestroyCursorIcon(HCURSOR cursor)
 
     pthread_mutex_lock(&cursor_cache_mutex);
     if (cursor_cache)
+    {
+        CFTypeRef cached_cursor = CFDictionaryGetValue(cursor_cache, cursor);
+        if (last_dispatched_valid && cached_cursor && cached_cursor == last_dispatched_cursor)
+        {
+            last_dispatched_cursor = NULL;
+            last_dispatched_valid = FALSE;
+        }
         CFDictionaryRemoveValue(cursor_cache, cursor);
+    }
     pthread_mutex_unlock(&cursor_cache_mutex);
 }
 
@@ -751,7 +761,20 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
 
     TRACE("%p %p\n", hwnd, cursor);
 
-    if (cursor)
+    if (!cursor)
+    {
+        pthread_mutex_lock(&cursor_cache_mutex);
+        if (last_dispatched_valid && last_dispatched_cursor == NULL)
+        {
+            pthread_mutex_unlock(&cursor_cache_mutex);
+            return;
+        }
+        last_dispatched_cursor = NULL;
+        last_dispatched_valid = TRUE;
+        pthread_mutex_unlock(&cursor_cache_mutex);
+        goto done;
+    }
+
     {
         ICONINFOEXW info;
 
@@ -761,6 +784,13 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
             CFTypeRef cached_cursor = CFDictionaryGetValue(cursor_cache, cursor);
             if (cached_cursor)
             {
+                if (last_dispatched_valid && last_dispatched_cursor == cached_cursor)
+                {
+                    pthread_mutex_unlock(&cursor_cache_mutex);
+                    return;
+                }
+                last_dispatched_cursor = cached_cursor;
+                last_dispatched_valid = TRUE;
                 if (CFGetTypeID(cached_cursor) == CFStringGetTypeID())
                     cursor_name = CFRetain(cached_cursor);
                 else
@@ -776,6 +806,10 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
         {
             /* Keep the cursor visible rather than retaining a hidden one. */
             WARN("GetIconInfoExW failed, using arrow cursor\n");
+            pthread_mutex_lock(&cursor_cache_mutex);
+            last_dispatched_cursor = NULL;
+            last_dispatched_valid = FALSE;
+            pthread_mutex_unlock(&cursor_cache_mutex);
             cursor_name = CFRetain(CFSTR("arrowCursor"));
             goto done;
         }
@@ -816,16 +850,24 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
 
         if (cursor_name || cursor_frames)
         {
+            CFTypeRef value = cursor_name ? (CFTypeRef)cursor_name : (CFTypeRef)cursor_frames;
             pthread_mutex_lock(&cursor_cache_mutex);
             if (!cursor_cache)
                 cursor_cache = CFDictionaryCreateMutable(NULL, 0, NULL,
                                                          &kCFTypeDictionaryValueCallBacks);
-            CFDictionarySetValue(cursor_cache, cursor,
-                                 cursor_name ? (CFTypeRef)cursor_name : (CFTypeRef)cursor_frames);
+            CFDictionarySetValue(cursor_cache, cursor, value);
+            last_dispatched_cursor = value;
+            last_dispatched_valid = TRUE;
             pthread_mutex_unlock(&cursor_cache_mutex);
         }
         else
+        {
+            pthread_mutex_lock(&cursor_cache_mutex);
+            last_dispatched_cursor = NULL;
+            last_dispatched_valid = FALSE;
+            pthread_mutex_unlock(&cursor_cache_mutex);
             cursor_name = CFRetain(CFSTR("arrowCursor"));
+        }
     }
 
 done:

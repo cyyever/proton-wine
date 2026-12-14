@@ -202,6 +202,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
     - (void) dealloc
     {
         [windowsBeingDragged release];
+        [cursorObjectCache release];
         [cursor release];
         [screenFrameCGRects release];
         [applicationIcon release];
@@ -1052,16 +1053,34 @@ static inline void invalidate_using_input_method_cache(void)
     {
         NSDictionary* frame = cursorFrames[cursorFrame];
         CGImageRef cgimage = (CGImageRef)frame[@"image"];
-        CGSize size = CGSizeMake(CGImageGetWidth(cgimage), CGImageGetHeight(cgimage));
-        NSImage* image = [[NSImage alloc] initWithCGImage:cgimage size:NSSizeFromCGSize(cgsize_mac_from_win(size))];
-        CFDictionaryRef hotSpotDict = (CFDictionaryRef)frame[@"hotSpot"];
-        CGPoint hotSpot;
+        BOOL currentRetina = retina_on ? YES : NO;
+        NSValue* key = [NSValue valueWithPointer:cgimage];
+        NSCursor* cachedCursor;
 
-        if (!CGPointMakeWithDictionaryRepresentation(hotSpotDict, &hotSpot))
-            hotSpot = CGPointZero;
-        hotSpot = cgpoint_mac_from_win(hotSpot);
-        self.cursor = [[[NSCursor alloc] initWithImage:image hotSpot:NSPointFromCGPoint(hotSpot)] autorelease];
-        [image release];
+        if (!cursorObjectCache || cursorObjectCacheRetina != currentRetina || [cursorObjectCache count] >= 64)
+        {
+            [cursorObjectCache release];
+            cursorObjectCache = [[NSMutableDictionary alloc] initWithCapacity:16];
+            cursorObjectCacheRetina = currentRetina;
+        }
+
+        cachedCursor = cursorObjectCache[key];
+        if (!cachedCursor)
+        {
+            CGSize size = CGSizeMake(CGImageGetWidth(cgimage), CGImageGetHeight(cgimage));
+            NSImage* image = [[NSImage alloc] initWithCGImage:cgimage size:NSSizeFromCGSize(cgsize_mac_from_win(size))];
+            CFDictionaryRef hotSpotDict = (CFDictionaryRef)frame[@"hotSpot"];
+            CGPoint hotSpot;
+
+            if (!CGPointMakeWithDictionaryRepresentation(hotSpotDict, &hotSpot))
+                hotSpot = CGPointZero;
+            hotSpot = cgpoint_mac_from_win(hotSpot);
+            cachedCursor = [[[NSCursor alloc] initWithImage:image hotSpot:NSPointFromCGPoint(hotSpot)] autorelease];
+            [image release];
+            if (cachedCursor)
+                cursorObjectCache[key] = cachedCursor;
+        }
+        self.cursor = cachedCursor;
         [self unhideCursor];
     }
 
