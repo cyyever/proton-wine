@@ -53,6 +53,7 @@ enum {
 }
 
     - (void) postEvent:(macdrv_event*)inEvent;
+    - (void) postMouseMovedForWindow:(WineWindow*)window type:(int)type x:(int)x y:(int)y drag:(BOOL)drag timeMs:(unsigned long)timeMs;
     - (void) discardEventsMatchingMask:(macdrv_event_mask)mask forWindow:(NSWindow*)window;
     - (void) discardEventsPassingTest:(BOOL (^)(macdrv_event* event))block;
 
