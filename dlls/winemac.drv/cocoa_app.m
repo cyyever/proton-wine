@@ -644,7 +644,7 @@ static inline void invalidate_using_input_method_cache(void)
         NSUInteger nextFloatingIndex = 0;
         __block NSInteger maxLevel = NSIntegerMin;
         __block NSInteger maxNonfloatingLevel = NSNormalWindowLevel;
-        /* Windows with WS_EX_TOPMOST should have a window level higher than the macOS dock */
+        /* Raise active WS_EX_TOPMOST windows above the macOS Dock. */
         __block NSInteger minFloatingLevel = kCGDockWindowLevel + 1;
         __block WineWindow* prev = nil;
         WineWindow* window;
@@ -680,7 +680,9 @@ static inline void invalidate_using_input_method_cache(void)
             NSInteger origLevel = [window level];
             NSInteger newLevel = [window minimumLevelForActive:active];
 
-            if (window.floating)
+            /* On deactivation respect minimumLevelForActive: and its
+             * WindowsFloatWhenInactive policy, including normal-level fullscreen. */
+            if (window.floating && active)
             {
                 if (minFloatingLevel <= maxNonfloatingLevel)
                     minFloatingLevel = maxNonfloatingLevel + 1;
