@@ -254,6 +254,56 @@ static const OSType WineHotKeySignature = 'Wine';
         [event release];
     }
 
+    - (void) postMouseMovedForWindow:(WineWindow*)window type:(int)type x:(int)x y:(int)y drag:(BOOL)drag timeMs:(unsigned long)timeMs
+    {
+        MacDrvEvent* lastEvent;
+        BOOL shouldSignal = NO;
+
+        [eventsLock lock];
+
+        if ((lastEvent = [events lastObject]) &&
+            (lastEvent->event->type == MOUSE_MOVED_RELATIVE ||
+             lastEvent->event->type == MOUSE_MOVED_ABSOLUTE) &&
+            atomic_load_explicit(&lastEvent->event->deliver, memory_order_relaxed) == INT_MAX &&
+            lastEvent->event->window == (macdrv_window)window &&
+            lastEvent->event->mouse_moved.drag == drag)
+        {
+            if (type == MOUSE_MOVED_RELATIVE)
+            {
+                lastEvent->event->mouse_moved.x += x;
+                lastEvent->event->mouse_moved.y += y;
+            }
+            else
+            {
+                lastEvent->event->type = MOUSE_MOVED_ABSOLUTE;
+                lastEvent->event->mouse_moved.x = x;
+                lastEvent->event->mouse_moved.y = y;
+            }
+            lastEvent->event->mouse_moved.time_ms = timeMs;
+
+            if (!pipeSignaled)
+            {
+                pipeSignaled = YES;
+                shouldSignal = YES;
+            }
+            [eventsLock unlock];
+
+            if (shouldSignal)
+                [self signalEventAvailable];
+            return;
+        }
+
+        [eventsLock unlock];
+
+        macdrv_event* raw = macdrv_create_event(type, window);
+        raw->mouse_moved.x = x;
+        raw->mouse_moved.y = y;
+        raw->mouse_moved.drag = drag;
+        raw->mouse_moved.time_ms = timeMs;
+        [self postEvent:raw];
+        macdrv_release_event(raw);
+    }
+
     - (MacDrvEvent*) getEventMatchingMask:(macdrv_event_mask)mask
     {
         char buf[512];

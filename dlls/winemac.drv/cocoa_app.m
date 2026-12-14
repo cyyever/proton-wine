@@ -1494,8 +1494,8 @@ static inline void invalidate_using_input_method_cache(void)
         if ([targetWindow isKindOfClass:[WineWindow class]])
         {
             CGPoint point = CGEventGetLocation([anEvent CGEvent]);
-            macdrv_event* event;
             BOOL absolute;
+            int eventType, moveX, moveY;
 
             // If we recently warped the cursor (other than in our cursor-clipping
             // event tap), discard mouse move events until we see an event which is
@@ -1567,9 +1567,9 @@ static inline void invalidate_using_input_method_cache(void)
                     [clipCursorHandler clipCursorLocation:&point];
                 point = cgpoint_win_from_mac(point);
 
-                event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, targetWindow);
-                event->mouse_moved.x = floor(point.x);
-                event->mouse_moved.y = floor(point.y);
+                eventType = MOUSE_MOVED_ABSOLUTE;
+                moveX = floor(point.x);
+                moveY = floor(point.y);
 
                 mouseMoveDeltaX = 0;
                 mouseMoveDeltaY = 0;
@@ -1583,24 +1583,25 @@ static inline void invalidate_using_input_method_cache(void)
                 mouseMoveDeltaX += [anEvent deltaX];
                 mouseMoveDeltaY += [anEvent deltaY];
 
-                event = macdrv_create_event(MOUSE_MOVED_RELATIVE, targetWindow);
-                event->mouse_moved.x = mouseMoveDeltaX * scale;
-                event->mouse_moved.y = mouseMoveDeltaY * scale;
+                eventType = MOUSE_MOVED_RELATIVE;
+                moveX = mouseMoveDeltaX * scale;
+                moveY = mouseMoveDeltaY * scale;
 
                 /* Keep the remainder after integer truncation. */
-                mouseMoveDeltaX -= event->mouse_moved.x / scale;
-                mouseMoveDeltaY -= event->mouse_moved.y / scale;
+                mouseMoveDeltaX -= moveX / scale;
+                mouseMoveDeltaY -= moveY / scale;
             }
 
-            if (event->type == MOUSE_MOVED_ABSOLUTE || event->mouse_moved.x || event->mouse_moved.y)
+            if (eventType == MOUSE_MOVED_ABSOLUTE || moveX || moveY)
             {
-                event->mouse_moved.time_ms = [self ticksForEventTime:[anEvent timestamp]];
-                event->mouse_moved.drag = drag;
-
-                [targetWindow.queue postEvent:event];
+                unsigned long timeMs = [self ticksForEventTime:[anEvent timestamp]];
+                [targetWindow.queue postMouseMovedForWindow:targetWindow
+                                                       type:eventType
+                                                          x:moveX
+                                                          y:moveY
+                                                       drag:drag
+                                                     timeMs:timeMs];
             }
-
-            macdrv_release_event(event);
 
             lastTargetWindow = targetWindow;
         }
