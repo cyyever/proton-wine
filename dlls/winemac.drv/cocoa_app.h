@@ -85,6 +85,7 @@ enum {
     BOOL        clientWantsCursorHidden;
 
     NSTimeInterval lastSetCursorPositionTime;
+    NSTimeInterval lastWindowHitTestTime;
 
     id<WineClipCursorHandler> clipCursorHandler;
 

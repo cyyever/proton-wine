@@ -116,6 +116,57 @@ static NSString* WineLocalizedString(unsigned int stringID)
 @end
 
 
+#include <stdatomic.h>
+#include <time.h>
+
+static _Atomic uint64_t g_cursor_pos_seq;
+static double           g_cursor_pos_x;
+static double           g_cursor_pos_y;
+static uint64_t         g_cursor_pos_time_ns;
+static _Atomic int      g_cursor_app_active;
+
+static void update_cached_cursor_position(CGPoint mac_point)
+{
+    uint64_t seq = atomic_load_explicit(&g_cursor_pos_seq, memory_order_relaxed);
+    atomic_store_explicit(&g_cursor_pos_seq, seq + 1, memory_order_release);
+    g_cursor_pos_x = mac_point.x;
+    g_cursor_pos_y = mac_point.y;
+    g_cursor_pos_time_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    atomic_store_explicit(&g_cursor_pos_seq, seq + 2, memory_order_release);
+}
+
+static BOOL read_cached_cursor_position(CGPoint *mac_point)
+{
+    uint64_t seq1, seq2, ts, now;
+    double x, y;
+
+    if (!atomic_load_explicit(&g_cursor_app_active, memory_order_acquire))
+        return FALSE;
+
+    for (int attempt = 0; attempt < 4; attempt++)
+    {
+        seq1 = atomic_load_explicit(&g_cursor_pos_seq, memory_order_acquire);
+        if (seq1 == 0 || (seq1 & 1))
+            continue;
+        x = g_cursor_pos_x;
+        y = g_cursor_pos_y;
+        ts = g_cursor_pos_time_ns;
+        atomic_thread_fence(memory_order_acquire);
+        seq2 = atomic_load_explicit(&g_cursor_pos_seq, memory_order_relaxed);
+        if (seq1 == seq2)
+        {
+            now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (now >= ts && (now - ts) < 50000000ULL)
+            {
+                *mac_point = CGPointMake(x, y);
+                return TRUE;
+            }
+            return FALSE;
+        }
+    }
+    return FALSE;
+}
+
 @implementation WineApplicationController
 
     @synthesize keyboardType, lastFlagsChanged;
@@ -414,6 +465,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         macdrv_event* event;
 
         [self invalidateGotFocusEvents];
+        lastWindowHitTestTime = 0;
 
         event = macdrv_create_event(WINDOW_GOT_FOCUS, window);
         event->window_got_focus.serial = windowFocusSerial;
@@ -1241,6 +1293,7 @@ static inline void invalidate_using_input_method_cache(void)
             if (ret)
             {
                 lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
+                update_cached_cursor_position(pos);
 
                 CGAssociateMouseAndMouseCursorPosition(true);
             }
@@ -1409,13 +1462,25 @@ static inline void invalidate_using_input_method_cache(void)
                cursor and post the event as being for that window. */
             CGPoint cgpoint = CGEventGetLocation([anEvent CGEvent]);
             NSPoint point = [self flippedMouseLocation:NSPointFromCGPoint(cgpoint)];
-            NSInteger windowUnderNumber;
+            NSTimeInterval now = [anEvent timestamp];
 
-            windowUnderNumber = [NSWindow windowNumberAtPoint:point
-                                  belowWindowWithWindowNumber:0];
-            targetWindow = (WineWindow*)[NSApp windowWithWindowNumber:windowUnderNumber];
-            if (!NSMouseInRect(point, [targetWindow contentRectForFrameRect:[targetWindow frame]], NO))
-                targetWindow = nil;
+            update_cached_cursor_position(cgpoint);
+
+            if ([NSApp isActive] && lastTargetWindow && [lastTargetWindow isVisible] &&
+                now >= lastWindowHitTestTime && (now - lastWindowHitTestTime) < 0.05 &&
+                NSMouseInRect(point, [lastTargetWindow contentRectForFrameRect:[lastTargetWindow frame]], NO))
+            {
+                targetWindow = lastTargetWindow;
+            }
+            else
+            {
+                NSInteger windowUnderNumber = [NSWindow windowNumberAtPoint:point
+                                              belowWindowWithWindowNumber:0];
+                targetWindow = (WineWindow*)[NSApp windowWithWindowNumber:windowUnderNumber];
+                if (!NSMouseInRect(point, [targetWindow contentRectForFrameRect:[targetWindow frame]], NO))
+                    targetWindow = nil;
+                lastWindowHitTestTime = now;
+            }
         }
 
         if ([targetWindow isKindOfClass:[WineWindow class]])
@@ -2237,6 +2302,8 @@ static inline void invalidate_using_input_method_cache(void)
         NSDictionary* modesToRealize = [latentDisplayModes autorelease];
 
         invalidate_using_input_method_cache();
+        lastWindowHitTestTime = 0;
+        atomic_store_explicit(&g_cursor_app_active, 1, memory_order_release);
 
         latentDisplayModes = [[NSMutableDictionary alloc] init];
         for (displayID in modesToRealize)
@@ -2288,6 +2355,8 @@ static inline void invalidate_using_input_method_cache(void)
         WineEventQueue* queue;
 
         [self invalidateGotFocusEvents];
+        lastWindowHitTestTime = 0;
+        atomic_store_explicit(&g_cursor_app_active, 0, memory_order_release);
 
         event = macdrv_create_event(APP_DEACTIVATED, nil);
         event->app_focus.serial = ++app_focus_serial;
@@ -2572,9 +2641,7 @@ int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef displa
  */
 void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
 {
-    SEL sel;
-
-    sel = NSSelectorFromString((NSString*)name);
+    SEL sel = name ? NSSelectorFromString((NSString*)name) : NULL;
     if (sel)
     {
         OnMainThreadAsync(^{
@@ -2612,6 +2679,13 @@ void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
  */
 int macdrv_get_cursor_position(CGPoint *pos)
 {
+    CGPoint cached;
+    if (read_cached_cursor_position(&cached))
+    {
+        *pos = cgpoint_win_from_mac(cached);
+        return TRUE;
+    }
+
     CGEventRef event = CGEventCreate(NULL);
     if (event)
     {
