@@ -34,6 +34,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,23 +100,27 @@ struct coreaudio_stream
     EDataFlow flow;
     DWORD flags;
     AUDCLNT_SHAREMODE share;
-    HANDLE event;
+    _Atomic HANDLE event;
 
-    BOOL playing, unit_started;
+    _Atomic BOOL playing, unit_started;
     _Atomic BOOL please_quit;
-    BOOL follow_default, invalidated, alive_listener_added;
+    BOOL follow_default, alive_listener_added;
+    _Atomic BOOL invalidated;
     struct coreaudio_stream *alive_next;
     semaphore_t cb_sem;
-    BOOL cb_sem_valid, cb_pending;
-    UINT32 cb_frames_accum;
+    BOOL cb_sem_valid;
+    _Atomic BOOL cb_pending;
+    _Atomic UINT32 cb_frames_accum;
     enum ca_sample_format sample_fmt;
-    float *channel_volumes;
-    bool volume_unity, volume_muted;
-    BOOL hw_volume_active, underrun_fade_in;
+    _Atomic float *channel_volumes;
+    _Atomic bool volume_unity, volume_muted;
+    _Atomic BOOL hw_volume_active;
+    BOOL underrun_fade_in;
     REFERENCE_TIME period;
     UINT32 period_frames;
     UINT32 bufsize_frames, resamp_bufsize_frames;
     UINT32 lcl_offs_frames, held_frames, wri_offs_frames, tmp_buffer_frames;
+    _Atomic UINT64 render_read_frames, render_write_frames;
     UINT32 cap_bufsize_frames, cap_offs_frames, cap_held_frames;
     UINT32 wrap_bufsize_frames;
     UINT64 written_frames;
@@ -767,11 +772,10 @@ static OSStatus ca_device_alive_cb(AudioObjectID obj, UInt32,
             bool wake = false;
             semaphore_t cb_sem = MACH_PORT_NULL;
             os_unfair_lock_lock(&found->lock);
-            found->invalidated = TRUE;
-            found->playing = FALSE;
-            if (found->cb_sem_valid && !found->cb_pending)
+            atomic_store_explicit(&found->invalidated, TRUE, memory_order_release);
+            atomic_store_explicit(&found->playing, FALSE, memory_order_release);
+            if (found->cb_sem_valid && !atomic_exchange_explicit(&found->cb_pending, TRUE, memory_order_acq_rel))
             {
-                found->cb_pending = TRUE;
                 cb_sem = found->cb_sem;
                 wake = true;
             }
@@ -790,37 +794,55 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
         AudioBufferList *data)
 {
     struct coreaudio_stream *stream = user;
-    UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, lcl_offs_bytes;
+    UINT32 to_copy_bytes = 0, to_copy_frames = 0;
     BOOL wake_event = FALSE;
 
-    os_unfair_lock_lock(&stream->lock);
+    /* Lock-free SPSC consumer on CoreAudio's RT IOProc thread (PRI 97R):
+     * never takes os_unfair_lock or any blocking primitive. */
+    if(atomic_load_explicit(&stream->playing, memory_order_acquire) &&
+       !atomic_load_explicit(&stream->invalidated, memory_order_acquire)){
+        UINT64 r = atomic_load_explicit(&stream->render_read_frames, memory_order_relaxed);
+        UINT64 w = atomic_load_explicit(&stream->render_write_frames, memory_order_acquire);
+        UINT32 held = (w >= r) ? (UINT32)(w - r) : 0;
+        UINT32 lcl_offs = (UINT32)(r % stream->bufsize_frames);
+        UINT32 lcl_offs_bytes = lcl_offs * stream->fmt->nBlockAlign;
+        UINT32 chunk_bytes = (stream->bufsize_frames - lcl_offs) * stream->fmt->nBlockAlign;
 
-    if(stream->playing && !stream->invalidated){
-        lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
-        to_copy_frames = min(nframes, stream->held_frames);
+        to_copy_frames = min(nframes, held);
         to_copy_bytes = to_copy_frames * stream->fmt->nBlockAlign;
-
-        chunk_bytes = (stream->bufsize_frames - stream->lcl_offs_frames) * stream->fmt->nBlockAlign;
 
         if(to_copy_bytes > chunk_bytes){
             memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, chunk_bytes);
             memcpy(((BYTE *)data->mBuffers[0].mData) + chunk_bytes, stream->local_buffer, to_copy_bytes - chunk_bytes);
-        }else
+        }else if(to_copy_bytes){
             memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, to_copy_bytes);
+        }
+
+        /* Publish consumed frames immediately so the producer can reclaim ring space. */
+        if(to_copy_frames)
+            atomic_store_explicit(&stream->render_read_frames, r + to_copy_frames, memory_order_release);
 
         if(to_copy_frames){
-            if(stream->volume_muted){
+            bool muted = atomic_load_explicit(&stream->volume_muted, memory_order_acquire);
+            bool unity = atomic_load_explicit(&stream->volume_unity, memory_order_acquire);
+            BOOL hw_vol = atomic_load_explicit(&stream->hw_volume_active, memory_order_acquire);
+            if(muted){
                 silence_buffer(stream, data->mBuffers[0].mData, to_copy_frames);
-            }else if(!stream->volume_unity && !stream->hw_volume_active){
-                if(stream->sample_fmt == CA_FMT_FLOAT32){
-                    float *buf = (float *)data->mBuffers[0].mData;
-                    UINT32 nch = stream->fmt->nChannels, ch;
+            }else if(!unity && !hw_vol){
+                UINT32 nch = stream->fmt->nChannels, ch;
+                float stack_gains[32];
+                if(nch <= ARRAY_SIZE(stack_gains)){
                     for(ch = 0; ch < nch; ++ch)
-                        vDSP_vsmul(buf + ch, (vDSP_Stride)nch, &stream->channel_volumes[ch],
-                                   buf + ch, (vDSP_Stride)nch, (vDSP_Length)to_copy_frames);
-                }else{
-                    ca_scale_pcm_frames(data->mBuffers[0].mData, to_copy_frames,
-                            stream->fmt->nChannels, stream->sample_fmt, stream->channel_volumes);
+                        stack_gains[ch] = atomic_load_explicit(&stream->channel_volumes[ch], memory_order_relaxed);
+                    if(stream->sample_fmt == CA_FMT_FLOAT32){
+                        float *buf = (float *)data->mBuffers[0].mData;
+                        for(ch = 0; ch < nch; ++ch)
+                            vDSP_vsmul(buf + ch, (vDSP_Stride)nch, &stack_gains[ch],
+                                       buf + ch, (vDSP_Stride)nch, (vDSP_Length)to_copy_frames);
+                    }else{
+                        ca_scale_pcm_frames(data->mBuffers[0].mData, to_copy_frames,
+                                nch, stream->sample_fmt, stack_gains);
+                    }
                 }
             }
 
@@ -842,31 +864,25 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
             stream->underrun_fade_in = TRUE;
         }
 
-        stream->lcl_offs_frames += to_copy_frames;
-        stream->lcl_offs_frames %= stream->bufsize_frames;
-        stream->held_frames -= to_copy_frames;
-
-        if(stream->cb_sem_valid && stream->event && stream->period_frames){
-            /* Track every consumed HAL frame without dropping remainder when
-             * HAL nframes > period_frames (e.g. 512 vs 480, or 1024 on Bluetooth).
-             * unix_timer_loop consumes period_frames per emitted event wakeup,
-             * and unix_release_render_buffer re-triggers cb_sem when another
-             * full period is still owed. */
-            stream->cb_frames_accum += nframes;
-            if(stream->cb_frames_accum > stream->bufsize_frames)
-                stream->cb_frames_accum = stream->bufsize_frames;
-            if(stream->cb_frames_accum >= stream->period_frames && !stream->cb_pending){
-                stream->cb_pending = TRUE;
-                wake_event = TRUE;
+        if(stream->cb_sem_valid && atomic_load_explicit(&stream->event, memory_order_acquire) && stream->period_frames){
+            UINT32 cur = atomic_fetch_add_explicit(&stream->cb_frames_accum, nframes, memory_order_acq_rel) + nframes;
+            if(cur > stream->bufsize_frames){
+                UINT32 expected = cur;
+                while(expected > stream->bufsize_frames &&
+                      !atomic_compare_exchange_weak_explicit(&stream->cb_frames_accum, &expected,
+                                                             stream->bufsize_frames,
+                                                             memory_order_acq_rel, memory_order_relaxed))
+                    ;
+                cur = stream->bufsize_frames;
             }
+            if(cur >= stream->period_frames &&
+               !atomic_exchange_explicit(&stream->cb_pending, TRUE, memory_order_acq_rel))
+                wake_event = TRUE;
         }
-    }else
-        to_copy_bytes = to_copy_frames = 0;
+    }
 
     if(nframes > to_copy_frames)
         silence_buffer(stream, ((BYTE *)data->mBuffers[0].mData) + to_copy_bytes, nframes - to_copy_frames);
-
-    os_unfair_lock_unlock(&stream->lock);
 
     /* Non-blocking RT-safe Mach signal to unix_timer_loop (Wine thread). */
     if(wake_event)
@@ -1221,14 +1237,16 @@ static NTSTATUS unix_create_stream(void *args)
     stream->sample_fmt = ca_sample_format_from_wave(stream->fmt);
     {
         size_t vol_bytes = 0;
-        if(ckd_mul(&vol_bytes, (size_t)stream->fmt->nChannels, sizeof(float)) ||
+        if(ckd_mul(&vol_bytes, (size_t)stream->fmt->nChannels, sizeof(_Atomic float)) ||
            !(stream->channel_volumes = malloc(vol_bytes))){
             params->result = E_OUTOFMEMORY;
             goto end;
         }
+        for(UINT32 ch = 0; ch < stream->fmt->nChannels; ++ch)
+            atomic_init(&stream->channel_volumes[ch], 1.0f);
+        atomic_init(&stream->volume_unity, true);
+        atomic_init(&stream->volume_muted, false);
     }
-    ca_compute_channel_gains(stream->fmt->nChannels, 1.0f, nullptr, nullptr,
-            stream->channel_volumes, &stream->volume_unity, &stream->volume_muted);
 
     stream->period = params->period;
     stream->period_frames = muldiv(params->period, stream->fmt->nSamplesPerSec, 10000000);
@@ -1984,7 +2002,12 @@ static NTSTATUS unix_get_latency(void *args)
 
 static UINT32 get_current_padding_nolock(struct coreaudio_stream *stream)
 {
-    if(stream->flow == eCapture) capture_resample(stream);
+    if(stream->flow == eRender){
+        UINT64 w = atomic_load_explicit(&stream->render_write_frames, memory_order_relaxed);
+        UINT64 r = atomic_load_explicit(&stream->render_read_frames, memory_order_acquire);
+        return (w >= r) ? (UINT32)(w - r) : 0;
+    }
+    capture_resample(stream);
     return stream->held_frames;
 }
 
@@ -2107,16 +2130,19 @@ static NTSTATUS unix_reset(void *args)
     else if(stream->getbuf_last)
         params->result = AUDCLNT_E_BUFFER_OPERATION_PENDING;
     else{
-        if(stream->flow == eRender)
+        if(stream->flow == eRender){
             stream->written_frames = 0;
-        else
+            atomic_store_explicit(&stream->render_read_frames, 0, memory_order_release);
+            atomic_store_explicit(&stream->render_write_frames, 0, memory_order_release);
+        }else
             stream->written_frames += stream->held_frames;
         stream->held_frames = 0;
         stream->lcl_offs_frames = 0;
         stream->wri_offs_frames = 0;
         stream->cap_offs_frames = 0;
         stream->cap_held_frames = 0;
-        stream->cb_frames_accum = 0;
+        atomic_store_explicit(&stream->cb_frames_accum, 0, memory_order_release);
+        atomic_store_explicit(&stream->cb_pending, FALSE, memory_order_release);
         stream->underrun_fade_in = FALSE;
         params->result = S_OK;
     }
@@ -2176,21 +2202,29 @@ static NTSTATUS unix_timer_loop(void *args)
             if(stream->please_quit) break;
 
             os_unfair_lock_lock(&stream->lock);
-            stream->cb_pending = FALSE;
-            if(stream->event){
-                if(stream->playing){
+            atomic_store_explicit(&stream->cb_pending, FALSE, memory_order_release);
+            if(atomic_load_explicit(&stream->event, memory_order_acquire)){
+                if(atomic_load_explicit(&stream->playing, memory_order_acquire)){
                     if(kr == KERN_SUCCESS){
-                        if(stream->flow == eRender && stream->period_frames &&
-                           stream->cb_frames_accum >= stream->period_frames)
-                            stream->cb_frames_accum -= stream->period_frames;
+                        if(stream->flow == eRender && stream->period_frames){
+                            UINT32 cur = atomic_load_explicit(&stream->cb_frames_accum, memory_order_acquire);
+                            while(cur >= stream->period_frames &&
+                                  !atomic_compare_exchange_weak_explicit(&stream->cb_frames_accum, &cur,
+                                                                         cur - stream->period_frames,
+                                                                         memory_order_acq_rel, memory_order_relaxed))
+                                ;
+                        }
                         should_signal = TRUE;
-                    }else if(kr == KERN_OPERATION_TIMED_OUT || stream->invalidated){
+                    }else if(kr == KERN_OPERATION_TIMED_OUT ||
+                             atomic_load_explicit(&stream->invalidated, memory_order_acquire)){
                         should_signal = TRUE;
                     }
-                    if(kr == KERN_OPERATION_TIMED_OUT && !stream->invalidated)
+                    if(kr == KERN_OPERATION_TIMED_OUT &&
+                       !atomic_load_explicit(&stream->invalidated, memory_order_acquire))
                         check_unit = TRUE;
                 }else{
-                    if(kr == KERN_OPERATION_TIMED_OUT || stream->invalidated)
+                    if(kr == KERN_OPERATION_TIMED_OUT ||
+                       atomic_load_explicit(&stream->invalidated, memory_order_acquire))
                         should_signal = TRUE;
                 }
             }
@@ -2354,18 +2388,25 @@ static NTSTATUS unix_release_render_buffer(void *args)
 
         stream->wri_offs_frames += params->written_frames;
         stream->wri_offs_frames %= stream->bufsize_frames;
-        stream->held_frames += params->written_frames;
         stream->written_frames += params->written_frames;
         stream->getbuf_last = 0;
+
+        UINT64 new_w = atomic_load_explicit(&stream->render_write_frames, memory_order_relaxed) + params->written_frames;
+        atomic_store_explicit(&stream->render_write_frames, new_w, memory_order_release);
 
         /* If HAL consumed more than one period (e.g. 512 vs 480 accumulated or
          * 1024-frame Bluetooth buffer), immediately schedule the next event wakeup
          * now that this period has been written (avoiding auto-reset coalescing). */
-        if(stream->playing && stream->cb_sem_valid && stream->event && stream->period_frames &&
-           stream->cb_frames_accum >= stream->period_frames && !stream->cb_pending &&
-           stream->bufsize_frames - stream->held_frames >= stream->period_frames){
-            stream->cb_pending = TRUE;
-            wake_next = TRUE;
+        if(atomic_load_explicit(&stream->playing, memory_order_acquire) &&
+           stream->cb_sem_valid && atomic_load_explicit(&stream->event, memory_order_acquire) &&
+           stream->period_frames){
+            UINT64 r = atomic_load_explicit(&stream->render_read_frames, memory_order_acquire);
+            UINT32 held = (new_w >= r) ? (UINT32)(new_w - r) : 0;
+            UINT32 accum = atomic_load_explicit(&stream->cb_frames_accum, memory_order_acquire);
+            if(accum >= stream->period_frames &&
+               stream->bufsize_frames - held >= stream->period_frames &&
+               !atomic_exchange_explicit(&stream->cb_pending, TRUE, memory_order_acq_rel))
+                wake_next = TRUE;
         }
 
         params->result = S_OK;
@@ -2510,7 +2551,9 @@ static NTSTATUS unix_get_position(void *args)
         return STATUS_SUCCESS;
     }
 
-    *params->pos = stream->written_frames - stream->held_frames;
+    *params->pos = (stream->flow == eRender)
+        ? atomic_load_explicit(&stream->render_read_frames, memory_order_acquire)
+        : (stream->written_frames - stream->held_frames);
 
     /* IAudioClock2::GetDevicePosition (params->device == TRUE) reports raw
      * hardware frames; IAudioClock::GetPosition scales by nBlockAlign in
@@ -2695,19 +2738,32 @@ static NTSTATUS unix_set_volumes(void *args)
     os_unfair_lock_lock(&stream->lock);
     if (stream->channel_volumes && stream->fmt)
     {
-        ca_compute_channel_gains(stream->fmt->nChannels, params->master_volume,
-                params->session_volumes, params->volumes,
-                stream->channel_volumes, &stream->volume_unity, &stream->volume_muted);
-        if (stream->flow == eRender &&
-            ca_gains_uniform(stream->fmt->nChannels, stream->channel_volumes, &hw_gain) &&
-            hw_gain <= 1.0f)
+        UINT32 nch = stream->fmt->nChannels;
+        float stack_gains[32];
+        float *tmp_gains = nch <= ARRAY_SIZE(stack_gains) ? stack_gains : malloc(nch * sizeof(float));
+        bool unity = true, muted = false;
+        if (tmp_gains)
         {
-            use_hw_vol = TRUE;
-        }
-        else
-        {
-            hw_gain = 1.0f;
-            stream->hw_volume_active = FALSE;
+            ca_compute_channel_gains(nch, params->master_volume,
+                    params->session_volumes, params->volumes,
+                    tmp_gains, &unity, &muted);
+            for (UINT32 ch = 0; ch < nch; ++ch)
+                atomic_store_explicit(&stream->channel_volumes[ch], tmp_gains[ch], memory_order_relaxed);
+            atomic_store_explicit(&stream->volume_unity, unity, memory_order_release);
+            atomic_store_explicit(&stream->volume_muted, muted, memory_order_release);
+            if (stream->flow == eRender &&
+                ca_gains_uniform(nch, tmp_gains, &hw_gain) &&
+                hw_gain <= 1.0f)
+            {
+                use_hw_vol = TRUE;
+            }
+            else
+            {
+                hw_gain = 1.0f;
+                atomic_store_explicit(&stream->hw_volume_active, FALSE, memory_order_release);
+            }
+            if (tmp_gains != stack_gains)
+                free(tmp_gains);
         }
     }
     os_unfair_lock_unlock(&stream->lock);
