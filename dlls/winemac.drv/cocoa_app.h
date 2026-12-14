@@ -86,6 +86,7 @@ enum {
 
     NSTimeInterval lastSetCursorPositionTime;
     NSTimeInterval lastWindowHitTestTime;
+    BOOL        lastMoveInsideSafeContent;
 
     id<WineClipCursorHandler> clipCursorHandler;
 
