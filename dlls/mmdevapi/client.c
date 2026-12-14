@@ -985,17 +985,17 @@ static HRESULT WINAPI client_Start(IAudioClient3 *iface)
         return AUDCLNT_E_NOT_INITIALIZED;
     }
 
-    params.stream = This->stream;
-    wine_unix_call(start, &params);
-
-    if (SUCCEEDED(params.result) && !This->timer_thread) {
+    if (!This->timer_thread) {
         if ((This->timer_thread = CreateThread(NULL, 0, timer_loop_func, This, 0, NULL)))
             SetThreadPriority(This->timer_thread, THREAD_PRIORITY_TIME_CRITICAL);
         else {
-            IAudioClient3_Stop(&This->IAudioClient3_iface);
-            params.result = E_FAIL;
+            sessions_unlock();
+            return E_FAIL;
         }
     }
+
+    params.stream = This->stream;
+    wine_unix_call(start, &params);
 
     sessions_unlock();
 

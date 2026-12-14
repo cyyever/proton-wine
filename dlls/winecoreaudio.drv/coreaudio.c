@@ -553,7 +553,7 @@ static void ca_promote_thread_realtime(REFERENCE_TIME period_100ns)
     if (!ca_timebase.denom || !ca_timebase.numer)
         return;
 
-    uint64_t comp_ns  = period_ns / 4;          /* 2.5 ms @ 10 ms period */
+    uint64_t comp_ns  = (period_ns * 3) / 5;    /* 6.0 ms @ 10 ms period (Rosetta 2 headroom) */
     uint64_t const_ns = (period_ns * 4) / 5;    /* 8.0 ms @ 10 ms period */
     if (comp_ns < 1'000'000ULL) comp_ns = 1'000'000ULL;
     if (const_ns <= comp_ns)    const_ns = comp_ns + 1'000'000ULL;
@@ -563,7 +563,7 @@ static void ca_promote_thread_realtime(REFERENCE_TIME period_100ns)
     pol.constraint  = (uint32_t)(((__uint128_t)const_ns  * ca_timebase.denom) / ca_timebase.numer);
     pol.preemptible = 1;
 
-    thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
                       (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
 }
 
@@ -847,18 +847,17 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
         stream->held_frames -= to_copy_frames;
 
         if(stream->cb_sem_valid && stream->event && stream->period_frames){
-            UINT32 free_frames = stream->bufsize_frames - stream->held_frames;
+            /* Track every consumed HAL frame without dropping remainder when
+             * HAL nframes > period_frames (e.g. 512 vs 480, or 1024 on Bluetooth).
+             * unix_timer_loop consumes period_frames per emitted event wakeup,
+             * and unix_release_render_buffer re-triggers cb_sem when another
+             * full period is still owed. */
             stream->cb_frames_accum += nframes;
-            if(stream->cb_frames_accum >= stream->period_frames ||
-               free_frames >= stream->period_frames){
-                if(stream->cb_frames_accum >= stream->period_frames)
-                    stream->cb_frames_accum -= stream->period_frames;
-                if(stream->cb_frames_accum > stream->period_frames * 2)
-                    stream->cb_frames_accum = stream->period_frames;
-                if(!stream->cb_pending){
-                    stream->cb_pending = TRUE;
-                    wake_event = TRUE;
-                }
+            if(stream->cb_frames_accum > stream->bufsize_frames)
+                stream->cb_frames_accum = stream->bufsize_frames;
+            if(stream->cb_frames_accum >= stream->period_frames && !stream->cb_pending){
+                stream->cb_pending = TRUE;
+                wake_event = TRUE;
             }
         }
     }else
@@ -1312,6 +1311,19 @@ static NTSTATUS unix_create_stream(void *args)
         goto end;
     }
     silence_buffer(stream, stream->local_buffer, stream->bufsize_frames);
+
+    /* Pre-allocate wraparound scratch buffer up front so unix_get_render_buffer
+     * and unix_get_capture_buffer never invoke VM syscalls under stream->lock. */
+    {
+        SIZE_T tmp_size = (SIZE_T)stream->bufsize_frames * (SIZE_T)stream->fmt->nBlockAlign;
+        if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer, zero_bits,
+                                   &tmp_size, MEM_COMMIT, PAGE_READWRITE)){
+            params->result = E_OUTOFMEMORY;
+            goto end;
+        }
+        stream->tmp_buffer_frames = stream->bufsize_frames;
+        silence_buffer(stream, stream->tmp_buffer, stream->bufsize_frames);
+    }
 
     if(stream->flow == eCapture){
         stream->cap_bufsize_frames = muldiv(params->duration, stream->dev_desc.mSampleRate, 10000000);
@@ -1838,6 +1850,7 @@ static void capture_resample(struct coreaudio_stream *stream)
         if(stream->held_frames + wanted_frames > stream->bufsize_frames){
             stream->lcl_offs_frames += buf_ptr_diff(stream->lcl_offs_frames, stream->wri_offs_frames,
                                                     stream->bufsize_frames);
+            stream->lcl_offs_frames %= stream->bufsize_frames;
             stream->held_frames = stream->bufsize_frames;
         }else
             stream->held_frames += wanted_frames;
@@ -2166,10 +2179,14 @@ static NTSTATUS unix_timer_loop(void *args)
             stream->cb_pending = FALSE;
             if(stream->event){
                 if(stream->playing){
-                    /* Signal on RT callback wakeup AND on fallback timeout so a
-                     * DefaultOutput route hiccup never stalls WASAPI forever. */
-                    if(kr == KERN_SUCCESS || kr == KERN_OPERATION_TIMED_OUT || stream->invalidated)
+                    if(kr == KERN_SUCCESS){
+                        if(stream->flow == eRender && stream->period_frames &&
+                           stream->cb_frames_accum >= stream->period_frames)
+                            stream->cb_frames_accum -= stream->period_frames;
                         should_signal = TRUE;
+                    }else if(kr == KERN_OPERATION_TIMED_OUT || stream->invalidated){
+                        should_signal = TRUE;
+                    }
                     if(kr == KERN_OPERATION_TIMED_OUT && !stream->invalidated)
                         check_unit = TRUE;
                 }else{
@@ -2291,11 +2308,13 @@ static NTSTATUS unix_get_render_buffer(void *args)
         stream->getbuf_last = params->frames;
     }
 
-    silence_buffer(stream, *params->data, params->frames);
     params->result = S_OK;
 
 end:
     os_unfair_lock_unlock(&stream->lock);
+
+    if(params->result == S_OK && params->frames)
+        silence_buffer(stream, *params->data, params->frames);
 
     return STATUS_SUCCESS;
 }
@@ -2305,6 +2324,7 @@ static NTSTATUS unix_release_render_buffer(void *args)
     struct release_render_buffer_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
     BYTE *buffer;
+    BOOL wake_next = FALSE;
 
     os_unfair_lock_lock(&stream->lock);
 
@@ -2338,10 +2358,23 @@ static NTSTATUS unix_release_render_buffer(void *args)
         stream->written_frames += params->written_frames;
         stream->getbuf_last = 0;
 
+        /* If HAL consumed more than one period (e.g. 512 vs 480 accumulated or
+         * 1024-frame Bluetooth buffer), immediately schedule the next event wakeup
+         * now that this period has been written (avoiding auto-reset coalescing). */
+        if(stream->playing && stream->cb_sem_valid && stream->event && stream->period_frames &&
+           stream->cb_frames_accum >= stream->period_frames && !stream->cb_pending &&
+           stream->bufsize_frames - stream->held_frames >= stream->period_frames){
+            stream->cb_pending = TRUE;
+            wake_next = TRUE;
+        }
+
         params->result = S_OK;
     }
 
     os_unfair_lock_unlock(&stream->lock);
+
+    if(wake_next)
+        semaphore_signal(stream->cb_sem);
 
     return STATUS_SUCCESS;
 }
