@@ -44,6 +44,7 @@ enum {
 
     int             fds[2]; /* Pipe signaling when there are events queued. */
     int             kq; /* kqueue for waiting in OnMainThread(). */
+    BOOL            pipeSignaled;
 
     macdrv_event_handler event_handler;
 

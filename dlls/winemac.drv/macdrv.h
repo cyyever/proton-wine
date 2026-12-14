@@ -104,6 +104,8 @@ struct macdrv_thread_data
     macdrv_event_queue          queue;
     const macdrv_event         *current_event;
     macdrv_window               capture_window;
+    HWND                        last_zorder_hwnd;
+    unsigned long               last_zorder_time_ms;
     CFDataRef                   keyboard_layout_uchr;
     CGEventSourceKeyboardType   keyboard_type;
     bool                        iso_keyboard;

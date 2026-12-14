@@ -136,20 +136,28 @@ static void send_mouse_input(HWND hwnd, macdrv_window cocoa_window, UINT flags, 
 
     top_level_hwnd = NtUserGetAncestor(hwnd, GA_ROOT);
 
-    if ((flags & MOUSEEVENTF_MOVE) && (flags & MOUSEEVENTF_ABSOLUTE) && !drag &&
-        cocoa_window != macdrv_thread_data()->capture_window)
+    if ((flags & MOUSEEVENTF_MOVE) && (flags & MOUSEEVENTF_ABSOLUTE) && !drag)
     {
-        /* update the wine server Z-order */
-        SERVER_START_REQ(update_window_zorder)
+        struct macdrv_thread_data *data = macdrv_thread_data();
+        if (cocoa_window != data->capture_window &&
+            ((flags & ~(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)) ||
+             top_level_hwnd != data->last_zorder_hwnd ||
+             (time - data->last_zorder_time_ms) >= 100))
         {
-            req->window      = wine_server_user_handle(top_level_hwnd);
-            req->rect.left   = x;
-            req->rect.top    = y;
-            req->rect.right  = x + 1;
-            req->rect.bottom = y + 1;
-            wine_server_call(req);
+            /* update the wine server Z-order */
+            SERVER_START_REQ(update_window_zorder)
+            {
+                req->window      = wine_server_user_handle(top_level_hwnd);
+                req->rect.left   = x;
+                req->rect.top    = y;
+                req->rect.right  = x + 1;
+                req->rect.bottom = y + 1;
+                wine_server_call(req);
+            }
+            SERVER_END_REQ;
+            data->last_zorder_hwnd = top_level_hwnd;
+            data->last_zorder_time_ms = time;
         }
-        SERVER_END_REQ;
     }
 
     input.type              = INPUT_MOUSE;

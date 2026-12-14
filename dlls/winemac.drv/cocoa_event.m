@@ -195,15 +195,10 @@ static const OSType WineHotKeySignature = 'Wine';
 
     - (void) postEventObject:(MacDrvEvent*)event
     {
-        NSIndexSet* indexes;
         MacDrvEvent* lastEvent;
+        BOOL shouldSignal = NO;
 
         [eventsLock lock];
-
-        indexes = [events indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL *stop){
-            return atomic_load_explicit(&((MacDrvEvent*)obj)->event->deliver, memory_order_relaxed) <= 0;
-        }];
-        [events removeObjectsAtIndexes:indexes];
 
         if ((event->event->type == MOUSE_MOVED_RELATIVE ||
              event->event->type == MOUSE_MOVED_ABSOLUTE) &&
@@ -230,11 +225,26 @@ static const OSType WineHotKeySignature = 'Wine';
             lastEvent->event->mouse_moved.time_ms = event->event->mouse_moved.time_ms;
         }
         else
+        {
+            for (NSUInteger i = [events count]; i > 0; --i)
+            {
+                MacDrvEvent* existing = events[i - 1];
+                if (atomic_load_explicit(&existing->event->deliver, memory_order_relaxed) <= 0)
+                    [events removeObjectAtIndex:i - 1];
+            }
             [events addObject:event];
+        }
+
+        if (!pipeSignaled)
+        {
+            pipeSignaled = YES;
+            shouldSignal = YES;
+        }
 
         [eventsLock unlock];
 
-        [self signalEventAvailable];
+        if (shouldSignal)
+            [self signalEventAvailable];
     }
 
     - (void) postEvent:(macdrv_event*)inEvent
@@ -266,6 +276,7 @@ static const OSType WineHotKeySignature = 'Wine';
         }
 
         [eventsLock lock];
+        pipeSignaled = NO;
 
         index = 0;
         while (index < [events count])
@@ -290,7 +301,13 @@ static const OSType WineHotKeySignature = 'Wine';
                 index++;
         }
 
+        BOOL reSignal = (!ret && [events count] > 0);
+        if (reSignal)
+            pipeSignaled = YES;
+
         [eventsLock unlock];
+        if (reSignal)
+            [self signalEventAvailable];
         return ret;
     }
 
