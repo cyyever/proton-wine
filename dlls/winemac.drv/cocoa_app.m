@@ -1448,6 +1448,7 @@ static inline void invalidate_using_input_method_cache(void)
         WineWindow* targetWindow;
         BOOL drag = [anEvent type] != NSEventTypeMouseMoved;
 
+        lastMoveInsideSafeContent = NO;
         if ([windowsBeingDragged count])
             targetWindow = nil;
         else if (mouseCaptureWindow)
@@ -1463,22 +1464,29 @@ static inline void invalidate_using_input_method_cache(void)
             CGPoint cgpoint = CGEventGetLocation([anEvent CGEvent]);
             NSPoint point = [self flippedMouseLocation:NSPointFromCGPoint(cgpoint)];
             NSTimeInterval now = [anEvent timestamp];
+            NSRect contentRect;
 
             update_cached_cursor_position(cgpoint);
 
             if ([NSApp isActive] && lastTargetWindow && [lastTargetWindow isVisible] &&
                 now >= lastWindowHitTestTime && (now - lastWindowHitTestTime) < 0.05 &&
-                NSMouseInRect(point, [lastTargetWindow contentRectForFrameRect:[lastTargetWindow frame]], NO))
+                NSMouseInRect(point, (contentRect = [lastTargetWindow contentRectForFrameRect:[lastTargetWindow frame]]), NO))
             {
                 targetWindow = lastTargetWindow;
+                lastMoveInsideSafeContent = ([targetWindow styleMask] == NSWindowStyleMaskBorderless ||
+                                             NSMouseInRect(point, NSInsetRect(contentRect, 6, 6), NO));
             }
             else
             {
                 NSInteger windowUnderNumber = [NSWindow windowNumberAtPoint:point
                                               belowWindowWithWindowNumber:0];
                 targetWindow = (WineWindow*)[NSApp windowWithWindowNumber:windowUnderNumber];
-                if (!NSMouseInRect(point, [targetWindow contentRectForFrameRect:[targetWindow frame]], NO))
+                contentRect = [targetWindow contentRectForFrameRect:[targetWindow frame]];
+                if (!NSMouseInRect(point, contentRect, NO))
                     targetWindow = nil;
+                else
+                    lastMoveInsideSafeContent = ([targetWindow styleMask] == NSWindowStyleMaskBorderless ||
+                                                 NSMouseInRect(point, NSInsetRect(contentRect, 6, 6), NO));
                 lastWindowHitTestTime = now;
             }
         }
@@ -1919,7 +1927,10 @@ static inline void invalidate_using_input_method_cache(void)
                  type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged)
         {
             [self handleMouseMove:anEvent];
-            ret = mouseCaptureWindow && ![windowsBeingDragged count];
+            ret = (mouseCaptureWindow ||
+                   (type == NSEventTypeMouseMoved && [NSApp isActive] &&
+                    lastTargetWindow && lastMoveInsideSafeContent)) &&
+                  ![windowsBeingDragged count];
         }
         else if (type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseUp ||
                  type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp ||
